@@ -1,7 +1,7 @@
 From 20c55fa926f96a7e35b95d18ca4ec1812dba3271 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 06:29:52 -0700
-Subject: [PATCH 126/142] signet: add the formats of the block key rules: key
+Subject: [PATCH 126/144] signet: add the formats of the block key rules: key
  anchor, reference, record, key sets
 
 The block key rules of a signet (doc/signet-blockkeys.md) let a cold

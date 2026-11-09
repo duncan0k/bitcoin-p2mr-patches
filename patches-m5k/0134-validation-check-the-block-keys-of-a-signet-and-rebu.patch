@@ -1,7 +1,7 @@
-From c6ebe9906f079d8a63d024b287309bf7760de75e Mon Sep 17 00:00:00 2001
+From b6a29af664eca1690bee51e3535c025765728a28 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 09:53:39 -0700
-Subject: [PATCH 134/142] validation: check the block keys of a signet, and
+Subject: [PATCH 134/144] validation: check the block keys of a signet, and
  rebuild a chain state not built under them
 
 From the height of the block key rules (doc/signet-blockkeys.md), a
@@ -39,7 +39,7 @@ if pruned, to stop and ask for -reindex, and certifies the chain state
 only once it is built and the initial block download is over.
 ---
  src/net_processing.cpp    |   8 +-
- src/node/blockstorage.cpp |  49 +++++++-
+ src/node/blockstorage.cpp |  49 ++++++-
  src/node/blockstorage.h   |  12 +-
  src/node/chainstate.cpp   |  23 ++++
  src/node/miner.cpp        |   3 +
@@ -49,9 +49,9 @@ only once it is built and the initial block download is over.
  src/signet_keys.h         |   3 +
  src/txdb.cpp              |  40 ++++++
  src/txdb.h                |  13 ++
- src/validation.cpp        | 259 +++++++++++++++++++++++++++++++++++++-
+ src/validation.cpp        | 262 +++++++++++++++++++++++++++++++++++++-
  src/validation.h          |  10 +-
- 13 files changed, 470 insertions(+), 17 deletions(-)
+ 13 files changed, 473 insertions(+), 17 deletions(-)
 
 diff --git a/src/net_processing.cpp b/src/net_processing.cpp
 index d2d0643..3789636 100644
@@ -522,7 +522,7 @@ index 4164590..1c6c42d 100644
  
      //! Dynamically alter the underlying leveldb cache size.
 diff --git a/src/validation.cpp b/src/validation.cpp
-index 8148723..ddaf6d7 100644
+index 8148723..ae00051 100644
 --- a/src/validation.cpp
 +++ b/src/validation.cpp
 @@ -18,6 +18,7 @@
@@ -766,12 +766,15 @@ index 8148723..ddaf6d7 100644
      // When this block makes elliptic curve checks in P2MR leaves of version 0xe0 and 0xe2 fail for the
      // next one, or ML-DSA-44 checks in leaf version 0xe2 (doc/p2mr-lattice-tripwire.md), check the
      // spends through such leaves in the mempool again, once, with both states, now that the coins and
-@@ -4647,17 +4809,26 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
+@@ -4647,17 +4809,29 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
      // connects; and last, after the cheaper checks and the merkle root, so that a block whose
      // transactions do not match its header is reported as mutated rather than as invalid. The
      // height is the one the coinbase commits to (BIP34).
 -    if (consensusParams.signet_blocks && fCheckPOW && !CheckSignetPQBlock(block, consensusParams)) {
-+    const auto key_height{consensusParams.signet_block_keys ? SignetCoinbaseHeight(block) : std::nullopt};
++    // The genesis block has no height in its coinbase (BIP34 starts at height 1), and its first push
++    // reads as a large number: it is never under these rules.
++    const auto key_height{consensusParams.signet_block_keys && block.GetHash() != consensusParams.hashGenesisBlock ?
++        SignetCoinbaseHeight(block) : std::nullopt};
 +    const bool defer_keys{consensusParams.signet_block_keys && key_height && *key_height >= consensusParams.signet_block_keys->height};
 +    if (consensusParams.signet_blocks && fCheckPOW &&
 +        !(defer_keys ? SignetPQBlockSignature(block).has_value() : CheckSignetPQBlock(block, consensusParams))) {
@@ -796,7 +799,7 @@ index 8148723..ddaf6d7 100644
  
      if (fCheckPOW && fCheckMerkleRoot)
          block.fChecked = true;
-@@ -4977,6 +5148,69 @@ void ChainstateManager::ReportHeadersPresync(int64_t height, int64_t timestamp)
+@@ -4977,6 +5151,69 @@ void ChainstateManager::ReportHeadersPresync(int64_t height, int64_t timestamp)
      }
  }
  
@@ -866,7 +869,7 @@ index 8148723..ddaf6d7 100644
  /** Store block on disk. If dbp is non-nullptr, the file is known to already reside on disk */
  bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked)
  {
-@@ -5039,6 +5273,10 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
+@@ -5039,6 +5276,10 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
          return false;
      }
  
@@ -877,7 +880,7 @@ index 8148723..ddaf6d7 100644
      // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
      // (but if it does not build on our best tip, let the SendMessages loop relay it)
      if (!IsInitialBlockDownload() && ActiveTip() == pindex->pprev && m_options.signals) {
-@@ -5205,7 +5443,7 @@ BlockValidationState TestBlockValidity(
+@@ -5205,7 +5446,7 @@ BlockValidationState TestBlockValidity(
      CCoinsViewCache view_dummy(&chainstate.CoinsTip());
  
      // Set fJustCheck to true in order to update, and not clear, validation caches.
@@ -886,7 +889,7 @@ index 8148723..ddaf6d7 100644
          if (state.IsValid()) NONFATAL_UNREACHABLE();
          return state;
      }
-@@ -6589,6 +6827,12 @@ util::Result<void> ChainstateManager::PopulateAndValidateSnapshot(
+@@ -6589,6 +6830,12 @@ util::Result<void> ChainstateManager::PopulateAndValidateSnapshot(
      // The remainder of this function requires modifying data protected by cs_main.
      LOCK(::cs_main);
  
@@ -899,7 +902,7 @@ index 8148723..ddaf6d7 100644
      // Fake various pieces of CBlockIndex state:
      CBlockIndex* index = nullptr;
  
-@@ -6739,6 +6983,11 @@ SnapshotCompletionResult ChainstateManager::MaybeValidateSnapshot(Chainstate& va
+@@ -6739,6 +6986,11 @@ SnapshotCompletionResult ChainstateManager::MaybeValidateSnapshot(Chainstate& va
      LogInfo("[snapshot] snapshot beginning at %s has been fully validated",
          unvalidated_cs.m_from_snapshot_blockhash->ToString());
  

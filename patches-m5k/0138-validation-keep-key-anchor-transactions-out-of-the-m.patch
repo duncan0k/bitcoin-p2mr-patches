@@ -1,7 +1,7 @@
-From 1840b991ffe31a4c70b04efa1cfbddc25efa66e0 Mon Sep 17 00:00:00 2001
+From df58b4eac7c923d47014e438c9a5dffbf1e811cf Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 10:31:22 -0700
-Subject: [PATCH 138/142] validation: keep key anchor transactions out of the
+Subject: [PATCH 138/144] validation: keep key anchor transactions out of the
  mempool, and record the height a chain state was certified at
 
 With block key rules, at every height, a transaction is refused to the mempool when one of its outputs pays to the anchor script, before the standardness checks, and when one of its inputs spends a key anchor coin, once its inputs are known: reason keyanchor, TX_NOT_STANDARD, with or without -acceptnonstdtxn. Key changes reach blocks only through the producer, and a payment to the anchor script let into the mempool would make block templates from the rules height on fail their own checks. Key changes from disconnected blocks are dropped by the same checks.
@@ -76,7 +76,7 @@ index 1c6c42d..0ead780 100644
  
      //! Dynamically alter the underlying leveldb cache size.
 diff --git a/src/validation.cpp b/src/validation.cpp
-index ddaf6d7..741bf99 100644
+index ae00051..7f49568 100644
 --- a/src/validation.cpp
 +++ b/src/validation.cpp
 @@ -1057,6 +1057,17 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
@@ -121,7 +121,7 @@ index ddaf6d7..741bf99 100644
                  }
                  empty_cache ? CoinsTip().Flush() : CoinsTip().Sync();
                  full_flush_completed = true;
-@@ -6829,7 +6848,7 @@ util::Result<void> ChainstateManager::PopulateAndValidateSnapshot(
+@@ -6832,7 +6851,7 @@ util::Result<void> ChainstateManager::PopulateAndValidateSnapshot(
  
      if (GetConsensus().signet_block_keys) {
          snapshot_coinsdb->EnableSignetKeyWrites();
@@ -130,7 +130,7 @@ index ddaf6d7..741bf99 100644
          coins_cache.Sync();
      }
  
-@@ -6984,7 +7003,7 @@ SnapshotCompletionResult ChainstateManager::MaybeValidateSnapshot(Chainstate& va
+@@ -6987,7 +7006,7 @@ SnapshotCompletionResult ChainstateManager::MaybeValidateSnapshot(Chainstate& va
          unvalidated_cs.m_from_snapshot_blockhash->ToString());
  
      if (GetConsensus().signet_block_keys && validated_cs.m_signet_keys_from_genesis) {

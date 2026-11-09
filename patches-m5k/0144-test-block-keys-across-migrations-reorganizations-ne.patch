@@ -1,0 +1,849 @@
+From d1c3de8350d93e476ea3deb2844eaed26475391b Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 11:00:11 -0700
+Subject: [PATCH 144/144] test: block keys across migrations, reorganizations,
+ networks and the mining interface
+
+feature_signet_blockkeys_migration.py: a node that connected a branch under old rules and reorganized away from it does not serve that branch after the upgrade, also after a restart; an old intent block checked before a waiting block is stored; a deleted chain state; a restart during the initial block download; interrupted flushes, certified and not; an interrupted migration; a pruned node asked to -reindex. feature_signet_blockkeys_reorg.py: competing branches that land and lapse, switches across a restart, and the same key change mined at other heights within and outside its delay. feature_signet_blockkeys_network.py: the same cold-signed key change refused on a signet with another challenge. feature_signet_blockkeys_ipc.py: the mining interface checks blocks against the landing keys of both algorithms and accepts unsigned proposals without checking proof of work. feature_signet_blockkeys.py gains test_a0_guard and helpers for branches and challenges; feature_signet_blockkeys_download.py the pre-store cases.
+---
+ test/functional/feature_signet_blockkeys.py   |  51 +++-
+ .../feature_signet_blockkeys_download.py      |  86 +++++-
+ .../feature_signet_blockkeys_ipc.py           |  69 +++++
+ .../feature_signet_blockkeys_migration.py     | 255 ++++++++++++++++++
+ .../feature_signet_blockkeys_network.py       |  68 +++++
+ .../feature_signet_blockkeys_reorg.py         | 129 +++++++++
+ test/functional/test_runner.py                |   5 +
+ 7 files changed, 649 insertions(+), 14 deletions(-)
+ create mode 100644 test/functional/feature_signet_blockkeys_ipc.py
+ create mode 100644 test/functional/feature_signet_blockkeys_migration.py
+ create mode 100644 test/functional/feature_signet_blockkeys_network.py
+ create mode 100644 test/functional/feature_signet_blockkeys_reorg.py
+
+diff --git a/test/functional/feature_signet_blockkeys.py b/test/functional/feature_signet_blockkeys.py
+index 8387e7c..7a93916 100644
+--- a/test/functional/feature_signet_blockkeys.py
++++ b/test/functional/feature_signet_blockkeys.py
+@@ -10,7 +10,7 @@ import os
+ import subprocess
+ 
+ from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
+-from test_framework.messages import CBlockHeader, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, from_hex
++from test_framework.messages import CBlockHeader, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, MAGIC_BYTES, from_hex, hash256, ser_string
+ from test_framework.p2mr_slhdsa128s import slhdsa128s_keygen, slhdsa128s_sign
+ from test_framework.script import CScript, OP_TRUE
+ from test_framework.signet_keys import (
+@@ -61,6 +61,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+             raise SkipTest(SIGNET_SLH_SIGN_NOT_BUILT)
+ 
+     def setup_network(self):
++        MAGIC_BYTES["signet"] = hash256(ser_string(CHALLENGE))[:4]
+         self.setup_nodes()
+         # Submit explicitly to each node: rejected siblings must not reach the comparison node.
+ 
+@@ -86,13 +87,18 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         block.hashMerkleRoot = block.calc_merkle_root()
+         return block
+ 
+-    def signed(self, block, keys=None):
++    def unsigned_on(self, parent, height, **kwargs):
++        tmpl = self.template()
++        tmpl.update(previousblockhash=parent.hash_hex, height=height, curtime=parent.nTime + 1)
++        return self.unsigned(tmpl=tmpl, **kwargs)
++
++    def signed(self, block, keys=None, *, challenge=CHALLENGE):
+         keys = keys or self.current
+         secret = next(sk for pk, sk in self.pq if pk == keys.mldsa44)
+         if self.nodes[0].getblockcount() + 1 >= SLH_HEIGHT:
+-            add_signet_slh_and_pq_signatures(block, CHALLENGE, self.signers[keys.slhdsa128s], secret)
++            add_signet_slh_and_pq_signatures(block, challenge, self.signers[keys.slhdsa128s], secret)
+         else:
+-            add_signet_pq_signature(block, secret, CHALLENGE)
++            add_signet_pq_signature(block, secret, challenge)
+         return self.grind(block)
+ 
+     def grind(self, block):
+@@ -141,7 +147,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         assert_equal(self.nodes[0].getblockkeyinfo()["anchor"]["outpoint"], f"{tx.txid_hex}:0")
+         return effective
+ 
+-    def setup_blockkey_chain(self):
++    def setup_signers(self):
+         self.signers = {}
+         for i, (seed, (pubkey, _)) in enumerate(zip(self.slh_seeds, self.slh_keys)):
+             path = os.path.join(self.options.tmpdir, f"blockkeys-slh-{i}.key")
+@@ -150,6 +156,9 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+             program = signet_slh_sign_program(self.config)
+             assert_equal(program_slh_pubkey(program, path), pubkey)
+             self.signers[pubkey] = program_slh_signer(program, path)
++
++    def setup_blockkey_chain(self):
++        self.setup_signers()
+         first = self.mine(ref=False)
+         self.until(ANCHOR_HEIGHT - 1)
+         funding = CTransaction()
+@@ -163,11 +172,12 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         self.ordinary = COutPoint(funding.txid_int, 2)
+         self.rules = self.base_args + [f"-signetblockkeys={H5}@{funding.txid_hex}:0,{self.cold_pubkey.hex()},{MIN_DELAY},{MAX_DELAY}"]
+         with self.nodes[0].assert_debug_log(["rebuilding it from the blocks on disk"]):
+-            self.restart_node(0, extra_args=self.rules)
++            self.restart_node(0, extra_args=self.rules.copy())
+         assert_equal(self.nodes[0].getblockcount(), ANCHOR_HEIGHT)
+ 
+     def run_test(self):
+         self.setup_blockkey_chain()
++        self.test_a0_guard()
+         self.test_below_h5()
+         self.test_at_h5()
+         self.test_ref_forms()
+@@ -182,6 +192,31 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         self.test_landing()
+         self.test_restart()
+ 
++    def test_a0_guard(self):
++        self.log.info("A locktime prevents premature spending; an untimed A0 spend prevents activation")
++        self.restart_node(1, extra_args=self.base_args + ["-acceptnonstdtxn=1"])
++        change, _ = self.rotation(self.current)
++        # Anchor relay policy applies even before activation; the comparison node
++        # reaches finality policy because it has no anchor relay restrictions.
++        for node, reason in zip(self.nodes, ("keyanchor", "non-final")):
++            assert_equal(node.testmempoolaccept([change.serialize().hex()])[0]["reject-reason"], reason)
++            assert_raises_rpc_error(-26, reason, node.sendrawtransaction, change.serialize().hex())
++        block = self.reject(self.unsigned(txs=[change]), "bad-txns-nonfinal", stored_header=True)
++        assert_equal(self.nodes[1].submitblock(block.serialize().hex()), "bad-txns-nonfinal")
++        change.nLockTime = 0
++        signature = slhdsa128s_sign(self.cold_secret, signet_key_change_sighash(change, ANCHOR_VALUE, self.cold_pubkey))
++        change.wit.vtxinwit[0].scriptWitness.stack = signet_key_change_witness(signature, self.cold_pubkey)
++        spent = self.mine(txs=[change])
++        self.until(H5 - 1)
++        assert_equal(self.nodes[0].getblockkeyinfo()["anchor"]["state"], "missing")
++        for _ in range(2):
++            rejected = self.reject(self.unsigned(), "bad-signet-keyref", stored_header=True)
++            assert_equal(self.nodes[1].submitblock(rejected.serialize().hex()), None)
++        for node in self.nodes:
++            node.invalidateblock(spent.hash_hex)
++            assert_equal(node.getblockcount(), ANCHOR_HEIGHT)
++        self.restart_node(1, extra_args=self.base_args.copy())
++
+     def test_below_h5(self):
+         with self.nodes[0].assert_debug_log(["key anchor reference absent or not in the required form"]):
+             self.mine(ref=False)
+@@ -244,7 +279,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+                 assert_equal(result["reject-reason"], "keyanchor")
+                 assert_raises_rpc_error(-26, "keyanchor", self.nodes[0].sendrawtransaction, tx.serialize().hex())
+             assert_equal(self.nodes[0].getrawmempool(), [])
+-        self.restart_node(0, extra_args=self.rules)
++        self.restart_node(0, extra_args=self.rules.copy())
+ 
+     def test_ref_forms(self):
+         def ref_script(script):
+@@ -578,7 +613,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+ 
+     def test_restart(self):
+         before = self.nodes[0].getblockkeyinfo()
+-        self.restart_node(0, extra_args=self.rules)
++        self.restart_node(0, extra_args=self.rules.copy())
+         after = self.nodes[0].getblockkeyinfo()
+         assert_equal(after["next_block"], before["next_block"])
+         assert_equal(after["anchor"], before["anchor"])
+diff --git a/test/functional/feature_signet_blockkeys_download.py b/test/functional/feature_signet_blockkeys_download.py
+index 8ab14e3..6dc4203 100644
+--- a/test/functional/feature_signet_blockkeys_download.py
++++ b/test/functional/feature_signet_blockkeys_download.py
+@@ -9,11 +9,11 @@ import time
+ 
+ from feature_signet_blockkeys import H5, SignetBlockKeysTest
+ from test_framework.messages import (
+-    CBlock, CBlockHeader, COutPoint, CTransaction, CTxIn, CTxOut, HeaderAndShortIDs,
++    CBlock, CBlockHeader, CInv, COutPoint, CTransaction, CTxIn, CTxOut, HeaderAndShortIDs,
+     MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TYPE_MASK,
+-    from_hex, msg_block, msg_cmpctblock, msg_headers, msg_sendcmpct,
++    from_hex, msg_block, msg_cmpctblock, msg_getdata, msg_headers, msg_sendcmpct,
+ )
+-from test_framework.p2p import P2PDataStore, p2p_lock
++from test_framework.p2p import P2PDataStore, P2PInterface, p2p_lock
+ from test_framework.script import CScript, OP_TRUE
+ from test_framework.signet_keys import SignetKeySet
+ from test_framework.util import assert_equal, assert_raises_rpc_error
+@@ -42,18 +42,41 @@ class IntentPeer(P2PDataStore):
+         self.blocktxn_requests.append(message.block_txn_request.blockhash)
+ 
+ 
++class AnnouncementPeer(P2PInterface):
++    def __init__(self):
++        super().__init__()
++        self.announced = set()
++        self.received = set()
++        self.compact_blocks = set()
++
++    def on_inv(self, message):
++        self.announced.update(inv.hash for inv in message.inv)
++
++    def on_headers(self, message):
++        self.announced.update(header.hash_int for header in message.headers)
++
++    def on_cmpctblock(self, message):
++        self.announced.add(message.header_and_shortids.header.hash_int)
++        self.compact_blocks.add(message.header_and_shortids.header.hash_int)
++
++    def on_block(self, message):
++        self.received.add(message.block.hash_int)
++
++
+ class SignetBlockKeysDownloadTest(SignetBlockKeysTest):
+     def set_test_params(self):
+         super().set_test_params()
+         self.num_nodes = 3
+         self.extra_args = [self.base_args + ["-debug=net"] for _ in range(self.num_nodes)]
++        self.compact_funding_height = 2
+ 
+     def run_test(self):
+         self.setup_blockkey_chain()
+         self.old_follows = False
+         self.download_rules = self.rules + ["-debug=net"]
+-        self.restart_node(1, extra_args=self.download_rules)
++        self.restart_node(1, extra_args=self.download_rules.copy())
+         self.until(H5 + 1)
++        self.test_prestore()
+         self.test_download_backpressure()
+         self.test_backpressure_no_false_stall()
+         self.test_backpressure_direct_fetch()
+@@ -61,6 +84,56 @@ class SignetBlockKeysDownloadTest(SignetBlockKeysTest):
+         self.test_withheld_intent()
+         self.test_ibd_landing()
+ 
++    def test_prestore(self):
++        self.log.info("Missing-intent blocks and forged equal-work landings are neither stored nor relayed")
++        intent, landing, child = self.prepare_landing(compact=True)
++        receiver = self.nodes[1]
++        observer = receiver.add_p2p_connection(AnnouncementPeer())
++        sender = receiver.add_p2p_connection(P2PInterface())
++        observer.send_and_ping(msg_sendcmpct(announce=True, version=2))
++        sender.send_and_ping(msg_block(self.download_warmup))
++        self.wait_until(lambda: receiver.getbestblockhash() == self.download_warmup.hash_hex)
++        observer.send_and_ping(msg_headers([CBlockHeader(self.download_warmup)]))
++        for block in (intent, landing, child):
++            receiver.submitheader(CBlockHeader.serialize(block).hex())
++        with receiver.assert_debug_log([f"dropped until block {intent.hash_hex}"]):
++            sender.send_and_ping(msg_block(landing))
++            sender.send_and_ping(msg_block(child))
++        for block in (landing, child):
++            assert_raises_rpc_error(-1, "Block not available", receiver.getblock, block.hash_hex)
++        assert not any(t["status"] == "invalid" for t in receiver.getchaintips())
++        assert sender.is_connected
++        assert_equal(receiver.listbanned(), [])
++        with p2p_lock:
++            assert not {landing.hash_int, child.hash_int}.intersection(observer.announced)
++        # Once the intent arrives, the same hashes succeed without reconsiderblock.
++        assert_equal(receiver.submitblock(intent.serialize().hex()), None)
++        assert_equal(receiver.submitblock(landing.serialize().hex()), None)
++        forged = self.signed(self.unsigned_on(intent, receiver.getblockcount(), land=True),
++                             SignetKeySet(self.pq[0][0], self.slh_keys[0][0]))
++        forged_child = self.signed(self.unsigned_on(forged, receiver.getblockcount() + 1),
++                                   SignetKeySet(self.pq[0][0], self.slh_keys[0][0]))
++        receiver.submitheader(CBlockHeader.serialize(forged).hex())
++        receiver.submitheader(CBlockHeader.serialize(forged_child).hex())
++        assert_equal(receiver.getblockheader(forged.hash_hex)["chainwork"], receiver.getblockheader(landing.hash_hex)["chainwork"])
++        with receiver.assert_debug_log(["bad-signet-pqblk"]):
++            # Equal-work unsolicited blocks must reach the pre-store signature check.
++            sender.send_without_ping(msg_block(forged))
++        assert_equal(receiver.submitblock(child.serialize().hex()), None)
++        self.wait_until(lambda: child.hash_int in observer.compact_blocks)
++        for block in (forged, forged_child):
++            assert_raises_rpc_error(-1, "Block not available", receiver.getblock, block.hash_hex)
++        # A request for the active tip is a barrier after requests for rejected blocks.
++        observer.send_and_ping(msg_getdata([CInv(MSG_BLOCK, b.hash_int) for b in (forged, forged_child, child)]))
++        self.wait_until(lambda: child.hash_int in observer.received)
++        with p2p_lock:
++            for block in (forged, forged_child):
++                assert block.hash_int not in observer.announced
++                assert block.hash_int not in observer.received
++        self.restart_node(1, extra_args=self.download_rules.copy())
++        for block in (forged, forged_child):
++            assert_raises_rpc_error(-1, "Block not available", receiver.getblock, block.hash_hex)
++
+     def sync_receiver(self, *, behind=0):
+         source, receiver = self.nodes[:2]
+         for height in range(receiver.getblockcount() + 1, source.getblockcount() + 1 - behind):
+@@ -79,7 +152,8 @@ class SignetBlockKeysDownloadTest(SignetBlockKeysTest):
+         if compact:
+             # The short ID must be unknown to the receiver, so an attempted reconstruction
+             # would send getblocktxn rather than silently completing from the coinbase alone.
+-            funding = from_hex(CBlock(), self.nodes[0].getblock(self.nodes[0].getblockhash(2), 0)).vtx[0]
++            funding = from_hex(CBlock(), self.nodes[0].getblock(self.nodes[0].getblockhash(self.compact_funding_height), 0)).vtx[0]
++            self.compact_funding_height += 1
+             spend = CTransaction()
+             spend.vin = [CTxIn(COutPoint(funding.txid_int, 0))]
+             spend.vout = [CTxOut(funding.vout[0].nValue, CScript([OP_TRUE]))]
+@@ -258,7 +332,7 @@ class SignetBlockKeysDownloadTest(SignetBlockKeysTest):
+     def test_ibd_landing(self):
+         self.log.info("A fresh node downloads a chain containing multiple landings from several peers")
+         node = self.nodes[2]
+-        self.restart_node(2, extra_args=self.download_rules)
++        self.restart_node(2, extra_args=self.download_rules.copy())
+         blocks = [from_hex(CBlock(), self.nodes[0].getblock(self.nodes[0].getblockhash(h), 0))
+                   for h in range(1, self.nodes[0].getblockcount() + 1)]
+         peers = [node.add_outbound_p2p_connection(IntentPeer(blocks), p2p_idx=i) for i in range(3)]
+diff --git a/test/functional/feature_signet_blockkeys_ipc.py b/test/functional/feature_signet_blockkeys_ipc.py
+new file mode 100644
+index 0000000..17d7396
+--- /dev/null
++++ b/test/functional/feature_signet_blockkeys_ipc.py
+@@ -0,0 +1,69 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 The Bitcoin Core developers
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Exercise dynamic block key signatures through the mining IPC interface."""
++
++import asyncio
++
++from feature_signet_blockkeys import H5, SignetBlockKeysTest
++from test_framework.ipc_util import load_capnp_modules, make_mining_ctx
++from test_framework.signet_keys import SignetKeySet
++from test_framework.signet_slh import insert_signet_slh_placeholder
++from test_framework.util import assert_equal
++
++
++class SignetBlockKeysIPCTest(SignetBlockKeysTest):
++    def skip_test_if_missing_module(self):
++        super().skip_test_if_missing_module()
++        self.skip_if_no_ipc()
++        self.skip_if_no_py_capnp()
++
++    def setup_nodes(self):
++        self.extra_init = [{"ipcbind": True}, {}]
++        super().setup_nodes()
++        self.capnp_modules = load_capnp_modules(self.config)
++
++    def run_test(self):
++        self.setup_blockkey_chain()
++        self.until(H5 + 1)
++        self.test_ipc_checkblock()
++
++    def test_ipc_checkblock(self):
++        self.log.info("Default IPC checkBlock verifies both signatures against the landing keys")
++        import capnp
++
++        previous = self.current
++        following = SignetKeySet(self.pq[1][0], self.slh_keys[1][0])
++        effective = self.include_rotation(following)
++        self.until(effective - 2)
++        self.mine(intent=True, announce=following)
++        valid = self.signed(self.unsigned(land=True), following)
++        bad_pq = self.signed(self.unsigned(land=True), SignetKeySet(previous.mldsa44, following.slhdsa128s))
++        bad_slh = self.signed(self.unsigned(land=True), SignetKeySet(following.mldsa44, previous.slhdsa128s))
++        proposal = self.unsigned(land=True)
++        insert_signet_slh_placeholder(proposal)
++        proposal.hashMerkleRoot = proposal.calc_merkle_root()
++
++        async def check_blocks():
++            ctx, mining = await make_mining_ctx(self)
++            options = self.capnp_modules["mining"].BlockCheckOptions()
++            assert_equal(options.checkPow, True)
++            for block, reason in ((valid, ""), (bad_pq, "bad-signet-pqblk"), (bad_slh, "bad-signet-slhblk")):
++                check = await mining.checkBlock(ctx, block.serialize(), options)
++                assert_equal(check.result, not reason)
++                assert_equal(check.reason, reason)
++            options.checkPow = False
++            check = await mining.checkBlock(ctx, proposal.serialize(), options)
++            assert_equal(check.result, True)
++            assert_equal(check.reason, "")
++
++        asyncio.run(capnp.run(check_blocks()))
++        # checkBlock must leave the active chain and block index unchanged.
++        assert_equal(self.nodes[0].getblockcount(), effective - 1)
++        self.mine(land=True, keys=following, compare=False)
++        self.current = following
++
++
++if __name__ == "__main__":
++    SignetBlockKeysIPCTest(__file__).main()
+diff --git a/test/functional/feature_signet_blockkeys_migration.py b/test/functional/feature_signet_blockkeys_migration.py
+new file mode 100644
+index 0000000..fec3eb8
+--- /dev/null
++++ b/test/functional/feature_signet_blockkeys_migration.py
+@@ -0,0 +1,255 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 The Bitcoin Core developers
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Test block key migration and serving of previously connected side branches."""
++
++import shutil
++
++from feature_signet_blockkeys import ANCHOR_HEIGHT, H5, SignetBlockKeysTest
++from test_framework.messages import CBlock, CInv, MSG_BLOCK, from_hex, msg_getdata
++from test_framework.p2p import P2PInterface, p2p_lock
++from test_framework.signet_keys import SignetKeySet, signet_key_next_script, signet_key_ref_script
++from test_framework.signet_pq import witness_commitment_index
++from test_framework.util import assert_equal, assert_raises_rpc_error
++
++
++class BlockReader(P2PInterface):
++    def __init__(self):
++        super().__init__()
++        self.blocks = set()
++
++    def on_block(self, message):
++        self.blocks.add(message.block.hash_int)
++
++
++class SignetBlockKeysMigrationTest(SignetBlockKeysTest):
++    def set_test_params(self):
++        super().set_test_params()
++        self.num_nodes = 3
++        self.extra_args = [self.base_args for _ in range(self.num_nodes)]
++
++    def add_options(self, parser):
++        parser.add_argument("--pruned", action="store_true", help="Test migration of a pruned legacy chainstate")
++
++    def run_test(self):
++        self.setup_blockkey_chain()
++        if self.options.pruned:
++            self.test_late_upgrade_pruned()
++            return
++        self.until(H5 - 1)
++        self.test_old_side_branch()
++        self.test_old_intent_prestore()
++        self.test_chainstate_deleted()
++        self.test_fresh_ibd()
++        self.test_m5_crash_mid_flush()
++        self.test_old_partial_flush()
++        self.test_migration_crash()
++
++    def test_old_intent_prestore(self):
++        self.log.info("Legacy intents on disk are checked before their keys can validate a side branch")
++        source, old = self.nodes[:2]
++        for malformed in (False, True):
++            self.restart_node(1, extra_args=self.base_args.copy())
++            following = SignetKeySet(self.pq[1][0], self.slh_keys[1][0])
++            start = source.getblockcount() + 1
++            effective = self.include_rotation(following)
++            self.until(effective - 2)
++            for height in range(start, effective - 1):
++                assert_equal(old.submitblock(source.getblock(source.getblockhash(height), 0)), None)
++            fork = self.last_block
++
++            def corrupt_next(block):
++                for output in block.vtx[0].vout:
++                    if bytes(output.scriptPubKey) == signet_key_next_script(following):
++                        script = bytearray(output.scriptPubKey)
++                        script[8] = 2
++                        output.scriptPubKey = bytes(script)
++
++            intent = self.signed(self.unsigned_on(fork, effective - 1, intent=True, announce=following,
++                                                 mutate=corrupt_next if malformed else None))
++            assert_equal(old.submitblock(intent.serialize().hex()), None)
++            assert_equal(old.getbestblockhash(), intent.hash_hex)
++            self.until(effective + 1)
++            for height in range(effective - 1, effective + 2):
++                assert_equal(old.submitblock(source.getblock(source.getblockhash(height), 0)), None)
++            with old.assert_debug_log(["rebuilding it from the blocks on disk"]):
++                self.restart_node(1, extra_args=self.rules.copy())
++            # The old run could not have written this side intent into the key table.
++            landing = self.signed(self.unsigned_on(intent, effective, land=True), following)
++            if malformed:
++                assert_equal(old.submitblock(landing.serialize().hex()), "bad-signet-keynext")
++                assert_raises_rpc_error(-1, "Block not available", old.getblock, landing.hash_hex)
++                invalid = {t["hash"] for t in old.getchaintips() if t["status"] == "invalid"}
++                assert landing.hash_hex in invalid
++                self.request_blocks([landing], served=False)
++            else:
++                assert_equal(old.submitblock(landing.serialize().hex()), None)
++                assert_equal(old.getblock(landing.hash_hex, 0), landing.serialize().hex())
++                # Persist the checked intent table and validate a descendant after restart.
++                self.restart_node(1, extra_args=self.rules.copy())
++                child = self.signed(self.unsigned_on(landing, effective + 1), following)
++                assert_equal(old.submitblock(child.serialize().hex()), None)
++                assert_equal(old.getblock(child.hash_hex, 0), child.serialize().hex())
++            self.assert_same_state()
++
++    def assert_same_state(self):
++        reference, migrated = self.nodes[:2]
++        assert_equal(migrated.getbestblockhash(), reference.getbestblockhash())
++        assert_equal(migrated.gettxoutsetinfo()["hash_serialized_3"], reference.gettxoutsetinfo()["hash_serialized_3"])
++        assert_equal(migrated.getblockkeyinfo()["migration"]["validated"], True)
++
++    def request_blocks(self, blocks, *, served):
++        node = self.nodes[1]
++        peer = node.add_p2p_connection(BlockReader())
++        active = int(node.getbestblockhash(), 16)
++        # The final active-chain response is a barrier for the preceding requests.
++        peer.send_and_ping(msg_getdata([CInv(MSG_BLOCK, b.hash_int) for b in blocks] + [CInv(MSG_BLOCK, active)]))
++        self.wait_until(lambda: active in peer.blocks)
++        with p2p_lock:
++            for block in blocks:
++                assert_equal(block.hash_int in peer.blocks, served)
++        node.disconnect_p2ps()
++
++    def test_old_side_branch(self):
++        self.log.info("An old node connects B, reorganizes to A, and stops serving B after migration")
++        reference, old = self.nodes[:2]
++        parent = from_hex(CBlock(), reference.getblock(reference.getbestblockhash(), 0))
++        branch = []
++        for height in range(H5, H5 + 2):
++            block = self.signed(self.unsigned_on(parent, height, ref=False))
++            assert_equal(old.submitblock(block.serialize().hex()), None)
++            branch.append(block)
++            parent = block
++        assert_equal(old.getbestblockhash(), branch[-1].hash_hex)
++        # A wins by work; no invalidation or reconsideration changes the old flags.
++        self.old_follows = False
++        self.until(H5 + 2)
++        for height in range(H5, H5 + 3):
++            assert_equal(old.submitblock(reference.getblock(reference.getblockhash(height), 0)), None)
++        assert_equal(old.getbestblockhash(), reference.getbestblockhash())
++        assert_equal(next(t for t in old.getchaintips() if t["hash"] == branch[-1].hash_hex)["status"], "valid-fork")
++        self.request_blocks(branch, served=True)
++        with old.assert_debug_log(["rebuilding it from the blocks on disk"]):
++            self.restart_node(1, extra_args=self.rules.copy())
++        self.assert_same_state()
++        for block in branch:
++            # Migration retains the bodies for a future connection attempt.
++            assert_equal(old.getblock(block.hash_hex, 0), block.serialize().hex())
++        self.request_blocks(branch, served=False)
++        # Check that the lowered validity was persisted, rather than only cached.
++        with old.assert_debug_log([], unexpected_msgs=["rebuilding it from the blocks on disk"]):
++            self.restart_node(1, extra_args=self.rules.copy())
++        self.request_blocks(branch, served=False)
++
++    def test_chainstate_deleted(self):
++        self.log.info("A deleted chainstate is rebuilt from retained blocks and certified")
++        node = self.nodes[1]
++        self.stop_node(1)
++        chainstate = (node.chain_path / "chainstate").resolve()
++        assert chainstate.parent == node.chain_path.resolve()
++        shutil.rmtree(chainstate)
++        with node.assert_debug_log(["now built under the M5-K rules"], unexpected_msgs=["rebuilding it from the blocks on disk"]):
++            self.start_node(1, extra_args=self.rules.copy())
++            self.assert_same_state()
++        with node.assert_debug_log([], unexpected_msgs=["rebuilding it from the blocks on disk"]):
++            self.restart_node(1, extra_args=self.rules.copy())
++
++    def test_fresh_ibd(self):
++        self.log.info("Restarting during IBD rebuilds without certifying the partial chain")
++        source, node = self.nodes[0], self.nodes[2]
++        ibd_args = self.rules + ["-minimumchainwork=" + "ff" * 32]
++        self.restart_node(2, extra_args=ibd_args.copy())
++        middle = ANCHOR_HEIGHT + 1
++        for height in range(1, middle + 1):
++            assert_equal(node.submitblock(source.getblock(source.getblockhash(height), 0)), None)
++        assert_equal(node.getblockchaininfo()["initialblockdownload"], True)
++        assert_equal(node.getblockkeyinfo()["migration"], {"validated": False, "since": None})
++        node.gettxoutsetinfo()
++        with node.assert_debug_log(["rebuilding it from the blocks on disk"], unexpected_msgs=["now built under the M5-K rules"]):
++            self.restart_node(2, extra_args=ibd_args.copy())
++            assert_equal(node.getblockkeyinfo()["migration"], {"validated": False, "since": None})
++        for height in range(middle + 1, source.getblockcount() + 1):
++            assert_equal(node.submitblock(source.getblock(source.getblockhash(height), 0)), None)
++        with node.assert_debug_log(["rebuilding it from the blocks on disk", "now built under the M5-K rules"]):
++            self.restart_node(2, extra_args=self.rules.copy())
++            assert_equal(node.gettxoutsetinfo()["hash_serialized_3"], source.gettxoutsetinfo()["hash_serialized_3"])
++        assert_equal(node.getblockkeyinfo()["migration"]["validated"], True)
++        with node.assert_debug_log([], unexpected_msgs=["rebuilding it from the blocks on disk"]):
++            self.restart_node(2, extra_args=self.rules.copy())
++
++    def crash_flush(self, args, *, invalid_ref=False):
++        node = self.nodes[1]
++        self.restart_node(1, extra_args=args + ["-dbbatchsize=1", "-dbcrashratio=1"])
++        if invalid_ref:
++            def wrong_ref(block):
++                block.vtx[0].vout[witness_commitment_index(block) - 1].scriptPubKey = signet_key_ref_script(self.ordinary)
++            block = self.signed(self.unsigned(mutate=wrong_ref))
++        else:
++            block = self.mine(compare=False)
++        assert_equal(node.submitblock(block.serialize().hex()), None)
++        # Shutdown flushes dirty coins; ratio=1 exits immediately after the first batch.
++        with node.assert_debug_log(["Simulating a crash"]):
++            node.stop_node()
++        return block
++
++    def test_m5_crash_mid_flush(self):
++        self.log.info("An interrupted certified flush replays without rebuilding")
++        before = self.nodes[1].getblockkeyinfo()["migration"]
++        self.crash_flush(self.rules)
++        with self.nodes[1].assert_debug_log(["Replaying blocks"], unexpected_msgs=["rebuilding it from the blocks on disk"]):
++            self.start_node(1, extra_args=self.rules.copy())
++        self.assert_same_state()
++        assert_equal(self.nodes[1].getblockkeyinfo()["migration"], before)
++
++    def test_old_partial_flush(self):
++        self.log.info("An interrupted flush without block key writer tags rebuilds before replay")
++        node = self.nodes[1]
++        for certified in (False, True):
++            self.restart_node(1, extra_args=self.base_args + ["-reindex-chainstate"])
++            if certified:
++                # A downgrade also leaves an old certification in place, but no
++                # matching writer tag for the interrupted legacy flush.
++                self.restart_node(1, extra_args=self.rules.copy())
++                node.gettxoutsetinfo()
++                assert_equal(node.getblockkeyinfo()["migration"]["validated"], True)
++            invalid = self.crash_flush(self.base_args, invalid_ref=True)
++            with node.assert_debug_log(["rebuilding it from the blocks on disk", "bad-signet-keyref"],
++                                       unexpected_msgs=["Replaying blocks"]):
++                self.start_node(1, extra_args=self.rules.copy())
++            assert any(t["hash"] == invalid.hash_hex and t["status"] == "invalid" for t in node.getchaintips())
++            self.assert_same_state()
++
++    def test_late_upgrade_pruned(self):
++        self.log.info("A pruned legacy node requires reindex before it can migrate")
++        node = self.nodes[1]
++        # Smaller files make actual pruning possible without filling large block files.
++        prune_args = ["-prune=1", "-fastprune"]
++        self.restart_node(1, extra_args=self.base_args + prune_args)
++        self.until(1001)
++        assert node.pruneblockchain(700) > 0
++        assert node.getblockchaininfo()["pruneheight"] > 0
++        self.stop_node(1)
++        node.assert_start_raises_init_error(extra_args=self.rules + prune_args,
++                                          expected_msg="Error: Signet block key validation requires all blocks; restart with -reindex")
++        self.start_node(1, extra_args=self.rules + prune_args + ["-reindex"])
++        self.connect_nodes(1, 0)
++        self.wait_until(lambda: node.getbestblockhash() == self.nodes[0].getbestblockhash())
++        self.assert_same_state()
++
++    def test_migration_crash(self):
++        self.log.info("An interrupted migration starts again and reaches the same UTXO set")
++        self.restart_node(1, extra_args=self.base_args + ["-reindex-chainstate"])
++        node = self.nodes[1]
++        self.stop_node(1)
++        with node.assert_debug_log(["rebuilding it from the blocks on disk", "Simulating a crash"]):
++            # Crash at the first partial flush while the rebuild is still uncertified.
++            node.start(extra_args=self.rules + ["-dbbatchsize=1", "-dbcrashratio=1", "-dbcache=4", f"-stopatheight={H5}"])
++            node.wait_until_stopped()
++        with node.assert_debug_log(["rebuilding it from the blocks on disk"]):
++            self.start_node(1, extra_args=self.rules.copy())
++        self.assert_same_state()
++
++
++if __name__ == "__main__":
++    SignetBlockKeysMigrationTest(__file__).main()
+diff --git a/test/functional/feature_signet_blockkeys_network.py b/test/functional/feature_signet_blockkeys_network.py
+new file mode 100644
+index 0000000..5186ddb
+--- /dev/null
++++ b/test/functional/feature_signet_blockkeys_network.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 The Bitcoin Core developers
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Check network binding of a cold-signed key change on two custom signets."""
++
++from feature_signet_blockkeys import ANCHOR_HEIGHT, ANCHOR_VALUE, H5, MAX_DELAY, MIN_DELAY, SignetBlockKeysTest
++from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut
++from test_framework.script import CScript, OP_TRUE
++from test_framework.signet_keys import signet_key_anchor_script
++from test_framework.util import assert_equal
++
++
++class SignetBlockKeysNetworkTest(SignetBlockKeysTest):
++    def set_test_params(self):
++        super().set_test_params()
++        self.other_challenge = b"\x61\x51"
++        self.other_args = [arg for arg in self.base_args if not arg.startswith("-signetchallenge=")]
++        self.other_args.append(f"-signetchallenge={self.other_challenge.hex()}")
++        self.extra_args = [self.base_args, self.other_args]
++
++    def mine_other(self, **kwargs):
++        node = self.nodes[1]
++        tmpl = node.getblocktemplate({"rules": ["signet", "segwit"]})
++        block = self.signed(self.unsigned(tmpl=tmpl, **kwargs), challenge=self.other_challenge)
++        assert_equal(node.submitblock(block.serialize().hex()), None)
++        return block
++
++    def run_test(self):
++        self.setup_signers()
++        self.old_follows = False
++        # Before either PQ activation, the same unsigned first block is valid on
++        # both OP_TRUE-based challenges. It supplies an identical funding outpoint.
++        first = self.grind(self.unsigned(ref=False))
++        for node in self.nodes:
++            assert_equal(node.submitblock(first.serialize().hex()), None)
++        self.until(ANCHOR_HEIGHT - 1)
++        while self.nodes[1].getblockcount() < ANCHOR_HEIGHT - 1:
++            self.mine_other(ref=False)
++        funding = CTransaction()
++        funding.vin = [CTxIn(COutPoint(first.vtx[0].txid_int, 0))]
++        funding.vout = [CTxOut(ANCHOR_VALUE, signet_key_anchor_script(self.cold_pubkey)),
++                        CTxOut(first.vtx[0].vout[0].nValue - ANCHOR_VALUE, CScript([OP_TRUE]))]
++        self.mine(ref=False, txs=[funding])
++        self.mine_other(ref=False, txs=[funding])
++        self.anchor = COutPoint(funding.txid_int, 0)
++        rule = f"-signetblockkeys={H5}@{funding.txid_hex}:0,{self.cold_pubkey.hex()},{MIN_DELAY},{MAX_DELAY}"
++        self.rules = self.base_args + [rule]
++        self.restart_node(0, extra_args=self.rules.copy())
++        self.restart_node(1, extra_args=self.other_args + [rule])
++        self.until(H5 + 1)
++        while self.nodes[1].getblockcount() < H5 + 1:
++            self.mine_other()
++        self.test_cross_network()
++
++    def test_cross_network(self):
++        self.log.info("Identical cold-signed change bytes are rejected on the other signet")
++        tx, _ = self.rotation(self.current)
++        accepted = self.mine(txs=[tx], compare=False)
++        tmpl = self.nodes[1].getblocktemplate({"rules": ["signet", "segwit"]})
++        rejected = self.signed(self.unsigned(tmpl=tmpl, txs=[tx]), challenge=self.other_challenge)
++        assert_equal(accepted.vtx[1].serialize(), rejected.vtx[1].serialize())
++        assert_equal(self.nodes[1].submitblock(rejected.serialize().hex()), "bad-keyrot-record")
++        assert_equal(self.nodes[1].getblockcount(), H5 + 1)
++
++
++if __name__ == "__main__":
++    SignetBlockKeysNetworkTest(__file__).main()
+diff --git a/test/functional/feature_signet_blockkeys_reorg.py b/test/functional/feature_signet_blockkeys_reorg.py
+new file mode 100644
+index 0000000..22b0fa1
+--- /dev/null
++++ b/test/functional/feature_signet_blockkeys_reorg.py
+@@ -0,0 +1,129 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 The Bitcoin Core developers
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Validate competing block key histories and changes included at different heights."""
++
++from feature_signet_blockkeys import H5, MIN_DELAY, SignetBlockKeysTest
++from test_framework.messages import COutPoint
++from test_framework.signet_keys import SignetKeySet
++from test_framework.util import assert_equal
++
++
++class SignetBlockKeysReorgTest(SignetBlockKeysTest):
++    def run_test(self):
++        self.setup_blockkey_chain()
++        self.old_follows = False
++        self.restart_node(1, extra_args=self.rules.copy())
++        self.until(H5 + 1)
++        self.test_reorg_across_landing()
++        self.test_rotation_other_height()
++
++    def sync_receiver(self):
++        source, receiver = self.nodes
++        for height in range(receiver.getblockcount() + 1, source.getblockcount() + 1):
++            assert_equal(receiver.submitblock(source.getblock(source.getblockhash(height), 0)), None)
++
++    def assert_keys(self, keys, result):
++        info = self.nodes[1].getblockkeyinfo(True)
++        assert_equal(info["next_block"]["mldsa44"]["keys"][0]["pubkey"], keys.mldsa44.hex())
++        assert_equal(info["next_block"]["slhdsa128s"]["keys"][0]["pubkey"], keys.slhdsa128s.hex())
++        assert_equal(info["last_change"]["result"], result)
++
++    def extend(self, parent, height, *, keys=None, **kwargs):
++        return self.signed(self.unsigned_on(parent, height, **kwargs), keys)
++
++    def test_reorg_across_landing(self):
++        self.log.info("Competing branches announce independently and select their own landing outcome")
++        receiver = self.nodes[1]
++        previous = self.current
++        following = SignetKeySet(self.pq[1][0], self.slh_keys[1][0])
++        effective = self.include_rotation(following)
++        self.until(effective - 2)
++        fork = self.last_block
++        intent_a = self.mine(intent=True, announce=following)
++        lapse_a = self.mine()
++        self.mine()
++        self.sync_receiver()
++        self.assert_keys(previous, "lapsed")
++        # B's intent has less work than A's tip when first offered to the receiver.
++        intent_b = self.extend(fork, effective - 1, intent=True, announce=following)
++        landing_b = self.extend(intent_b, effective, land=True, keys=following)
++        child_b = self.extend(landing_b, effective + 1, keys=following)
++        tip_b = self.extend(child_b, effective + 2, keys=following)
++        for block in (intent_b, landing_b, child_b):
++            assert_equal(receiver.submitblock(block.serialize().hex()), None)
++            assert_equal(receiver.getbestblockhash(), self.last_block.hash_hex)
++            assert_equal(receiver.getblock(block.hash_hex, 0), block.serialize().hex())
++        assert_equal(receiver.submitblock(tip_b.serialize().hex()), None)
++        assert_equal(receiver.getbestblockhash(), tip_b.hash_hex)
++        self.assert_keys(following, "landed")
++        # Extend A until it wins again, exercising undo of both the landing and intent.
++        for _ in range(2):
++            self.mine()
++            assert_equal(receiver.submitblock(self.last_block.serialize().hex()), None)
++        assert_equal(receiver.getbestblockhash(), self.last_block.hash_hex)
++        self.assert_keys(previous, "lapsed")
++        # Both intent entries must survive restart and a second switch to B.
++        self.restart_node(1, extra_args=self.rules.copy())
++        for height in (effective + 3, effective + 4):
++            tip_b = self.extend(tip_b, height, keys=following)
++            assert_equal(receiver.submitblock(tip_b.serialize().hex()), None)
++        assert_equal(receiver.getbestblockhash(), tip_b.hash_hex)
++        self.assert_keys(following, "landed")
++        assert_equal(receiver.getblock(intent_a.hash_hex, 0), intent_a.serialize().hex())
++        assert_equal(receiver.getblock(lapse_a.hash_hex, 0), lapse_a.serialize().hex())
++        # Restore agreement through a real, longer A branch for the next case.
++        for _ in range(2):
++            self.mine()
++            assert_equal(receiver.submitblock(self.last_block.serialize().hex()), None)
++        assert_equal(receiver.getbestblockhash(), self.last_block.hash_hex)
++        self.assert_keys(previous, "lapsed")
++
++    def test_rotation_other_height(self):
++        self.log.info("The same key change can move within its delay window on a competing branch")
++        source, receiver = self.nodes
++        original_anchor = self.anchor
++        fork = self.last_block
++        change_height = source.getblockcount() + 1
++        following = SignetKeySet(self.pq[2][0], self.slh_keys[2][0])
++        # Leave room to include exactly the same signed transaction one block later.
++        tx, effective = self.rotation(following, effective=change_height + MIN_DELAY + 1)
++        change_a = self.mine(txs=[tx])
++        self.anchor = COutPoint(tx.txid_int, 0)
++        self.mine()
++        self.sync_receiver()
++        self.anchor = original_anchor
++        alternate = self.extend(fork, change_height)
++        change_b = self.extend(alternate, change_height + 1, txs=[tx])
++        self.anchor = COutPoint(tx.txid_int, 0)
++        assert_equal(change_a.vtx[1].serialize(), change_b.vtx[1].serialize())
++        assert_equal(receiver.submitblock(alternate.serialize().hex()), None)
++        assert_equal(receiver.submitblock(change_b.serialize().hex()), None)
++        tip = self.extend(change_b, change_height + 2)
++        assert_equal(receiver.submitblock(tip.serialize().hex()), None)
++        assert_equal(receiver.getbestblockhash(), tip.hash_hex)
++        assert_equal(receiver.getblockkeyinfo()["pending"]["effective_height"], effective)
++        # On a third fork the same bytes are included too late for D_min.
++        self.anchor = original_anchor
++        late = self.extend(fork, change_height)
++        assert_equal(receiver.submitblock(late.serialize().hex()), None)
++        height = change_height
++        while height < effective - MIN_DELAY:
++            height += 1
++            late = self.extend(late, height)
++            assert_equal(receiver.submitblock(late.serialize().hex()), None)
++        height += 1
++        invalid = self.extend(late, height, txs=[tx])
++        # Side-branch pre-store checks only signatures; connection must reject the delay.
++        assert_equal(receiver.submitblock(invalid.serialize().hex()), None)
++        height += 1
++        invalid = self.extend(invalid, height)
++        with receiver.assert_debug_log(["bad-keyrot-record"]):
++            receiver.submitblock(invalid.serialize().hex())
++        assert_equal(receiver.getbestblockhash(), tip.hash_hex)
++        assert any(t["hash"] == invalid.hash_hex and t["status"] == "invalid" for t in receiver.getchaintips())
++
++
++if __name__ == "__main__":
++    SignetBlockKeysReorgTest(__file__).main()
+diff --git a/test/functional/test_runner.py b/test/functional/test_runner.py
+index 4e897bb..985ac9d 100755
+--- a/test/functional/test_runner.py
++++ b/test/functional/test_runner.py
+@@ -112,6 +112,11 @@ BASE_SCRIPTS = [
+     'feature_signet_slhblock.py',
+     'feature_signet_blockkeys.py',
+     'feature_signet_blockkeys_download.py',
++    'feature_signet_blockkeys_migration.py',
++    'feature_signet_blockkeys_migration.py --pruned',
++    'feature_signet_blockkeys_ipc.py',
++    'feature_signet_blockkeys_reorg.py',
++    'feature_signet_blockkeys_network.py',
+     'feature_signet_slhblock_lattice.py',
+     # vv Tests less than 2m vv
+     'feature_signet_pqblock_edges.py',
+-- 
+2.49.0.windows.1
+

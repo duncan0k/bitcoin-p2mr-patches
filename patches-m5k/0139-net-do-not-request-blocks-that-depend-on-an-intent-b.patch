@@ -1,7 +1,7 @@
-From 31d968b2783b8124a39cb8a931ad80aa30a862bc Mon Sep 17 00:00:00 2001
+From f09e89cee307b8c7eb1e56194bc463fb765003ed Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 10:31:22 -0700
-Subject: [PATCH 139/142] net: do not request blocks that depend on an intent
+Subject: [PATCH 139/144] net: do not request blocks that depend on an intent
  block not yet stored
 
 A block whose keys were announced by an intent block cannot be checked before that intent block is stored, and is dropped if it arrives first. The three download paths, FindNextBlocks, HeadersDirectFetchBlocks and compact blocks, now skip such blocks until the intent block's data is stored. In FindNextBlocks the dependency is checked before the in-flight and window-end checks, so a skipped block never counts towards a stall. -debug=net logs the intent block a download waits for.
