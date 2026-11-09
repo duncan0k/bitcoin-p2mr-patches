@@ -99,6 +99,9 @@ PQ_BLOCK_KEY_DIR = os.environ.get("ARK0_PQ_BLOCK_KEY_DIR")
 BLOCK_KEYS_REQUIRED = os.environ.get("ARK0_BLOCK_KEYS_REQUIRED") == "1"
 PRODUCER_STATE = os.environ.get("ARK0_PRODUCER_STATE_DIR") or os.path.join(ARK0, "producer-state")
 KEY_CHANGE_QUEUE = os.environ.get("ARK0_KEY_CHANGE_QUEUE") or os.path.join(PRODUCER_STATE, "queue")
+KEY_CHANGE_ARCHIVE = os.path.join(PRODUCER_STATE, "archive")
+BLOCK_ATTEMPTS = os.path.join(PRODUCER_STATE, "attempts")
+TRIAL_KEY_DIR = os.environ.get("ARK0_TRIAL_KEY_DIR") or "/trial/keys"
 LANDING_ALLOWLIST = os.environ.get("ARK0_LANDING_ALLOWLIST") or os.path.join(PRODUCER_STATE, "landing-allowlist")
 PRODUCER_LOCK = os.environ.get("ARK0_PRODUCER_LOCK") or os.path.join(PRODUCER_STATE, "producer.lock")
 MANUAL_LAPSE = os.environ.get("ARK0_MANUAL_LAPSE_FILE") or os.path.join(PRODUCER_STATE, "manual-lapse")
@@ -446,16 +449,46 @@ def lapse_requested(record_hash):
     return not hashes or "*" in hashes or record_hash in hashes
 
 
+def sync_directory(path):
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def write_state(path, content):
+    """Replace a private state file atomically, including its directory entry."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o777 if os.name == "nt" else 0o700, exist_ok=True)
+    sync_directory(os.path.dirname(directory))
+    temporary = os.path.join(directory, "." + os.path.basename(path) + ".tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        if os.name != "nt":
+            os.fchmod(f.fileno(), 0o600)
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary, path)
+    sync_directory(directory)
+
+
+def remember_attempt(block, tmpl, info, step):
+    attempt = {"block_hash": block.hash_hex, "parent_hash": tmpl["previousblockhash"],
+               "height": tmpl["height"], "record_sha256": info["pending"]["record_sha256"].lower(),
+               "step": step}
+    write_state(os.path.join(BLOCK_ATTEMPTS, block.hash_hex + ".json"), json.dumps(attempt) + "\n")
+
+
 def remember_refused_landing(record_hash):
     # submitblock may refuse a block before storing it, so getchaintips alone
     # cannot preserve that refusal across the loop's fresh processes.
     if os.path.exists(MANUAL_LAPSE) and lapse_requested(record_hash):
         return
-    fd = os.open(MANUAL_LAPSE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as f:
-        f.write(record_hash + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+    hashes = read_hashes(MANUAL_LAPSE) | {record_hash}
+    write_state(MANUAL_LAPSE, "".join(value + "\n" for value in sorted(hashes)))
 
 
 def invalid_landing(info):
@@ -464,19 +497,94 @@ def invalid_landing(info):
         if tip["status"] != "invalid" or tip["height"] != pending["effective_height"]:
             continue
         header = cli_json("getblockheader", tip["hash"], wallet=False)
+        if header["version"] & (1 << info["land_bit"]) and header["previousblockhash"] != info["tip_hash"]:
+            alert(f"invalid landing {tip['hash']} is on another parent; ignoring it")
+            continue
         if header["previousblockhash"] == info["tip_hash"] and header["version"] & (1 << info["land_bit"]):
-            alert("node has an invalid landing block at E; letting this change lapse")
-            return True
+            path = os.path.join(BLOCK_ATTEMPTS, tip["hash"] + ".json")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    attempt = json.load(f)
+            except FileNotFoundError:
+                alert(f"unattributed invalid landing {tip['hash']} at E; ignoring it")
+                continue
+            if attempt == {"block_hash": tip["hash"], "parent_hash": info["tip_hash"],
+                           "height": pending["effective_height"],
+                           "record_sha256": pending["record_sha256"].lower(), "step": "land"}:
+                remember_refused_landing(pending["record_sha256"].lower())
+                alert("node has this producer's invalid landing at E; letting this change lapse")
+                return True
+            alert(f"invalid landing {tip['hash']} does not match this change's attempt; ignoring it")
     return False
 
 
-def queued_key_change(tmpl, info):
-    """Retain failed/not-yet-due files; retire confirmed or stale anchor spends."""
+def archive_key_change(path, raw, *, block_hash=None, height=None):
     from test_framework.messages import from_hex
-    from test_framework.signet_keys import parse_signet_key_record, signet_keys_network
+    tx = from_hex(CTransaction(), raw)
+    entry = {"raw": raw, "inclusion_block": block_hash, "inclusion_height": height}
+    # The transaction ID is stable across queue names and process restarts.
+    archived = os.path.join(KEY_CHANGE_ARCHIVE, tx.txid_hex + ".json")
+    if block_hash is None and os.path.exists(archived):
+        # A crash can leave both durable copies. Preserve an inclusion already
+        # recorded before the queue file's removal rather than discarding it.
+        with open(archived, encoding="utf-8") as f:
+            entry = json.load(f)
+        require(entry["raw"].lower() == raw.lower(), "archived key change differs from its queue copy")
+    write_state(archived, json.dumps(entry) + "\n")
+    os.unlink(path)
+    sync_directory(KEY_CHANGE_QUEUE)
+    print(f"archived queue file {os.path.basename(path)}: "
+          f"{('included in ' + entry['inclusion_block']) if entry['inclusion_block'] else 'its anchor is no longer current'}", flush=True)
+
+
+def key_change_window(tx, record, tmpl, info):
     height = tmpl["height"]
     pending = info["pending"]
-    boundary = pending and height in (pending["effective_height"] - 1, pending["effective_height"])
+    return (height >= info["height"] and height > tx.nLockTime
+            and height < record.effective_height - info["min_delay"] - 100
+            and not (pending and height in (pending["effective_height"] - 1, pending["effective_height"])))
+
+
+def parse_queued_change(raw, tmpl):
+    from test_framework.messages import from_hex
+    from test_framework.signet_keys import parse_signet_key_record, signet_keys_network
+    tx = from_hex(CTransaction(), raw)
+    require(tx.serialize().hex() == raw.lower() and len(tx.vin) == 1 and len(tx.vout) == 2,
+            "not a complete key change transaction")
+    record = parse_signet_key_record(tx.vout[1].scriptPubKey,
+                                    signet_keys_network(bytes.fromhex(tmpl["signet_challenge"])))
+    require(record is not None, "not a key record for this network")
+    return tx, record
+
+
+def restore_key_changes(tmpl, info):
+    if not os.path.isdir(KEY_CHANGE_ARCHIVE):
+        return
+    for name in sorted(os.listdir(KEY_CHANGE_ARCHIVE)):
+        path = os.path.join(KEY_CHANGE_ARCHIVE, name)
+        if name.startswith(".") or not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            entry = json.load(f)
+        tx, record = parse_queued_change(entry["raw"], tmpl)
+        if not key_change_window(tx, record, tmpl, info):
+            continue
+        spent = f"{tx.vin[0].prevout.hash:064x}:{tx.vin[0].prevout.n}"
+        detached = False
+        if entry["inclusion_block"] is not None:
+            header = cli_json("getblockheader", entry["inclusion_block"], wallet=False)
+            detached = header["confirmations"] == -1
+        if detached or spent == info["anchor"]["outpoint"]:
+            queued = os.path.join(KEY_CHANGE_QUEUE, tx.txid_hex + ".tx")
+            write_state(queued, entry["raw"] + "\n")
+            os.unlink(path)
+            sync_directory(KEY_CHANGE_ARCHIVE)
+            print(f"restored archived key change {tx.txid_hex} to the queue", flush=True)
+
+
+def queued_key_change(tmpl, info):
+    """Restore reorganized entries and retain every signed transaction durably."""
+    restore_key_changes(tmpl, info)
     selected = []
     for name in sorted(os.listdir(KEY_CHANGE_QUEUE)):
         path = os.path.join(KEY_CHANGE_QUEUE, name)
@@ -485,22 +593,20 @@ def queued_key_change(tmpl, info):
         try:
             with open(path, encoding="utf-8") as f:
                 raw = f.read().strip()
-            tx = from_hex(CTransaction(), raw)
-            require(tx.serialize().hex() == raw.lower() and len(tx.vin) == 1 and len(tx.vout) == 2,
-                    "not a complete key change transaction")
-            record = parse_signet_key_record(tx.vout[1].scriptPubKey,
-                                             signet_keys_network(bytes.fromhex(tmpl["signet_challenge"])))
-            require(record is not None, "not a key record for this network")
+            tx, record = parse_queued_change(raw, tmpl)
         except (ValueError, RuntimeError, IndexError, struct.error) as e:
             alert(f"queue file {name} is invalid: {e}")
             continue
         spent = f"{tx.vin[0].prevout.hash:064x}:{tx.vin[0].prevout.n}"
         if spent != info["anchor"]["outpoint"]:
-            os.unlink(path)
-            print(f"retired queue file {name}: its anchor is no longer current", flush=True)
+            if info["anchor"]["outpoint"] == tx.txid_hex + ":0":
+                height = info["anchor"]["created_height"]
+                block_hash = cli("getblockhash", str(height), wallet=False)
+                archive_key_change(path, raw, block_hash=block_hash, height=height)
+            else:
+                archive_key_change(path, raw)
             continue
-        if (boundary or height < info["height"] or height <= tx.nLockTime
-                or height >= record.effective_height - info["min_delay"] - 100):
+        if not key_change_window(tx, record, tmpl, info):
             continue
         selected.append((path, raw))
     # Only one transaction can spend the current anchor. Other files remain
@@ -550,13 +656,14 @@ def sign_key_block(block, index, tmpl, keys, secret):
         require(verify_signet_slh_signature(block, keys.slhdsa128s, challenge), "local SLH-DSA verification failed")
 
 
-def drop_template_tail(tmpl):
+def drop_template_tail(tmpl, *, log=True):
     require(tmpl["transactions"], "block exceeds 4,000,000 WU without any removable template transactions")
     tx = tmpl["transactions"].pop()
     fee = tx["fee"]
     require(isinstance(fee, int), "template transaction fee is not an integer")
     tmpl["coinbasevalue"] -= fee
-    print(f"weight trim: dropped {tx.get('txid', 'template tail')}, fee {fee} sat", flush=True)
+    if log:
+        print(f"weight trim: dropped {tx.get('txid', 'template tail')}, fee {fee} sat", flush=True)
 
 
 def mine_key_block(tmpl, info, extra_raw_txs):
@@ -612,9 +719,6 @@ def mine_key_block(tmpl, info, extra_raw_txs):
             planned = list(extra_raw_txs)
             queued = []
             continue
-        if land and verdict in ("bad-signet-pqblk", "bad-signet-slhblk", "bad-signet-keyland"):
-            remember_refused_landing(pending["record_sha256"].lower())
-            alert(f"node refused landing proposal: {verdict}; next process will let it lapse")
         require(verdict is None, f"block proposal failed: {verdict}")
         if approved:
             trial = copy.deepcopy(block)
@@ -638,13 +742,15 @@ def mine_key_block(tmpl, info, extra_raw_txs):
         # present for the weight check, so pass None to append it exactly once.
         block = miner.finish_block(block, None, GRIND)
         blockhex = block.serialize().hex()
+        if intent or land:
+            remember_attempt(block, tmpl, info, "land" if land else "intent")
         result = cli_stdin("submitblock", blockhex, wallet=False)
         if land and result in ("bad-signet-pqblk", "bad-signet-slhblk", "bad-signet-keyland"):
             remember_refused_landing(pending["record_sha256"].lower())
             alert(f"node refused landing: {result}; next process will let it lapse")
         if not result:
-            for path, _ in queued:
-                os.unlink(path)
+            for path, raw in queued:
+                archive_key_change(path, raw, block_hash=block.hash_hex, height=tmpl["height"])
         return blockhex, (block.hash_hex if not result else None), (result or None)
 
 
@@ -720,6 +826,88 @@ def cmd_mine(args):
             record("mine", height=height, blockhash=blockhash)
         else:
             print(f"height {height} {blockhash}")
+
+
+def trial_key_block(tmpl, info):
+    """Sign a next-block candidate using only pending seeds, without state or RPC writes."""
+    from test_framework.signet_pq import add_signet_pq_signature, add_signet_solution, verify_signet_pq_signature
+    from test_framework.signet_slh import (
+        program_slh_pubkey, program_slh_signer, set_signet_slh_signature,
+        signet_slh_message, verify_signet_slh_signature,
+    )
+    pending = info["pending"]
+    require(pending is not None and info["next_block"] is not None, "no pending keys to trial-sign")
+    require(info["tip_hash"] == tmpl["previousblockhash"] and info["tip_height"] + 1 == tmpl["height"]
+            and info["next_block"]["height"] == tmpl["height"], "trial template and key state have different tips; retry")
+    require(PQ_BLOCK_FROM and SLH_BLOCK_FROM, "trial signing needs the block signature start heights")
+    keys = rpc_key_set(pending)
+    current = rpc_key_set(info["next_block"])
+    secret = None
+    require(os.path.isdir(TRIAL_KEY_DIR), "pending ML-DSA seed directory is missing")
+    for name in sorted(os.listdir(TRIAL_KEY_DIR)):
+        if name.startswith(".") or not name.endswith(".seed"):
+            continue
+        pubkey, candidate = pq_key(os.path.join(TRIAL_KEY_DIR, name))
+        if pubkey == keys.mldsa44:
+            secret = candidate
+            break
+    require(secret is not None, "pending ML-DSA seed is missing or does not match pending")
+    changed_slh = keys.slhdsa128s != current.slhdsa128s
+    slh_file = os.path.join(TRIAL_KEY_DIR, "slh-key")
+    if changed_slh:
+        require(os.path.isfile(slh_file), "pending SLH key file is missing")
+        require(program_slh_pubkey(SLH_SIGNER, slh_file, timeout=SLH_PUBKEY_TIMEOUT) == keys.slhdsa128s,
+                "trial SLH key does not match pending")
+    step = info["next_block"]["step"]
+    reward = reward_spk()
+    tmpl = copy.deepcopy(tmpl)
+    while True:
+        block, index = prepare_key_block(tmpl, reward, info, intent=step == "intent", land=step == "land")
+        require(index is not None, "trial signing requires the M4-B output")
+        challenge = bytes.fromhex(tmpl["signet_challenge"])
+        if changed_slh:
+            message = signet_slh_message(block, challenge)
+            signature = program_slh_signer(SLH_SIGNER, slh_file, pubkey=keys.slhdsa128s,
+                                           timeout=SLH_SIGN_TIMEOUT)(message)
+        else:
+            # The pending pod has no in-force SLH secret. M2 covers this explicit
+            # full-size zero signature, not the producer's eventual SLH signature.
+            message = signet_slh_message(block, challenge)
+            signature = bytes(7856)
+        set_signet_slh_signature(block, index, signature, challenge, message)
+        add_signet_pq_signature(block, secret, challenge, rnd=os.urandom(32))
+        require(verify_signet_pq_signature(block, keys.mldsa44, challenge), "trial ML-DSA verification failed")
+        if changed_slh:
+            require(verify_signet_slh_signature(block, keys.slhdsa128s, challenge), "trial SLH verification failed")
+        # A worst-size classical solution reserves weight but is not a signature.
+        # Both PQ message helpers remove this push when calculating their message.
+        add_signet_solution(block, bytes(79))
+        if block.get_weight() <= MAX_BLOCK_WEIGHT:
+            return block, changed_slh
+        drop_template_tail(tmpl, log=False)
+
+
+def cmd_trial(args):
+    require(args.poll_interval > 0, "trial poll interval must be positive")
+    last_tip = None
+    while True:
+        try:
+            info = block_key_info()
+            require(info is not None, "trial signing needs getblockkeyinfo")
+            if info["pending"] is not None and info["tip_hash"] != last_tip:
+                tmpl = cli_json("getblocktemplate", '{"rules":["signet","segwit"]}', wallet=False)
+                last_tip = info["tip_hash"]
+                _, changed_slh = trial_key_block(tmpl, info)
+                print(f"trial height {tmpl['height']} parent {info['tip_hash']} "
+                      f"record {info['pending']['record_sha256']} ML-DSA verified; "
+                      f"SLH {'verified' if changed_slh else 'in-force placeholder'}", flush=True)
+        except (RuntimeError, subprocess.SubprocessError, OSError, ValueError) as e:
+            alert(f"trial signing failed: {e}")
+            if args.once:
+                return 1
+        if args.once:
+            return 0
+        time.sleep(args.poll_interval)
 
 
 # ----------------------------------------------------------------- P2MR ----
@@ -1108,6 +1296,10 @@ def main():
     s.add_argument("--quiet", action="store_true",
                    help="print one line per block, write nothing to the evidence log")
     s.set_defaults(fn=cmd_mine)
+    s = sub.add_parser("trial")
+    s.add_argument("--once", action="store_true", help="check the current pending candidate and exit")
+    s.add_argument("--poll-interval", type=float, default=5)
+    s.set_defaults(fn=cmd_trial)
     s = sub.add_parser("addr")
     s.set_defaults(fn=cmd_addr)
     s = sub.add_parser("fund")
