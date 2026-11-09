@@ -1,0 +1,131 @@
+From f79fec63c7c1753ad2c55771a8c880171ca04812 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 15:07:00 -0700
+Subject: [PATCH 154/162] rpc, chainparams: -signetmockable allows the mock
+ time and connection RPCs on a custom signet
+
+setmocktime, mockscheduler and addconnection are for regtest only, so a functional test of a
+custom signet could not mock time or open outbound test connections. -signetmockable, a debug
+option, makes a custom signet mockable as regtest is. It requires -signetchallenge and is refused
+on the default signet and on the Ark-0 signet. addconnection now checks IsMockableChain(), as
+setmocktime and mockscheduler do; without the option no chain but regtest is mockable.
+---
+ src/chainparams.cpp                 | 13 +++++++++++++
+ src/chainparamsbase.cpp             |  1 +
+ src/kernel/chainparams.cpp          |  2 +-
+ src/kernel/chainparams.h            |  6 ++++++
+ src/rpc/net.cpp                     |  2 +-
+ src/test/signet_blockkeys_tests.cpp | 18 ++++++++++++++++++
+ 6 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/src/chainparams.cpp b/src/chainparams.cpp
+index d5df56b..ac26af0 100644
+--- a/src/chainparams.cpp
++++ b/src/chainparams.cpp
+@@ -217,6 +217,19 @@ void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& option
+             }
+         }
+     }
++    // A test switch: the mock time and connection RPCs of regtest, only on a custom signet of its own.
++    if (args.GetBoolArg("-signetmockable", false)) {
++        if (!options.challenge) {
++            throw std::runtime_error("-signetmockable requires -signetchallenge.");
++        }
++        if (IsDefaultSignetChallenge(*options.challenge)) {
++            throw std::runtime_error("-signetmockable cannot be used on the default signet, whose rules are fixed in the code.");
++        }
++        if (IsArk0SignetChallenge(*options.challenge)) {
++            throw std::runtime_error("-signetmockable cannot be used on the Ark-0 signet, whose rules are fixed in the code.");
++        }
++        options.mockable = true;
++    }
+     if (!args.GetArgs("-signetpowtargetspacing").empty()) {
+         const auto values = args.GetArgs("-signetpowtargetspacing");
+         if (values.size() != 1) {
+diff --git a/src/chainparamsbase.cpp b/src/chainparamsbase.cpp
+index e83f7b4..f762d1c 100644
+--- a/src/chainparamsbase.cpp
++++ b/src/chainparamsbase.cpp
+@@ -32,6 +32,7 @@ void SetupChainParamsBaseOptions(ArgsManager& argsman)
+     argsman.AddArg("-signetlatticetripwire=<height>@<txid:vout>[,<txid:vout>...]", "Execute P2MR leaves of leaf version 0xe2 from <height> (at least 1) on, their elliptic curve signature checks following the tripwire of leaf version 0xe0, and from there fail their OP_CHECKMLDSA44 checks with a non-empty signature in every block whose parent leaves one of these lattice tripwire outputs missing: spent, never created, or created at or above <height>; see doc/p2mr-lattice-tripwire.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. On a signet it requires -signetchallenge, -signetmldsa44, -signettripwire and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code; on regtest it sets the height of p2mr_lattice_tripwire, which must be at or above those of p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s (only for signet and regtest networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetstanding=<height>@<txid:vout>[,<txid:vout>...]@<txid:vout>[,<txid:vout>...]", "Execute P2MR leaves of leaf version 0xe4 from <height> (at least 1) on, and from there fail their elliptic curve signature checks in every block whose parent leaves one of the first list of tripwire outputs missing, and their OP_CHECKMLDSA44 checks with a non-empty signature in every block whose parent leaves one of the second list missing: spent, never created, or created at or above <height>; see doc/p2mr-standing.md. The outputs may also be tripwire outputs of -signettripwire or -signetlatticetripwire. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. On a signet it requires -signetchallenge, -signetmldsa44, -signettripwire and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code; on regtest it sets the height of p2mr_standing, which must be at or above those of p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s (only for signet and regtest networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetblockkeys=<height>@<txid>:<vout>,<cold pubkey>[,<min_delay>,<max_delay>]", "From <height> on, check the ML-DSA-44 and SLH-DSA-SHA2-128s block signatures against the keys in force, which follow a key anchor starting at <txid>:<vout>, an output created below <height> to the anchor script of <cold pubkey> (32 bytes, hex), and require every block to refer to the current key anchor; a key change, which only the cold key can make, lands between <min_delay> and <max_delay> blocks after the block that holds it (by default 1920 and 20160); see doc/signet-blockkeys.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. Requires -signetchallenge, and -signetpqblock, -signetslhblock and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
++    argsman.AddArg("-signetmockable", "Allow setmocktime, mockscheduler and addconnection, as on regtest, for testing. Requires -signetchallenge, and is refused on the default signet and the Ark-0 signet (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-signetslhdsa128s=<height>", "Execute OP_CHECKSLHDSA128S in P2MR leaves from <height> (at least 1) on; see doc/p2mr-slhdsa128s.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. Requires -signetchallenge, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+ }
+ 
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index 0756b99..3551303 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -982,7 +982,7 @@ public:
+         bech32_hrp = "tb";
+ 
+         fDefaultConsistencyChecks = false;
+-        m_is_mockable_chain = false;
++        m_is_mockable_chain = options.mockable;
+ 
+         // Generated by headerssync-params.py on 2026-02-25.
+         m_headers_sync_params = HeadersSyncParams{
+diff --git a/src/kernel/chainparams.h b/src/kernel/chainparams.h
+index f4814f2..dd01584 100644
+--- a/src/kernel/chainparams.h
++++ b/src/kernel/chainparams.h
+@@ -560,6 +560,12 @@ public:
+          * and with pq_block, slh_block and slhdsa128s_height at or below its height.
+          */
+         std::optional<Consensus::SignetBlockKeys> block_keys{};
++        /**
++         * Whether the mock time and connection RPCs of regtest are allowed (-signetmockable), for
++         * testing. Only accepted together with a challenge of its own that is neither the Ark-0
++         * signet's nor the default signet's.
++         */
++        bool mockable{false};
+     };
+ 
+     /**
+diff --git a/src/rpc/net.cpp b/src/rpc/net.cpp
+index 9ed7410..4d9f82c 100644
+--- a/src/rpc/net.cpp
++++ b/src/rpc/net.cpp
+@@ -414,7 +414,7 @@ static RPCHelpMan addconnection()
+         },
+         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+ {
+-    if (Params().GetChainType() != ChainType::REGTEST) {
++    if (!Params().IsMockableChain()) {
+         throw std::runtime_error("addconnection is for regression testing (-regtest mode) only.");
+     }
+ 
+diff --git a/src/test/signet_blockkeys_tests.cpp b/src/test/signet_blockkeys_tests.cpp
+index 12d2602..f7633b2 100644
+--- a/src/test/signet_blockkeys_tests.cpp
++++ b/src/test/signet_blockkeys_tests.cpp
+@@ -1561,6 +1561,24 @@ BOOST_AUTO_TEST_CASE(option)
+     }
+ }
+ 
++// -signetmockable: the mock time and connection RPCs of regtest, only on a custom signet of its own.
++BOOST_AUTO_TEST_CASE(mockable)
++{
++    BOOST_CHECK(MakeParams({{"-signetchallenge", "51"}, {"-signetmockable", "1"}})->IsMockableChain());
++    BOOST_CHECK(!MakeParams({{"-signetchallenge", "51"}, {"-signetmockable", "0"}})->IsMockableChain());
++    BOOST_CHECK(!MakeParams({{"-signetchallenge", "51"}})->IsMockableChain());
++    BOOST_CHECK(MakeParams(With(BaseOptions(), "-signetmockable", "1"))->IsMockableChain());
++    Fails({{"-signetmockable", "1"}}, "-signetmockable requires -signetchallenge.");
++    Fails({{"-signetchallenge", std::string{ARK0_CHALLENGE}}, {"-signetmockable", "1"}},
++          "-signetmockable cannot be used on the Ark-0 signet, whose rules are fixed in the code.");
++    Fails({{"-signetchallenge", std::string{DEFAULT_CHALLENGE}}, {"-signetmockable", "1"}},
++          "-signetmockable cannot be used on the default signet, whose rules are fixed in the code.");
++    // Only regtest is mockable without it.
++    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::TESTNET4, ChainType::SIGNET, ChainType::REGTEST}) {
++        BOOST_CHECK_EQUAL(CreateChainParams(ArgsManager{}, chain)->IsMockableChain(), chain == ChainType::REGTEST);
++    }
++}
++
+ // The constants of the Ark-0 signet, and the two version bits on every signet.
+ BOOST_AUTO_TEST_CASE(ark0)
+ {
+-- 
+2.49.0.windows.1
+

@@ -1,0 +1,318 @@
+From e750da1d136e5e8063b9a23b22e258d273317cf5 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 15:25:06 -0700
+Subject: [PATCH 160/162] fuzz: the form checks of the block key rules in
+ CheckBlock, the keys of a block from its ancestors, and the startup decision
+ of the migration
+
+---
+ src/test/fuzz/CMakeLists.txt             |   1 +
+ src/test/fuzz/signet_blockkeys_state.cpp | 147 +++++++++++++++++++++++
+ src/test/fuzz/signet_blocksig.cpp        |  66 +++++++++-
+ 3 files changed, 213 insertions(+), 1 deletion(-)
+ create mode 100644 src/test/fuzz/signet_blockkeys_state.cpp
+
+diff --git a/src/test/fuzz/CMakeLists.txt b/src/test/fuzz/CMakeLists.txt
+index bd15962..bf38853 100644
+--- a/src/test/fuzz/CMakeLists.txt
++++ b/src/test/fuzz/CMakeLists.txt
+@@ -120,6 +120,7 @@ add_executable(fuzz
+   signature_checker.cpp
+   signet.cpp
+   signet_blockkeys.cpp
++  signet_blockkeys_state.cpp
+   signet_blocksig.cpp
+   slhdsa128s_verify.cpp
+   socks5.cpp
+diff --git a/src/test/fuzz/signet_blockkeys_state.cpp b/src/test/fuzz/signet_blockkeys_state.cpp
+new file mode 100644
+index 0000000..46b2d7c
+--- /dev/null
++++ b/src/test/fuzz/signet_blockkeys_state.cpp
+@@ -0,0 +1,147 @@
++// Copyright (c) 2026 The Bitcoin Core developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <chain.h>
++#include <consensus/params.h>
++#include <crypto/mldsa44.h>
++#include <crypto/slhdsa128s.h>
++#include <signet_keys.h>
++#include <test/fuzz/FuzzedDataProvider.h>
++#include <test/fuzz/fuzz.h>
++#include <test/fuzz/util.h>
++#include <txdb.h>
++#include <uint256.h>
++#include <util/check.h>
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <optional>
++#include <vector>
++
++namespace {
++SignetKeySet Keys(FuzzedDataProvider& provider)
++{
++    return {std::vector<unsigned char>(MLDSA44_PUBKEY_SIZE, provider.ConsumeIntegral<uint8_t>()),
++            std::vector<unsigned char>(SLHDSA128S_PUBKEY_SIZE, provider.ConsumeIntegral<uint8_t>())};
++}
++} // namespace
++
++FUZZ_TARGET(signet_blockkeys_keys_for)
++{
++    FuzzedDataProvider provider{buffer.data(), buffer.size()};
++    const int height{provider.ConsumeIntegralInRange<int>(1, 16)};
++    Consensus::Params params{};
++    const auto initial{Keys(provider)};
++    params.signet_pq_block = Consensus::SignetPQBlock{1, initial.mldsa44};
++    params.signet_slh_block = Consensus::SignetSLHBlock{1, initial.slhdsa128s};
++    params.signet_block_keys = Consensus::SignetBlockKeys{height, {}, {}, 2, 12};
++    const bool legal{provider.ConsumeBool()};
++    struct Node {
++        std::unique_ptr<CBlockIndex> index;
++        SignetKeyAnchorState state; // Full state after this block, including a pending record.
++        bool valid;
++        size_t parent;
++    };
++    const size_t count{provider.ConsumeIntegralInRange<size_t>(1, 128)};
++    std::vector<uint256> hashes(count);
++    std::vector<Node> tree;
++    std::map<uint256, SignetKeySet> intents;
++    for (size_t i{0}; i < count; ++i) {
++        const size_t parent_index{i == 0 ? 0 : provider.ConsumeBool() ? i - 1 : provider.ConsumeIntegralInRange<size_t>(0, i - 1)};
++        const Node* parent{i == 0 ? nullptr : &tree[parent_index]};
++        auto index{std::make_unique<CBlockIndex>()};
++        index->pprev = parent ? parent->index.get() : nullptr;
++        index->nHeight = parent ? parent->index->nHeight + 1 : 0;
++        index->nVersion = provider.ConsumeIntegral<int32_t>();
++        hashes[i] = uint256{static_cast<uint8_t>(i + 1)};
++        index->phashBlock = &hashes[i];
++        index->BuildSkip();
++        auto state{parent ? parent->state : SignetKeyAnchorState{{}, 0, 0, std::nullopt}};
++        bool valid{!parent || parent->valid};
++        if (index->nHeight >= height) {
++            const bool can_land{state.record && state.record->current != state.record->next};
++            const int64_t effective{state.record ? int64_t{state.record->effective_height} : -1};
++            if (legal) {
++                index->nVersion &= ~((1 << Consensus::SIGNET_KEY_INTENT_BIT) | (1 << Consensus::SIGNET_KEY_LAND_BIT));
++                if (can_land && effective == index->nHeight + 1 && provider.ConsumeBool()) {
++                    index->nVersion |= 1 << Consensus::SIGNET_KEY_INTENT_BIT;
++                } else if (can_land && effective == index->nHeight &&
++                           parent && SignetKeyIntentBit(parent->index->nVersion) && provider.ConsumeBool()) {
++                    index->nVersion |= 1 << Consensus::SIGNET_KEY_LAND_BIT;
++                }
++            }
++            const bool intent{SignetKeyIntentBit(index->nVersion)}, land{SignetKeyLandBit(index->nVersion)};
++            if (intent && (!can_land || effective != index->nHeight + 1)) valid = false;
++            if (land && (!can_land || effective != index->nHeight ||
++                         !parent || parent->index->nHeight < height || !SignetKeyIntentBit(parent->index->nVersion))) valid = false;
++            const auto in_force{SignetKeysInForce(state, index->nHeight, index->nVersion, index->pprev, params)};
++            if (intent) {
++                // A full-state history has the same N as the intent's body. The persisted table
++                // contains an arbitrary subset, including entries on unrelated branches.
++                const auto next{can_land ? state.record->next : Keys(provider)};
++                if (provider.ConsumeBool()) intents.emplace(hashes[i], next);
++            } else if (provider.ConsumeBool()) {
++                // A new record enters the full state after this block is checked. Intent blocks
++                // cannot contain a key change; ordinary blocks can replace, revoke or schedule one.
++                const auto delay{provider.ConsumeIntegralInRange<uint32_t>(2, 12)};
++                state.record = SignetKeyRecord{{}, static_cast<uint32_t>(index->nHeight) + delay, in_force, Keys(provider)};
++            }
++        }
++        if (!SignetKeyIntentBit(index->nVersion) && provider.ConsumeBool()) intents.emplace(hashes[i], Keys(provider));
++        tree.push_back({std::move(index), std::move(state), valid, parent_index});
++    }
++    SignetLandingCache cache;
++    for (size_t query{0}; query < 2 * count; ++query) {
++        const auto& node{tree[query < count ? count - query - 1 : provider.ConsumeIntegralInRange<size_t>(0, count - 1)]};
++        const auto& index{*node.index};
++        const auto source{GetSignetKeysSource(index, height, &cache)};
++        const auto plain{GetSignetKeysSource(index, height)};
++        Assert(source.kind == plain.kind && source.intent == plain.intent);
++        // Independent forward evaluation of all headers on this branch.
++        std::vector<const CBlockIndex*> branch;
++        for (const CBlockIndex* p{&index}; p; p = p->pprev) branch.push_back(p);
++        const CBlockIndex* latest{nullptr};
++        for (auto it{branch.rbegin()}; it != branch.rend(); ++it) {
++            if ((*it)->nHeight >= height && SignetKeyLandBit((*it)->nVersion)) latest = *it;
++        }
++        if (!latest) {
++            Assert(source.kind == SignetKeysSource::Kind::INITIAL);
++        } else if (!latest->pprev || latest->pprev->nHeight < height || !SignetKeyIntentBit(latest->pprev->nVersion)) {
++            Assert(source.kind == SignetKeysSource::Kind::INVALID);
++            continue;
++        } else {
++            Assert(source.kind == SignetKeysSource::Kind::ANNOUNCED && source.intent == latest->pprev);
++            if (!intents.contains(source.intent->GetBlockHash())) continue; // Wait for the body.
++        }
++        if (!node.valid) continue; // Full-state equivalence is defined on valid histories.
++        const auto from_headers{latest ? intents.at(source.intent->GetBlockHash()) : initial};
++        // The node's own new record takes effect only for its children.
++        const auto& parent_state{index.pprev ? tree[node.parent].state : node.state};
++        Assert(SignetKeysInForce(parent_state, index.nHeight, index.nVersion, index.pprev, params) == from_headers);
++    }
++}
++
++FUZZ_TARGET(signet_blockkeys_migration)
++{
++    FuzzedDataProvider provider{buffer.data(), buffer.size()};
++    // A small pool reaches equal tags as well as unrelated hashes and absent keys.
++    const std::array<uint256, 4> hashes{{{}, ConsumeUInt256(provider), ConsumeUInt256(provider), ConsumeUInt256(provider)}};
++    const auto hash{[&] { return hashes[provider.ConsumeIntegralInRange<size_t>(0, hashes.size() - 1)]; }};
++    const bool wiped{provider.ConsumeBool()}, created{provider.ConsumeBool()}, pruned{provider.ConsumeBool()};
++    const std::optional<uint32_t> validated{provider.ConsumeBool() ? std::optional{provider.ConsumeIntegral<uint32_t>()} : std::nullopt};
++    const auto best{hash()}, last{hash()}, flushing{hash()};
++    std::vector<uint256> heads;
++    const size_t count{provider.ConsumeIntegralInRange<size_t>(0, 4)};
++    for (size_t i{0}; i < count; ++i) heads.push_back(hash());
++    const auto result{GetSignetKeyMigration(wiped || created, validated.has_value(), best, heads, last, flushing, pruned)};
++    const bool row1{(wiped || created) && heads.empty()};
++    const bool row2{!wiped && !created && validated && heads.empty() && !best.IsNull() && best == last};
++    const bool row3{!wiped && !created && validated && heads.size() == 2 && !flushing.IsNull() && flushing == heads.front()};
++    Assert((result == SignetKeyMigration::EMPTY) == row1);
++    Assert((result == SignetKeyMigration::TRUSTED) == (row2 || row3));
++    if (!row1 && !row2 && !row3) Assert(result == (pruned ? SignetKeyMigration::REINDEX : SignetKeyMigration::REBUILD));
++}
+diff --git a/src/test/fuzz/signet_blocksig.cpp b/src/test/fuzz/signet_blocksig.cpp
+index ce6e9fe..8be6714 100644
+--- a/src/test/fuzz/signet_blocksig.cpp
++++ b/src/test/fuzz/signet_blocksig.cpp
+@@ -6,6 +6,7 @@
+ // (SLH-DSA-SHA2-128s, doc/signet-slhblock.md), on a custom signet that requires both: the
+ // `signet` target runs on the default signet, which has neither rule, so nothing reached them.
+ 
++#include <arith_uint256.h>
+ #include <chainparams.h>
+ #include <common/args.h>
+ #include <consensus/amount.h>
+@@ -15,10 +16,12 @@
+ #include <crypto/mldsa44.h>
+ #include <crypto/slhdsa128s.h>
+ #include <logging.h>
++#include <pow.h>
+ #include <primitives/block.h>
+ #include <primitives/transaction.h>
+ #include <script/script.h>
+ #include <signet.h>
++#include <signet_keys.h>
+ #include <streams.h>
+ #include <test/fuzz/FuzzedDataProvider.h>
+ #include <test/fuzz/fuzz.h>
+@@ -26,6 +29,7 @@
+ #include <test/util/setup_common.h>
+ #include <util/chaintype.h>
+ #include <util/check.h>
++#include <validation.h>
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -39,13 +43,18 @@ namespace {
+ //! Rules from height 1 (enforced) and from the highest height (below it, only a verdict for the log).
+ std::unique_ptr<const CChainParams> g_enforced;
+ std::unique_ptr<const CChainParams> g_below;
++std::unique_ptr<const CChainParams> g_keys;
+ 
+-std::unique_ptr<const CChainParams> BlockSigParams(int height)
++std::unique_ptr<const CChainParams> BlockSigParams(int height, bool block_keys = false)
+ {
+     ArgsManager args;
+     args.ForceSetArg("-signetchallenge", "51");
+     args.ForceSetArg("-signetpqblock", std::string(2 * MLDSA44_PUBKEY_SIZE, 'a') + "@" + std::to_string(height));
+     args.ForceSetArg("-signetslhblock", std::string(2 * SLHDSA128S_PUBKEY_SIZE, 'b') + "@" + std::to_string(height));
++    if (block_keys) {
++        args.ForceSetArg("-signetslhdsa128s", "1");
++        args.ForceSetArg("-signetblockkeys", "1@" + std::string(64, '1') + ":0," + std::string(64, 'c') + ",5,50");
++    }
+     return CreateChainParams(args, ChainType::SIGNET);
+ }
+ 
+@@ -135,6 +144,56 @@ CBlock ConsumeBlock(FuzzedDataProvider& provider)
+     block.hashMerkleRoot = BlockMerkleRoot(block);
+     return block;
+ }
++
++void CheckKeyForms(FuzzedDataProvider& provider)
++{
++    CMutableTransaction coinbase;
++    coinbase.vin.resize(1);
++    coinbase.vin[0].scriptSig = CScript() << provider.ConsumeIntegralInRange<int>(1, 1'000'000) << OP_0;
++    CBlock block;
++    block.nVersion = provider.ConsumeIntegral<int32_t>();
++    if (SignetKeyIntentBit(block.nVersion)) {
++        const SignetKeySet keys{Bytes(provider, MLDSA44_PUBKEY_SIZE), Bytes(provider, SLHDSA128S_PUBKEY_SIZE)};
++        coinbase.vout.emplace_back(0, SignetKeyNextScript(keys));
++    }
++    coinbase.vout.emplace_back(0, SignetKeyRefScript(COutPoint{Txid::FromUint256(ConsumeUInt256(provider)), provider.ConsumeIntegral<uint32_t>()}));
++    // Mutate the key outputs independently of the signature forms and the signet solution.
++    for (auto& output : coinbase.vout) {
++        auto& script{output.scriptPubKey};
++        if (provider.ConsumeBool()) script[provider.ConsumeIntegralInRange<size_t>(0, script.size() - 1)] = provider.ConsumeIntegral<uint8_t>();
++        if (provider.ConsumeBool()) script.resize(provider.ConsumeIntegralInRange<size_t>(0, script.size()));
++        if (provider.ConsumeBool()) output.nValue = 1;
++    }
++    if (provider.ConsumeBool()) coinbase.vout.push_back(coinbase.vout.back());
++    std::vector<unsigned char> slh{SIGNET_SLH_SCRIPT_PREFIX.begin(), SIGNET_SLH_SCRIPT_PREFIX.end()};
++    const auto slh_sig{Bytes(provider, SLHDSA128S_SIGNATURE_SIZE)};
++    slh.insert(slh.end(), slh_sig.begin(), slh_sig.end());
++    coinbase.vout.emplace_back(0, CScript(slh.begin(), slh.end()));
++    auto commitment{COMMITMENT_PREFIX};
++    commitment.resize(38);
++    std::vector<unsigned char> pq{SIGNET_PQ_HEADER.begin(), SIGNET_PQ_HEADER.end()};
++    pq.push_back(SIGNET_PQ_VERSION);
++    const auto pq_sig{Bytes(provider, MLDSA44_SIGNATURE_SIZE)};
++    pq.insert(pq.end(), pq_sig.begin(), pq_sig.end());
++    coinbase.vout.emplace_back(0, CScript(commitment.begin(), commitment.end()) << pq);
++    block.vtx.push_back(MakeTransactionRef(std::move(coinbase)));
++    block.hashMerkleRoot = BlockMerkleRoot(block);
++    auto params{g_keys->GetConsensus()};
++    // Easy proof of work makes the signature and key forms reachable on every input.
++    block.nBits = 0x207fffff;
++    params.powLimit = ArithToUint256(arith_uint256{}.SetCompact(block.nBits));
++    while (!CheckProofOfWork(block.GetHash(), block.nBits, params)) ++block.nNonce;
++    BlockValidationState basic;
++    if (!CheckBlock(block, basic, params, /*fCheckPOW=*/false)) return;
++    Assert(CheckSignetBlockSolution(block, params));
++    Assert(SignetPQBlockSignature(block) && SignetSLHBlockSignature(block));
++    const bool forms{SignetKeyRef(block).has_value() && CheckSignetKeyNextForm(block)};
++    BlockValidationState state;
++    Assert(CheckBlock(block, state, params) == forms);
++    if (!forms) {
++        Assert(state.GetRejectReason() == (SignetKeyRef(block) ? "bad-signet-keynext" : "bad-signet-keyref"));
++    }
++}
+ } // namespace
+ 
+ void initialize_signet_blocksig()
+@@ -142,6 +201,7 @@ void initialize_signet_blocksig()
+     static const auto testing_setup = MakeNoLogFileContext<>(ChainType::SIGNET);
+     g_enforced = BlockSigParams(1);
+     g_below = BlockSigParams(std::numeric_limits<int>::max() - 1);
++    g_keys = BlockSigParams(1, true);
+     // Below the height the checks only run with -debug=validation: let them run.
+     LogInstance().EnableCategory(BCLog::VALIDATION);
+     LogInstance().SetCategoryLogLevel("validation", "debug");
+@@ -150,6 +210,8 @@ void initialize_signet_blocksig()
+ FUZZ_TARGET(signet_blocksig, .init = initialize_signet_blocksig)
+ {
+     FuzzedDataProvider provider{buffer.data(), buffer.size()};
++    FuzzedDataProvider keys_provider{buffer.data(), buffer.size()};
++    CheckKeyForms(keys_provider);
+     std::optional<CBlock> block;
+     if (provider.ConsumeBool()) {
+         block = ConsumeDeserializable<CBlock>(provider, TX_WITH_WITNESS);
+@@ -157,6 +219,8 @@ FUZZ_TARGET(signet_blocksig, .init = initialize_signet_blocksig)
+         block = ConsumeBlock(provider);
+     }
+     if (!block) return;
++    BlockValidationState state;
++    (void)CheckBlock(*block, state, g_keys->GetConsensus());
+     const CScript challenge{0x51};
+ 
+     // The height a block commits to, when it is a single opcode OP_0 to OP_16 (CScript() << n).
+-- 
+2.49.0.windows.1
+

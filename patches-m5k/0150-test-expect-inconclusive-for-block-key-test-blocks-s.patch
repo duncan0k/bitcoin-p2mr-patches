@@ -1,0 +1,170 @@
+From 067a9c7721d2b0e7cdf3fa943bfa69521ef83138 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 13:44:10 -0700
+Subject: [PATCH 150/162] test: expect inconclusive for block key test blocks
+ stored but not connected
+
+submitblock returns "inconclusive" for a valid block that is stored but not connected:
+a sibling with the same work as the tip, or a branch that still has less work. The block
+key tests expected null there, on nodes with and without the rules alike.
+
+test_a0_guard offered the comparison node two siblings of equal work; it now invalidates
+the first, so that the second is connected too. The other cases expect inconclusive until
+the branch has more work than the tip.
+---
+ test/functional/feature_signet_blockkeys.py   |  9 ++++---
+ .../feature_signet_blockkeys_migration.py     | 13 ++++++---
+ .../feature_signet_blockkeys_reorg.py         | 27 ++++++++++---------
+ 3 files changed, 30 insertions(+), 19 deletions(-)
+
+diff --git a/test/functional/feature_signet_blockkeys.py b/test/functional/feature_signet_blockkeys.py
+index 7861858..b48e77f 100644
+--- a/test/functional/feature_signet_blockkeys.py
++++ b/test/functional/feature_signet_blockkeys.py
+@@ -212,6 +212,8 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         for _ in range(2):
+             rejected = self.reject(self.unsigned(), "bad-signet-keyref", stored_header=True)
+             assert_equal(self.nodes[1].submitblock(rejected.serialize().hex()), None)
++            # The next sibling has equal work; give the comparison node the same parent again.
++            self.nodes[1].invalidateblock(rejected.hash_hex)
+         for node in self.nodes:
+             node.invalidateblock(spent.hash_hex)
+             assert_equal(node.getblockcount(), ANCHOR_HEIGHT)
+@@ -457,11 +459,12 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+                 assert_equal(self.nodes[0].getbestblockhash(), operator_tip)
+             else:
+                 # Genuine intent permits an alternative landing even after the operator lapsed.
+-                assert_equal(self.nodes[0].submitblock(attacker.serialize().hex()), None)
++                # The branch is stored, but connected only once it has more work than the tip.
++                assert_equal(self.nodes[0].submitblock(attacker.serialize().hex()), "inconclusive")
+                 parent = attacker
+-                for height in (e + 1, e + 2):
++                for height, expected in ((e + 1, "inconclusive"), (e + 2, None)):
+                     parent = self.signed(self.unsigned(tmpl=self.branch_template(landing_template, parent, height)), following)
+-                    assert_equal(self.nodes[0].submitblock(parent.serialize().hex()), None)
++                    assert_equal(self.nodes[0].submitblock(parent.serialize().hex()), expected)
+                 assert_equal(self.nodes[0].getbestblockhash(), parent.hash_hex)
+                 assert_equal(self.nodes[0].getblockkeyinfo()["last_change"],
+                              {"height": e, "result": "landed", "block": attacker.hash_hex})
+diff --git a/test/functional/feature_signet_blockkeys_migration.py b/test/functional/feature_signet_blockkeys_migration.py
+index fec3eb8..3b6096a 100644
+--- a/test/functional/feature_signet_blockkeys_migration.py
++++ b/test/functional/feature_signet_blockkeys_migration.py
+@@ -72,7 +72,9 @@ class SignetBlockKeysMigrationTest(SignetBlockKeysTest):
+             assert_equal(old.getbestblockhash(), intent.hash_hex)
+             self.until(effective + 1)
+             for height in range(effective - 1, effective + 2):
+-                assert_equal(old.submitblock(source.getblock(source.getblockhash(height), 0)), None)
++                # The source's block at the intent height only ties with the side intent.
++                expected = "inconclusive" if height == effective - 1 else None
++                assert_equal(old.submitblock(source.getblock(source.getblockhash(height), 0)), expected)
+             with old.assert_debug_log(["rebuilding it from the blocks on disk"]):
+                 self.restart_node(1, extra_args=self.rules.copy())
+             # The old run could not have written this side intent into the key table.
+@@ -84,12 +86,13 @@ class SignetBlockKeysMigrationTest(SignetBlockKeysTest):
+                 assert landing.hash_hex in invalid
+                 self.request_blocks([landing], served=False)
+             else:
+-                assert_equal(old.submitblock(landing.serialize().hex()), None)
++                # Stored on the side branch, which has no more work than the active chain.
++                assert_equal(old.submitblock(landing.serialize().hex()), "inconclusive")
+                 assert_equal(old.getblock(landing.hash_hex, 0), landing.serialize().hex())
+                 # Persist the checked intent table and validate a descendant after restart.
+                 self.restart_node(1, extra_args=self.rules.copy())
+                 child = self.signed(self.unsigned_on(landing, effective + 1), following)
+-                assert_equal(old.submitblock(child.serialize().hex()), None)
++                assert_equal(old.submitblock(child.serialize().hex()), "inconclusive")
+                 assert_equal(old.getblock(child.hash_hex, 0), child.serialize().hex())
+             self.assert_same_state()
+ 
+@@ -126,7 +129,9 @@ class SignetBlockKeysMigrationTest(SignetBlockKeysTest):
+         self.old_follows = False
+         self.until(H5 + 2)
+         for height in range(H5, H5 + 3):
+-            assert_equal(old.submitblock(reference.getblock(reference.getblockhash(height), 0)), None)
++            # Only A's last block has more work than B, so only it is connected.
++            expected = None if height == H5 + 2 else "inconclusive"
++            assert_equal(old.submitblock(reference.getblock(reference.getblockhash(height), 0)), expected)
+         assert_equal(old.getbestblockhash(), reference.getbestblockhash())
+         assert_equal(next(t for t in old.getchaintips() if t["hash"] == branch[-1].hash_hex)["status"], "valid-fork")
+         self.request_blocks(branch, served=True)
+diff --git a/test/functional/feature_signet_blockkeys_reorg.py b/test/functional/feature_signet_blockkeys_reorg.py
+index 4a1abb9..9569492 100644
+--- a/test/functional/feature_signet_blockkeys_reorg.py
++++ b/test/functional/feature_signet_blockkeys_reorg.py
+@@ -55,31 +55,33 @@ class SignetBlockKeysReorgTest(SignetBlockKeysTest):
+         child_b = self.extend(landing_b, effective + 1, keys=following)
+         tip_b = self.extend(child_b, effective + 2, keys=following)
+         for block in (intent_b, landing_b, child_b):
+-            assert_equal(receiver.submitblock(block.serialize().hex()), None)
++            # Stored, but not connected: B has no more work than A yet.
++            assert_equal(receiver.submitblock(block.serialize().hex()), "inconclusive")
+             assert_equal(receiver.getbestblockhash(), self.last_block.hash_hex)
+             assert_equal(receiver.getblock(block.hash_hex, 0), block.serialize().hex())
+         assert_equal(receiver.submitblock(tip_b.serialize().hex()), None)
+         assert_equal(receiver.getbestblockhash(), tip_b.hash_hex)
+         self.assert_keys(following, "landed")
+         # Extend A until it wins again, exercising undo of both the landing and intent.
+-        for _ in range(2):
++        # The first block only ties with B, which the receiver keeps.
++        for expected in ("inconclusive", None):
+             self.mine()
+-            assert_equal(receiver.submitblock(self.last_block.serialize().hex()), None)
++            assert_equal(receiver.submitblock(self.last_block.serialize().hex()), expected)
+         assert_equal(receiver.getbestblockhash(), self.last_block.hash_hex)
+         self.assert_keys(previous, "lapsed")
+         # Both intent entries must survive restart and a second switch to B.
+         self.restart_node(1, extra_args=self.rules.copy())
+-        for height in (effective + 3, effective + 4):
++        for height, expected in ((effective + 3, "inconclusive"), (effective + 4, None)):
+             tip_b = self.extend(tip_b, height, keys=following)
+-            assert_equal(receiver.submitblock(tip_b.serialize().hex()), None)
++            assert_equal(receiver.submitblock(tip_b.serialize().hex()), expected)
+         assert_equal(receiver.getbestblockhash(), tip_b.hash_hex)
+         self.assert_keys(following, "landed")
+         assert_equal(receiver.getblock(intent_a.hash_hex, 0), intent_a.serialize().hex())
+         assert_equal(receiver.getblock(lapse_a.hash_hex, 0), lapse_a.serialize().hex())
+         # Restore agreement through a real, longer A branch for the next case.
+-        for _ in range(2):
++        for expected in ("inconclusive", None):
+             self.mine()
+-            assert_equal(receiver.submitblock(self.last_block.serialize().hex()), None)
++            assert_equal(receiver.submitblock(self.last_block.serialize().hex()), expected)
+         assert_equal(receiver.getbestblockhash(), self.last_block.hash_hex)
+         self.assert_keys(previous, "lapsed")
+ 
+@@ -101,8 +103,9 @@ class SignetBlockKeysReorgTest(SignetBlockKeysTest):
+         change_b = self.extend(alternate, change_height + 1, txs=[tx])
+         self.anchor = COutPoint(tx.txid_int, 0)
+         assert_equal(change_a.vtx[1].serialize(), change_b.vtx[1].serialize())
+-        assert_equal(receiver.submitblock(alternate.serialize().hex()), None)
+-        assert_equal(receiver.submitblock(change_b.serialize().hex()), None)
++        # The alternative branch is stored, and connected once it has more work.
++        assert_equal(receiver.submitblock(alternate.serialize().hex()), "inconclusive")
++        assert_equal(receiver.submitblock(change_b.serialize().hex()), "inconclusive")
+         tip = self.extend(change_b, change_height + 2)
+         assert_equal(receiver.submitblock(tip.serialize().hex()), None)
+         assert_equal(receiver.getbestblockhash(), tip.hash_hex)
+@@ -110,16 +113,16 @@ class SignetBlockKeysReorgTest(SignetBlockKeysTest):
+         # On a third fork the same bytes are included too late for D_min.
+         self.anchor = original_anchor
+         late = self.extend(fork, change_height)
+-        assert_equal(receiver.submitblock(late.serialize().hex()), None)
++        assert_equal(receiver.submitblock(late.serialize().hex()), "inconclusive")
+         height = change_height
+         while height < effective - MIN_DELAY:
+             height += 1
+             late = self.extend(late, height)
+-            assert_equal(receiver.submitblock(late.serialize().hex()), None)
++            assert_equal(receiver.submitblock(late.serialize().hex()), "inconclusive")
+         height += 1
+         invalid = self.extend(late, height, txs=[tx])
+         # Side-branch pre-store checks only signatures; connection must reject the delay.
+-        assert_equal(receiver.submitblock(invalid.serialize().hex()), None)
++        assert_equal(receiver.submitblock(invalid.serialize().hex()), "inconclusive")
+         height += 1
+         invalid = self.extend(invalid, height)
+         with receiver.assert_debug_log(["bad-keyrot-record"]):
+-- 
+2.49.0.windows.1
+

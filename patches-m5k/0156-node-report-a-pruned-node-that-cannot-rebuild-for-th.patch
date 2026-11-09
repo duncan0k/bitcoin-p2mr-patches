@@ -1,0 +1,81 @@
+From b4679e546748a729050074c6c06e0fd275180dad Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 15:07:01 -0700
+Subject: [PATCH 156/162] node: report a pruned node that cannot rebuild for
+ the block key rules as an incompatible database
+
+A pruned node whose chain state was not built under the signet block key rules from the genesis
+block cannot rebuild it. It stopped with ChainstateLoadStatus::FAILURE, whose message init.cpp
+completes with the advice to restart with -reindex or -reindex-chainstate; the latter cannot help
+a pruned node. Stop with FAILURE_INCOMPATIBLE_DB instead, as for an unsupported chain state
+format, with a message that names -reindex only.
+---
+ doc/signet-blockkeys.md                               | 6 ++++--
+ src/node/chainstate.cpp                               | 7 +++++--
+ test/functional/feature_signet_blockkeys_migration.py | 7 +++----
+ 3 files changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+index 2093d5e..51477c0 100644
+--- a/doc/signet-blockkeys.md
++++ b/doc/signet-blockkeys.md
+@@ -531,7 +531,9 @@ A fresh chain state with recovery heads is rebuilt too.
+ - **Rebuild**: wipe the chain state, its keys with it, and connect from the genesis block with the
+   blocks on disk, as `-reindex-chainstate` does.
+ - **Pruned nodes**: a node that has pruned block files cannot rebuild. It stops with the error
+-  `Signet block key validation requires all blocks; restart with -reindex`.
++  `The chain state was not built under the signet block key rules from the genesis block, and this
++  pruned node no longer has the blocks to rebuild it. Please restart with -reindex. This will
++  redownload the entire blockchain.`
+ - **Old validity**: before an empty start or a rebuild, every block index entry at or above the
+   height of the rules is lowered to `BLOCK_VALID_TRANSACTIONS`. Its data, header validity and
+   failure flags stay. No block that older software validated, on any branch, counts as valid until
+@@ -684,7 +686,7 @@ At startup, after the parameters line of [Configuration](#configuration), a node
+ of the [migration](#migration) when it rebuilds or stops:
+ 
+     Signet block keys: this chain state was not built under the M5-K rules from the genesis block; rebuilding it from the blocks on disk, as -reindex-chainstate does
+-    Signet block keys: this chain state was not built under the M5-K rules from the genesis block, and this pruned node no longer has all the blocks; restart with -reindex
++    Signet block keys: this chain state was not built under the M5-K rules from the genesis block, and this pruned node no longer has the blocks to rebuild it; restart with -reindex
+ 
+ and, once the chain is loaded, the state at the tip:
+ 
+diff --git a/src/node/chainstate.cpp b/src/node/chainstate.cpp
+index a1ee13b..3968c44 100644
+--- a/src/node/chainstate.cpp
++++ b/src/node/chainstate.cpp
+@@ -135,8 +135,11 @@ static ChainstateLoadResult CompleteChainstateInitialization(
+         if (chainman.GetConsensus().signet_block_keys) {
+             const auto migration{chainstate->CoinsDB().SignetKeyMigrationState(fresh, chainman.m_blockman.m_have_pruned)};
+             if (migration == SignetKeyMigration::REINDEX) {
+-                LogInfo("Signet block keys: this chain state was not built under the M5-K rules from the genesis block, and this pruned node no longer has all the blocks; restart with -reindex");
+-                return {ChainstateLoadStatus::FAILURE, Untranslated("Signet block key validation requires all blocks; restart with -reindex")};
++                LogInfo("Signet block keys: this chain state was not built under the M5-K rules from the genesis block, and this pruned node no longer has the blocks to rebuild it; restart with -reindex");
++                // Not FAILURE: its advice of -reindex-chainstate cannot help a pruned node.
++                return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB, Untranslated("The chain state was not built under the signet block key rules from the genesis block, "
++                                                                                    "and this pruned node no longer has the blocks to rebuild it. Please restart with -reindex. "
++                                                                                    "This will redownload the entire blockchain.")};
+             }
+             if (migration != SignetKeyMigration::TRUSTED) {
+                 // Keep the stored transactions, but require ConnectBlock to establish
+diff --git a/test/functional/feature_signet_blockkeys_migration.py b/test/functional/feature_signet_blockkeys_migration.py
+index a626ab9..6758c08 100644
+--- a/test/functional/feature_signet_blockkeys_migration.py
++++ b/test/functional/feature_signet_blockkeys_migration.py
+@@ -244,11 +244,10 @@ class SignetBlockKeysMigrationTest(SignetBlockKeysTest):
+         assert node.pruneblockchain(700) > 0
+         assert node.getblockchaininfo()["pruneheight"] > 0
+         self.stop_node(1)
+-        # A chain state that fails to load is reported without the "Error: " prefix of InitError,
+-        # followed by the generic advice of init.cpp.
+         node.assert_start_raises_init_error(extra_args=self.rules + PRUNE_ARGS,
+-                                          expected_msg="Signet block key validation requires all blocks; restart with -reindex.\n"
+-                                                       "Please restart with -reindex or -reindex-chainstate to recover.")
++                                          expected_msg="Error: The chain state was not built under the signet block key rules from the genesis block, "
++                                                       "and this pruned node no longer has the blocks to rebuild it. Please restart with -reindex. "
++                                                       "This will redownload the entire blockchain.")
+         self.start_node(1, extra_args=self.rules + PRUNE_ARGS + ["-reindex"])
+         self.connect_nodes(1, 0)
+         self.wait_until(lambda: node.getbestblockhash() == self.nodes[0].getbestblockhash())
+-- 
+2.49.0.windows.1
+

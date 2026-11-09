@@ -1,0 +1,126 @@
+From 92f076a671af67087437a642b58ad1bb75d22f0c Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 15:07:02 -0700
+Subject: [PATCH 157/162] validation: certify a chain state built under the
+ block key rules as soon as it can be
+
+Only a full flush outside shutdown certifies a chain state that this process built under the
+signet block key rules from the genesis block, and until now that came with the periodic flush,
+50 to 70 minutes after initial block download. A node stopped before then rebuilt its chain state
+again at its next start.
+
+The conditions become Chainstate::SignetKeysCertifiable(), with the database read last.
+ActivateBestChain, after the initial block download latch has been updated, flushes in full
+instead of periodically while it holds, so the certification comes with the first full flush
+after initial block download. The flush at shutdown still certifies nothing: a rebuild
+interrupted before the certification starts again at the next start.
+
+feature_signet_blockkeys.py now waits for the certification instead of forcing a flush, and
+checks that the restart does not rebuild.
+---
+ doc/signet-blockkeys.md                     |  5 ++++-
+ src/validation.cpp                          | 17 +++++++++++++----
+ src/validation.h                            |  7 +++++++
+ test/functional/feature_signet_blockkeys.py |  9 +++++----
+ 4 files changed, 29 insertions(+), 9 deletions(-)
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+index 51477c0..173f73f 100644
+--- a/doc/signet-blockkeys.md
++++ b/doc/signet-blockkeys.md
+@@ -540,7 +540,10 @@ A fresh chain state with recovery heads is rebuilt too.
+   `ConnectBlock` connects it under these rules.
+ - **Certification**: a chain state this process built from the genesis block, out of initial
+   block download and not shutting down, is certified by its next full flush, which writes
+-  `M5K_VALIDATED` with the height of the active chain in its last batch.
++  `M5K_VALIDATED` with the height of the active chain in its last batch. Until then,
++  `ActivateBestChain` flushes such a chain state in full whenever it has connected blocks, instead
++  of waiting for the periodic flush, so that a node stopped soon after a rebuild or an initial
++  block download does not rebuild again; the flush at shutdown certifies nothing.
+   `getblockkeyinfo` reports that height as `migration.since`. A chain state loaded from an
+   assumeutxo snapshot is certified when it is loaded; the chain state that validates the snapshot
+   in the background is certified when it completes, if it was built from the genesis block.
+diff --git a/src/validation.cpp b/src/validation.cpp
+index e0fb025..de9d9f5 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -3266,6 +3266,14 @@ CoinsCacheSizeState Chainstate::GetCoinsCacheSizeState(
+     return CoinsCacheSizeState::OK;
+ }
+ 
++bool Chainstate::SignetKeysCertifiable()
++{
++    AssertLockHeld(::cs_main);
++    // The database read comes last: it is needed only while all else allows a certification.
++    return m_signet_keys_from_genesis && !m_from_snapshot_blockhash && !m_target_blockhash &&
++           !m_chainman.IsInitialBlockDownload() && !m_chainman.m_interrupt && !CoinsDB().SignetKeysValidated();
++}
++
+ bool Chainstate::FlushStateToDisk(
+     BlockValidationState &state,
+     FlushStateMode mode,
+@@ -3379,8 +3387,7 @@ bool Chainstate::FlushStateToDisk(
+                     return FatalError(m_chainman.GetNotifications(), state, _("Disk space is too low!"));
+                 }
+                 // Flush the chainstate (which may refer to block index entries).
+-                if (m_signet_keys_from_genesis && !m_from_snapshot_blockhash && !m_target_blockhash &&
+-                    !m_chainman.IsInitialBlockDownload() && !m_chainman.m_interrupt) {
++                if (SignetKeysCertifiable()) {
+                     CoinsDB().CertifySignetKeysOnFlush(m_chainman.ActiveChain().Height());
+                 }
+                 empty_cache ? CoinsTip().Flush() : CoinsTip().Sync();
+@@ -4306,8 +4313,10 @@ bool Chainstate::ActivateBestChain(BlockValidationState& state, std::shared_ptr<
+                 m_chainman.MaybeRebalanceCaches();
+             }
+ 
+-            // Write changes periodically to disk, after relay.
+-            if (!FlushStateToDisk(state, FlushStateMode::PERIODIC)) {
++            // Write changes periodically to disk, after relay. A chain state that its next full flush
++            // would certify is flushed now (ConnectTip has updated the initial block download latch),
++            // so that a node stopped soon after leaving it does not rebuild again at its next start.
++            if (!FlushStateToDisk(state, SignetKeysCertifiable() ? FlushStateMode::FORCE_SYNC : FlushStateMode::PERIODIC)) {
+                 return false;
+             }
+ 
+diff --git a/src/validation.h b/src/validation.h
+index ea33027..e22f6f8 100644
+--- a/src/validation.h
++++ b/src/validation.h
+@@ -597,6 +597,13 @@ public:
+     fs::path StoragePath() const;
+     //! This process opened an empty chainstate, before replay; only it may certify full validation.
+     bool m_signet_keys_from_genesis GUARDED_BY(::cs_main){false};
++    /**
++     * Whether the next full flush certifies this chain state as built under the signet block key rules
++     * from the genesis block (doc/signet-blockkeys.md): this process built it so, it is not a snapshot
++     * or a background chain state, initial block download is over, the node is not shutting down, and
++     * it is not certified yet.
++     */
++    bool SignetKeysCertifiable() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+     std::optional<SignetKeyAnchorState> SignetKeyStateAtTip(COutPoint& anchor) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+     std::string DescribeSignetKeyState() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+ 
+diff --git a/test/functional/feature_signet_blockkeys.py b/test/functional/feature_signet_blockkeys.py
+index d138530..aaa1572 100644
+--- a/test/functional/feature_signet_blockkeys.py
++++ b/test/functional/feature_signet_blockkeys.py
+@@ -641,11 +641,12 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+                     assert_equal(node.getbestblockhash(), original_tip)
+ 
+     def test_restart(self):
+-        # Only a full flush outside shutdown certifies the chain state rebuilt at the last start
+-        # (doc/signet-blockkeys.md); gettxoutsetinfo makes one, so the restart finds it certified.
+-        self.nodes[0].gettxoutsetinfo()
++        # The node rebuilds its chain state at every start of this test without a certified one; out of
++        # initial block download, it flushes in full to certify the rebuilt one without waiting.
++        self.wait_until(lambda: self.nodes[0].getblockkeyinfo()["migration"]["validated"])
+         before = self.nodes[0].getblockkeyinfo()
+-        self.restart_node(0, extra_args=self.rules.copy())
++        with self.nodes[0].assert_debug_log([], unexpected_msgs=["rebuilding it from the blocks on disk"]):
++            self.restart_node(0, extra_args=self.rules.copy())
+         after = self.nodes[0].getblockkeyinfo()
+         assert_equal(after["next_block"], before["next_block"])
+         assert_equal(after["anchor"], before["anchor"])
+-- 
+2.49.0.windows.1
+

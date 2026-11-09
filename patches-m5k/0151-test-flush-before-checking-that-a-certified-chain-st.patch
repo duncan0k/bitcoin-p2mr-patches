@@ -1,0 +1,31 @@
+From cb2b72c8b636696e874a4e6736162d972d02f632 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 13:44:10 -0700
+Subject: [PATCH 151/162] test: flush before checking that a certified chain
+ state survives a restart
+
+A shutdown does not certify the chain state that the last start rebuilt; only a full flush
+outside shutdown does (doc/signet-blockkeys.md). feature_signet_blockkeys.py restarts its
+node often, so the chain state was never certified, and test_restart found it rebuilt once
+more. gettxoutsetinfo makes the full flush first.
+---
+ test/functional/feature_signet_blockkeys.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/test/functional/feature_signet_blockkeys.py b/test/functional/feature_signet_blockkeys.py
+index b48e77f..7678a4f 100644
+--- a/test/functional/feature_signet_blockkeys.py
++++ b/test/functional/feature_signet_blockkeys.py
+@@ -637,6 +637,9 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+                     assert_equal(node.getbestblockhash(), original_tip)
+ 
+     def test_restart(self):
++        # Only a full flush outside shutdown certifies the chain state rebuilt at the last start
++        # (doc/signet-blockkeys.md); gettxoutsetinfo makes one, so the restart finds it certified.
++        self.nodes[0].gettxoutsetinfo()
+         before = self.nodes[0].getblockkeyinfo()
+         self.restart_node(0, extra_args=self.rules.copy())
+         after = self.nodes[0].getblockkeyinfo()
+-- 
+2.49.0.windows.1
+

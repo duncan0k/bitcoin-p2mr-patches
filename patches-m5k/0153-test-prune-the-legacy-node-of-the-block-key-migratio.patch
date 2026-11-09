@@ -1,0 +1,144 @@
+From a71858008565228d861a6038ccae1fe874677f76 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 13:44:11 -0700
+Subject: [PATCH 153/162] test: prune the legacy node of the block key
+ migration test on a cheaper chain
+
+Signet prunes only a chain above height 1000, and every block above the SLH-DSA block
+signature height costs an SLH-DSA signature. With --pruned, the SLH-DSA height, the key
+anchor and the rules height move above 1000, so that most of the chain carries only the
+ML-DSA-44 signature, and the legacy node writes small block files from the start. The
+chain the node downloads again still includes blocks under the rules. The heights become
+attributes of SignetBlockKeysTest for this.
+
+A chain state that cannot be loaded is reported as init.cpp prints it: without the
+"Error: " prefix, followed by its advice to restart with -reindex or -reindex-chainstate.
+---
+ test/functional/feature_signet_blockkeys.py   | 20 ++++++++------
+ .../feature_signet_blockkeys_migration.py     | 26 ++++++++++++++-----
+ 2 files changed, 31 insertions(+), 15 deletions(-)
+
+diff --git a/test/functional/feature_signet_blockkeys.py b/test/functional/feature_signet_blockkeys.py
+index 7678a4f..d138530 100644
+--- a/test/functional/feature_signet_blockkeys.py
++++ b/test/functional/feature_signet_blockkeys.py
+@@ -47,14 +47,18 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         self.slh_keys = [slhdsa128s_keygen(seed) for seed in self.slh_seeds]
+         self.cold_pubkey, self.cold_secret = slhdsa128s_keygen(hashlib.sha256(b"blockkeys cold").digest() + bytes(16))
+         self.current = SignetKeySet(self.pq[0][0], self.slh_keys[0][0])
+-        self.base_args = ["-signetchallenge=51", f"-signetpqblock={self.current.mldsa44.hex()}@2",
+-                          f"-signetslhblock={self.current.slhdsa128s.hex()}@{SLH_HEIGHT}",
+-                          "-signetslhdsa128s=100", "-blockreservedweight=52000", "-debug=validation"]
++        self.slh_height, self.anchor_height, self.h5 = SLH_HEIGHT, ANCHOR_HEIGHT, H5
++        self.base_args = self.signet_args()
+         self.extra_args = [self.base_args, self.base_args]
+         self.serial = 0
+         self.anchor = None
+         self.old_follows = True
+ 
++    def signet_args(self):
++        return ["-signetchallenge=51", f"-signetpqblock={self.current.mldsa44.hex()}@2",
++                f"-signetslhblock={self.current.slhdsa128s.hex()}@{self.slh_height}",
++                "-signetslhdsa128s=100", "-blockreservedweight=52000", "-debug=validation"]
++
+     def skip_test_if_missing_module(self):
+         self.skip_if_no_bitcoin_util()
+         if signet_slh_sign_program(self.config) is None:
+@@ -95,7 +99,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+     def signed(self, block, keys=None, *, challenge=CHALLENGE):
+         keys = keys or self.current
+         secret = next(sk for pk, sk in self.pq if pk == keys.mldsa44)
+-        if self.nodes[0].getblockcount() + 1 >= SLH_HEIGHT:
++        if self.nodes[0].getblockcount() + 1 >= self.slh_height:
+             add_signet_slh_and_pq_signatures(block, challenge, self.signers[keys.slhdsa128s], secret)
+         else:
+             add_signet_pq_signature(block, secret, challenge)
+@@ -132,7 +136,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         effective = c + MIN_DELAY if effective is None else effective
+         record = SignetKeyRecord(signet_keys_network(CHALLENGE), effective, self.current if current is None else current, following)
+         tx = signet_key_change_tx(self.anchor, ANCHOR_VALUE, self.cold_pubkey,
+-                                  signet_key_record_script(record), locktime=H5)
++                                  signet_key_record_script(record), locktime=self.h5)
+         signature = slhdsa128s_sign(self.cold_secret, signet_key_change_sighash(tx, ANCHOR_VALUE, self.cold_pubkey))
+         tx.wit.vtxinwit = [CTxInWitness()]
+         tx.wit.vtxinwit[0].scriptWitness.stack = signet_key_change_witness(signature, self.cold_pubkey)
+@@ -160,7 +164,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+     def setup_blockkey_chain(self):
+         self.setup_signers()
+         first = self.mine(ref=False)
+-        self.until(ANCHOR_HEIGHT - 1)
++        self.until(self.anchor_height - 1)
+         funding = CTransaction()
+         funding.vin = [CTxIn(COutPoint(first.vtx[0].txid_int, 0))]
+         anchor_script = signet_key_anchor_script(self.cold_pubkey)
+@@ -170,10 +174,10 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         self.anchor = COutPoint(funding.txid_int, 0)
+         self.fake_anchor = COutPoint(funding.txid_int, 1)
+         self.ordinary = COutPoint(funding.txid_int, 2)
+-        self.rules = self.base_args + [f"-signetblockkeys={H5}@{funding.txid_hex}:0,{self.cold_pubkey.hex()},{MIN_DELAY},{MAX_DELAY}"]
++        self.rules = self.base_args + [f"-signetblockkeys={self.h5}@{funding.txid_hex}:0,{self.cold_pubkey.hex()},{MIN_DELAY},{MAX_DELAY}"]
+         with self.nodes[0].assert_debug_log(["rebuilding it from the blocks on disk"]):
+             self.restart_node(0, extra_args=self.rules.copy())
+-        assert_equal(self.nodes[0].getblockcount(), ANCHOR_HEIGHT)
++        assert_equal(self.nodes[0].getblockcount(), self.anchor_height)
+ 
+     def run_test(self):
+         self.setup_blockkey_chain()
+diff --git a/test/functional/feature_signet_blockkeys_migration.py b/test/functional/feature_signet_blockkeys_migration.py
+index 3b6096a..a626ab9 100644
+--- a/test/functional/feature_signet_blockkeys_migration.py
++++ b/test/functional/feature_signet_blockkeys_migration.py
+@@ -13,6 +13,9 @@ from test_framework.signet_keys import SignetKeySet, signet_key_next_script, sig
+ from test_framework.signet_pq import witness_commitment_index
+ from test_framework.util import assert_equal, assert_raises_rpc_error
+ 
++# Smaller files make actual pruning possible without filling large block files.
++PRUNE_ARGS = ["-prune=1", "-fastprune"]
++
+ 
+ class BlockReader(P2PInterface):
+     def __init__(self):
+@@ -27,7 +30,15 @@ class SignetBlockKeysMigrationTest(SignetBlockKeysTest):
+     def set_test_params(self):
+         super().set_test_params()
+         self.num_nodes = 3
++        if self.options.pruned:
++            # Signet prunes only a chain above height 1000. Keep most of it below the SLH-DSA
++            # block signature height, whose signer dominates the time per block.
++            self.slh_height, self.anchor_height, self.h5 = 1010, 1020, 1022
++            self.base_args = self.signet_args()
+         self.extra_args = [self.base_args for _ in range(self.num_nodes)]
++        if self.options.pruned:
++            # The legacy node writes small block files from the start, so that they can be pruned.
++            self.extra_args[1] = self.base_args + PRUNE_ARGS
+ 
+     def add_options(self, parser):
+         parser.add_argument("--pruned", action="store_true", help="Test migration of a pruned legacy chainstate")
+@@ -228,16 +239,17 @@ class SignetBlockKeysMigrationTest(SignetBlockKeysTest):
+     def test_late_upgrade_pruned(self):
+         self.log.info("A pruned legacy node requires reindex before it can migrate")
+         node = self.nodes[1]
+-        # Smaller files make actual pruning possible without filling large block files.
+-        prune_args = ["-prune=1", "-fastprune"]
+-        self.restart_node(1, extra_args=self.base_args + prune_args)
+-        self.until(1001)
++        # The chain the node has to download again includes blocks under the rules.
++        self.until(self.h5 + 1)
+         assert node.pruneblockchain(700) > 0
+         assert node.getblockchaininfo()["pruneheight"] > 0
+         self.stop_node(1)
+-        node.assert_start_raises_init_error(extra_args=self.rules + prune_args,
+-                                          expected_msg="Error: Signet block key validation requires all blocks; restart with -reindex")
+-        self.start_node(1, extra_args=self.rules + prune_args + ["-reindex"])
++        # A chain state that fails to load is reported without the "Error: " prefix of InitError,
++        # followed by the generic advice of init.cpp.
++        node.assert_start_raises_init_error(extra_args=self.rules + PRUNE_ARGS,
++                                          expected_msg="Signet block key validation requires all blocks; restart with -reindex.\n"
++                                                       "Please restart with -reindex or -reindex-chainstate to recover.")
++        self.start_node(1, extra_args=self.rules + PRUNE_ARGS + ["-reindex"])
+         self.connect_nodes(1, 0)
+         self.wait_until(lambda: node.getbestblockhash() == self.nodes[0].getbestblockhash())
+         self.assert_same_state()
+-- 
+2.49.0.windows.1
+

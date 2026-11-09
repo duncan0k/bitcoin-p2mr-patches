@@ -1,0 +1,80 @@
+From 6cf48dcb3ecdc819c993e948caa3a99a6b25d013 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 12:29:58 -0700
+Subject: [PATCH 147/162] validation: a malformed reference fails a block
+ proposal too; log a key change that changes nothing as such
+
+A block checked without its block keys, a proposal or a template, may lack the reference to the key anchor only when no coinbase output starts with the reference's prefix. Before, a malformed or misplaced reference read as none and passed, so the producer's precheck could not catch it; it now fails with bad-signet-keyref. ConnectTip logs that a pending change is cancelled only when the record it replaces had one; a key change that keeps the keys without replacing a pending change logs that no change was pending.
+---
+ src/validation.cpp                          | 14 ++++++++++---
+ test/functional/feature_signet_blockkeys.py | 22 +++++++++++++++++++++
+ 2 files changed, 33 insertions(+), 3 deletions(-)
+
+diff --git a/src/validation.cpp b/src/validation.cpp
+index 39bb1a8..e0fb025 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -3025,7 +3025,12 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state,
+                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reason);
+             }
+         } else {
+-            if (!fJustCheck || check_block_keys) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyref");
++            const bool has_ref_prefix{std::ranges::any_of(block.vtx[0]->vout, [](const CTxOut& out) {
++                const CScript& script{out.scriptPubKey};
++                return script.size() >= SIGNET_KEYREF_PREFIX.size() &&
++                    std::equal(SIGNET_KEYREF_PREFIX.begin(), SIGNET_KEYREF_PREFIX.end(), script.begin());
++            })};
++            if (!fJustCheck || check_block_keys || has_ref_prefix) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyref");
+             if (SignetKeyIntentBit(block.nVersion) || SignetKeyLandBit(block.nVersion)) {
+                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyland");
+             }
+@@ -3799,8 +3804,11 @@ bool Chainstate::ConnectTip(
+                 tx->GetHash().ToString(), pindexNew->GetBlockHash().ToString(), h,
+                 key_state_before->anchor.hash.ToString(), key_state_before->anchor.n, tx->GetHash().ToString())};
+             if (r->current == r->next) {
+-                LogInfo("%sthe pending change for height %u is cancelled, keys unchanged", prefix,
+-                        old_record ? old_record->effective_height : r->effective_height);
++                if (old_record && old_record->current != old_record->next && int64_t{h} < old_record->effective_height) {
++                    LogInfo("%sthe pending change for height %u is cancelled, keys unchanged", prefix, old_record->effective_height);
++                } else {
++                    LogInfo("%sno change was pending, keys unchanged", prefix);
++                }
+             } else {
+                 LogInfo("%slanding at height %u: ML-DSA-44 key %s, SLH-DSA key %s", prefix,
+                         r->effective_height, transition(r->current.mldsa44, r->next.mldsa44),
+diff --git a/test/functional/feature_signet_blockkeys.py b/test/functional/feature_signet_blockkeys.py
+index 7a93916..7861858 100644
+--- a/test/functional/feature_signet_blockkeys.py
++++ b/test/functional/feature_signet_blockkeys.py
+@@ -251,6 +251,28 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+             block.hashMerkleRoot = block.calc_merkle_root()
+             assert_equal(self.nodes[0].getblocktemplate({"mode": "proposal", "data": block.serialize().hex(), "rules": ["signet", "segwit"]}), "bad-signet-keynext")
+ 
++            # Only an absent prefix permits a proposal without a valid reference.
++            no_ref = self.unsigned(ref=False)
++            proposals = [(no_ref, None)]
++            ref_script = signet_key_ref_script(self.anchor)
++            for script in (ref_script[:6], ref_script[:-1], ref_script + b"\x00",
++                           ref_script[:6] + b"\x02" + ref_script[7:]):
++                malformed = copy.deepcopy(no_ref)
++                malformed.vtx[0].vout.insert(0, CTxOut(0, script))
++                proposals.append((malformed, "bad-signet-keyref"))
++            misplaced = copy.deepcopy(no_ref)
++            misplaced.vtx[0].vout.append(CTxOut(0, ref_script))
++            proposals.append((misplaced, "bad-signet-keyref"))
++            duplicate = copy.deepcopy(no_ref)
++            duplicate.vtx[0].vout[0:0] = [CTxOut(0, ref_script), CTxOut(0, ref_script)]
++            proposals.append((duplicate, "bad-signet-keyref"))
++            malformed_next = copy.deepcopy(no_ref)
++            malformed_next.vtx[0].vout.insert(0, CTxOut(0, signet_key_next_script(self.current)[:8]))
++            proposals.append((malformed_next, "bad-signet-keynext"))
++            for proposal, expected in proposals:
++                proposal.hashMerkleRoot = proposal.calc_merkle_root()
++                assert_equal(self.nodes[0].getblocktemplate({"mode": "proposal", "data": proposal.serialize().hex(), "rules": ["signet", "segwit"]}), expected)
++
+     def test_at_h5(self):
+         self.reject(self.unsigned(ref=False), "bad-signet-keyref")
+         self.mine()
+-- 
+2.49.0.windows.1
+

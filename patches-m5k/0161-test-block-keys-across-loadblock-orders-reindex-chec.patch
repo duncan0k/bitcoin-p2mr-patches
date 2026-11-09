@@ -1,0 +1,296 @@
+From 7c5a3ff96070fc30c81db9c066a25654fa42ad04 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 15:25:06 -0700
+Subject: [PATCH 161/162] test: block keys across -loadblock orders, -reindex,
+ -checklevel=4, pruned intent blocks, and upgrades from an older build
+
+---
+ .../feature_signet_blockkeys_storage.py       | 262 ++++++++++++++++++
+ test/functional/test_runner.py                |   2 +
+ 2 files changed, 264 insertions(+)
+ create mode 100644 test/functional/feature_signet_blockkeys_storage.py
+
+diff --git a/test/functional/feature_signet_blockkeys_storage.py b/test/functional/feature_signet_blockkeys_storage.py
+new file mode 100644
+index 0000000..f66077d
+--- /dev/null
++++ b/test/functional/feature_signet_blockkeys_storage.py
+@@ -0,0 +1,262 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 The Bitcoin Core developers
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Test block key imports, persistent state and upgrades."""
++
++import os
++import shutil
++import struct
++
++from feature_signet_blockkeys import SignetBlockKeysTest
++from test_framework.messages import CBlockHeader, MAGIC_BYTES
++from test_framework.signet_keys import SignetKeySet
++from test_framework.util import assert_equal, assert_raises_rpc_error
++
++PRUNE_ARGS = ["-prune=1", "-fastprune"]
++
++
++class SignetBlockKeysStorageTest(SignetBlockKeysTest):
++    def set_test_params(self):
++        super().set_test_params()
++        self.num_nodes = 3 if self.options.pruned else 4
++        self.old_binary = os.environ.get("M4TB_BITCOIND")
++        if self.options.pruned:
++            # Keep the long prefix needed by signet pruning below the expensive SLH signer.
++            self.slh_height, self.anchor_height, self.h5 = 1010, 1020, 1022
++            self.base_args = self.signet_args()
++        self.extra_args = [self.base_args for _ in range(self.num_nodes)]
++        if self.options.pruned:
++            self.extra_args[1] = self.base_args + PRUNE_ARGS
++
++    def add_options(self, parser):
++        parser.add_argument("--pruned", action="store_true", help="Test a persisted intent after its body is pruned")
++
++    def node_rules(self, index):
++        return self.rules + (PRUNE_ARGS if self.options.pruned and index == 1 else [])
++
++    def sync_from_source(self, index, height=None):
++        source, node = self.nodes[0], self.nodes[index]
++        height = source.getblockcount() if height is None else height
++        for h in range(node.getblockcount() + 1, height + 1):
++            assert_equal(node.submitblock(source.getblock(source.getblockhash(h), 0)), None)
++        assert_equal(node.getbestblockhash(), source.getblockhash(height))
++
++    def block_file(self, name, blocks):
++        path = self.nodes[0].datadir_path / name
++        with path.open("wb") as stream:
++            for block in blocks:
++                data = block.serialize()
++                stream.write(MAGIC_BYTES["signet"] + struct.pack("<I", len(data)) + data)
++        return path
++
++    def run_test(self):
++        self.setup_blockkey_chain()
++        self.default_args = [node.args.copy() for node in self.nodes]
++        self.until(self.h5 + 1)
++        self.old_follows = False
++        for index in (1, 2):
++            self.restart_node(index, extra_args=self.node_rules(index))
++            self.sync_from_source(index)
++        self.test_loadblock_order()
++        if self.options.pruned:
++            self.test_pruned_intent()
++            return
++        self.test_storage_restarts()
++        self.test_rpc_missing_and_certification()
++        if self.old_binary:
++            self.test_late_upgrade()
++            self.test_downgrade_upgrade()
++            self.test_loadblock_old()
++        else:
++            self.log.info("Skipping real older-build upgrade cases: M4TB_BITCOIND is not set")
++
++    def test_loadblock_order(self):
++        self.log.info("Known headers import every body in both landing-first and intent-first order")
++        following = SignetKeySet(self.pq[1][0], self.slh_keys[1][0])
++        effective = self.include_rotation(following)
++        self.until(effective - 2)
++        for index in (1, 2):
++            self.sync_from_source(index)
++        intent = self.mine(intent=True, announce=following)
++        landing = self.mine(land=True, keys=following)
++        self.current = following
++        child = self.mine()
++        self.landing_blocks = (intent, landing, child)
++        for index, blocks in ((1, (landing, child, intent)), (2, (intent, landing, child))):
++            node = self.nodes[index]
++            for block in self.landing_blocks:
++                node.submitheader(CBlockHeader.serialize(block).hex())
++                assert_raises_rpc_error(-1, "Block not available", node.getblock, block.hash_hex)
++            assert_equal(node.getblockcount(), effective - 2)
++            path = self.block_file(f"import-{index}.dat", blocks)
++            with node.assert_debug_log(["Loaded 3 blocks from external file"]):
++                self.restart_node(index, extra_args=self.node_rules(index) + [f"-loadblock={path}"])
++            assert_equal(node.getbestblockhash(), child.hash_hex)
++            for block in self.landing_blocks:
++                assert_equal(node.getblock(block.hash_hex, 0), block.serialize().hex())
++
++    def assert_keys(self, index, keys):
++        info = self.nodes[index].getblockkeyinfo(True)
++        assert_equal(info["next_block"]["mldsa44"]["keys"][0]["pubkey"], keys.mldsa44.hex())
++        assert_equal(info["next_block"]["slhdsa128s"]["keys"][0]["pubkey"], keys.slhdsa128s.hex())
++
++    def assert_same_state(self, index):
++        source, node = self.nodes[0], self.nodes[index]
++        assert_equal(node.getbestblockhash(), source.getbestblockhash())
++        assert_equal(node.gettxoutsetinfo()["hash_serialized_3"], source.gettxoutsetinfo()["hash_serialized_3"])
++        expected, actual = source.getblockkeyinfo(True), node.getblockkeyinfo(True)
++        for field in ("anchor", "next_block", "pending", "last_change"):
++            assert_equal(actual[field], expected[field])
++        self.assert_keys(index, self.current)
++
++    def test_storage_restarts(self):
++        self.log.info("Reindexing and level-four verification preserve a landed change")
++        for args in (["-reindex-chainstate"], ["-reindex"], ["-checklevel=4", "-checkblocks=0"]):
++            self.restart_node(1, extra_args=self.rules + args)
++            self.assert_same_state(1)
++            assert_equal(self.nodes[1].getblockkeyinfo()["last_change"]["result"], "landed")
++            # Exercise consensus and the pre-store lookup after each startup, as well as the RPC.
++            self.mine()
++            self.sync_from_source(1)
++            self.assert_same_state(1)
++
++    def test_pruned_intent(self):
++        self.log.info("A pruned intent body is replaced by its persisted key table entry")
++        intent, landing, _ = self.landing_blocks
++        effective = self.nodes[0].getblockheader(landing.hash_hex)["height"]
++        self.until(effective + 320)
++        self.sync_from_source(1)
++        node = self.nodes[1]
++        # Leave enough depth to remove the whole file containing the intent and landing.
++        assert node.pruneblockchain(effective + 16) >= effective
++        assert_raises_rpc_error(-1, "pruned data", node.getblock, intent.hash_hex)
++        self.restart_node(1, extra_args=self.node_rules(1))
++        assert_raises_rpc_error(-1, "pruned data", node.getblock, intent.hash_hex)
++        self.assert_same_state(1)
++        self.mine()
++        self.sync_from_source(1)
++        self.assert_same_state(1)
++
++    def test_rpc_missing_and_certification(self):
++        self.log.info("Missing-anchor fields and the exact certification height are reported")
++        index = 3
++        node = self.nodes[index]
++        ibd_args = self.rules + ["-minimumchainwork=" + "ff" * 32]
++        self.restart_node(index, extra_args=ibd_args.copy())
++        info = node.getblockkeyinfo(True)
++        assert_equal(info["tip_height"], 0)
++        assert_equal(info["height"], self.h5)
++        assert_equal(info["anchor"], {
++            "outpoint": info["initial_anchor"], "state": "missing", "created_height": None,
++            "error": "Key anchor or its record is missing or invalid in the tip UTXO view",
++        })
++        for field in ("next_block", "pending", "last_change", "blocked_on_intent"):
++            assert_equal(info[field], None)
++        assert_equal(info["migration"], {"validated": False, "since": None})
++        self.sync_from_source(index)
++        assert_equal(node.getblockchaininfo()["initialblockdownload"], True)
++        assert_equal(node.getblockkeyinfo()["migration"], {"validated": False, "since": None})
++        height, tip = node.getblockcount(), node.getbestblockhash()
++        # There are no peers and the source is idle: certification cannot race a new block.
++        with node.assert_debug_log(["rebuilding it from the blocks on disk", "now built under the M5-K rules"]):
++            self.restart_node(index, extra_args=self.rules.copy())
++        assert_equal(node.getbestblockhash(), tip)
++        assert_equal(node.getblockkeyinfo()["migration"], {"validated": True, "since": height})
++        self.mine()
++        self.sync_from_source(index)
++        self.restart_node(index, extra_args=self.rules.copy())
++        assert_equal(node.getblockkeyinfo()["migration"], {"validated": True, "since": height})
++
++    def use_binary(self, index, binary):
++        node = self.nodes[index]
++        node.args = self.default_args[index].copy()
++        if binary:
++            node.args = [binary] + node.args[len(node.binaries.node_argv()):]
++
++    def reset_upgrade_node(self, *, old):
++        index = 3
++        node = self.nodes[index]
++        self.stop_node(index)
++        for name in ("blocks", "chainstate"):
++            path = (node.chain_path / name).resolve()
++            assert path.parent == node.chain_path.resolve()
++            if path.exists():
++                shutil.rmtree(path)
++        self.use_binary(index, self.old_binary if old else None)
++        self.start_node(index, extra_args=(self.base_args if old else self.rules).copy())
++        return node
++
++    def test_late_upgrade(self):
++        self.log.info("A real older node upgrades at the intent and crosses the landing")
++        node = self.reset_upgrade_node(old=True)
++        intent, _, _ = self.landing_blocks
++        height = self.nodes[0].getblockheader(intent.hash_hex)["height"]
++        self.sync_from_source(3, height)
++        self.stop_node(3)
++        self.use_binary(3, None)
++        with node.assert_debug_log(["rebuilding it from the blocks on disk"]):
++            self.start_node(3, extra_args=self.rules.copy())
++        assert_equal(node.getbestblockhash(), intent.hash_hex)
++        assert_equal(node.getblockkeyinfo()["migration"], {"validated": True, "since": height})
++        self.sync_from_source(3)
++        self.assert_same_state(3)
++
++    def test_downgrade_upgrade(self):
++        self.log.info("A real older writer invalidates certification after a complete flush")
++        node = self.reset_upgrade_node(old=False)
++        intent, _, _ = self.landing_blocks
++        height = self.nodes[0].getblockheader(intent.hash_hex)["height"]
++        self.sync_from_source(3, height)
++        node.gettxoutsetinfo()
++        assert_equal(node.getblockkeyinfo()["migration"]["validated"], True)
++        self.stop_node(3)
++        self.use_binary(3, self.old_binary)
++        self.start_node(3, extra_args=self.base_args.copy())
++        # Take the lapse branch, which remains valid for both releases.
++        initial = SignetKeySet(self.pq[0][0], self.slh_keys[0][0])
++        parent = intent
++        for h in (height + 1, height + 2):
++            parent = self.signed(self.unsigned_on(parent, h), initial)
++            assert_equal(node.submitblock(parent.serialize().hex()), None)
++        node.gettxoutsetinfo()
++        self.stop_node(3)
++        self.use_binary(3, None)
++        with node.assert_debug_log(["rebuilding it from the blocks on disk"]):
++            self.start_node(3, extra_args=self.rules.copy())
++        assert_equal(node.getbestblockhash(), parent.hash_hex)
++        assert_equal(node.getblockkeyinfo()["migration"], {"validated": True, "since": height + 2})
++        assert_equal(node.getblockkeyinfo()["last_change"]["result"], "lapsed")
++        self.assert_keys(3, initial)
++        # The rebuilt state is trusted on its next startup.
++        with node.assert_debug_log([], unexpected_msgs=["rebuilding it from the blocks on disk"]):
++            self.restart_node(3, extra_args=self.rules.copy())
++        assert_equal(node.getbestblockhash(), parent.hash_hex)
++
++    def test_loadblock_old(self):
++        self.log.info("An old file import marks the landing invalid until reconsidered after upgrade")
++        node = self.reset_upgrade_node(old=True)
++        intent, landing, child = self.landing_blocks
++        height = self.nodes[0].getblockheader(intent.hash_hex)["height"]
++        self.sync_from_source(3, height)
++        path = self.block_file("old-import.dat", (landing, child))
++        with node.assert_debug_log(["bad-signet-pqblk", "Loaded 0 blocks from external file"]):
++            self.restart_node(3, extra_args=self.base_args + [f"-loadblock={path}"])
++        assert_equal(node.getbestblockhash(), intent.hash_hex)
++        assert any(t["hash"] == landing.hash_hex and t["status"] == "invalid" for t in node.getchaintips())
++        self.stop_node(3)
++        self.use_binary(3, None)
++        with node.assert_debug_log(["rebuilding it from the blocks on disk"]):
++            self.start_node(3, extra_args=self.rules.copy())
++        assert_equal(node.getbestblockhash(), intent.hash_hex)
++        assert_equal(node.submitblock(landing.serialize().hex()), "duplicate-invalid")
++        node.reconsiderblock(landing.hash_hex)
++        # The old import retained the failure flag, not the body. Import it again after clearing it.
++        self.restart_node(3, extra_args=self.rules + [f"-loadblock={path}"])
++        assert_equal(node.getbestblockhash(), child.hash_hex)
++        self.sync_from_source(3)
++        self.assert_same_state(3)
++
++
++if __name__ == "__main__":
++    SignetBlockKeysStorageTest(__file__).main()
+diff --git a/test/functional/test_runner.py b/test/functional/test_runner.py
+index 985ac9d..eabff05 100755
+--- a/test/functional/test_runner.py
++++ b/test/functional/test_runner.py
+@@ -114,6 +114,8 @@ BASE_SCRIPTS = [
+     'feature_signet_blockkeys_download.py',
+     'feature_signet_blockkeys_migration.py',
+     'feature_signet_blockkeys_migration.py --pruned',
++    'feature_signet_blockkeys_storage.py',
++    'feature_signet_blockkeys_storage.py --pruned',
+     'feature_signet_blockkeys_ipc.py',
+     'feature_signet_blockkeys_reorg.py',
+     'feature_signet_blockkeys_network.py',
+-- 
+2.49.0.windows.1
+

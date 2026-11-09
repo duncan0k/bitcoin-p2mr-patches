@@ -1,0 +1,45 @@
+From 3f6d96fcd2351a2fc47a3e9b0d49dd631826b4e1 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 13:44:10 -0700
+Subject: [PATCH 149/162] test: define set_test_params in the block key IPC and
+ reorganization tests
+
+The test framework requires every BitcoinTestFramework subclass to define set_test_params
+and run_test itself, so both scripts failed when their class was created, before any node
+was started.
+---
+ test/functional/feature_signet_blockkeys_ipc.py   | 3 +++
+ test/functional/feature_signet_blockkeys_reorg.py | 3 +++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/test/functional/feature_signet_blockkeys_ipc.py b/test/functional/feature_signet_blockkeys_ipc.py
+index 17d7396..6acc53b 100644
+--- a/test/functional/feature_signet_blockkeys_ipc.py
++++ b/test/functional/feature_signet_blockkeys_ipc.py
+@@ -14,6 +14,9 @@ from test_framework.util import assert_equal
+ 
+ 
+ class SignetBlockKeysIPCTest(SignetBlockKeysTest):
++    def set_test_params(self):
++        super().set_test_params()
++
+     def skip_test_if_missing_module(self):
+         super().skip_test_if_missing_module()
+         self.skip_if_no_ipc()
+diff --git a/test/functional/feature_signet_blockkeys_reorg.py b/test/functional/feature_signet_blockkeys_reorg.py
+index 22b0fa1..4a1abb9 100644
+--- a/test/functional/feature_signet_blockkeys_reorg.py
++++ b/test/functional/feature_signet_blockkeys_reorg.py
+@@ -11,6 +11,9 @@ from test_framework.util import assert_equal
+ 
+ 
+ class SignetBlockKeysReorgTest(SignetBlockKeysTest):
++    def set_test_params(self):
++        super().set_test_params()
++
+     def run_test(self):
+         self.setup_blockkey_chain()
+         self.old_follows = False
+-- 
+2.49.0.windows.1
+

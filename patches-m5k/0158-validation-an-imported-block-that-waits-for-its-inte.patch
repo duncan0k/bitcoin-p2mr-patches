@@ -1,0 +1,191 @@
+From 1fffb68ec62129003be775904872aab8dada3b72 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 15:25:05 -0700
+Subject: [PATCH 158/162] validation: an imported block that waits for its
+ intent block's data is retried once that block is stored
+
+AcceptBlock returned success without storing a block whose keys depend on an
+intent block whose data is not stored yet, and LoadExternalBlockFile counted it
+as loaded and never came back to it: a -loadblock file with a landing block
+before its intent block, on a node that already had their headers, stopped at
+the intent block. AcceptBlock now names the block it waits for, the importer
+defers the block until that block's data is stored, as it defers a block whose
+parent is unknown, and counts only blocks whose data it stored. Within one
+-loadblock file, blocks whose parent is unknown are deferred the same way.
+Network downloads keep their behaviour.
+---
+ src/validation.cpp | 84 ++++++++++++++++++++++++++++++++++++----------
+ src/validation.h   |  4 ++-
+ 2 files changed, 69 insertions(+), 19 deletions(-)
+
+diff --git a/src/validation.cpp b/src/validation.cpp
+index de9d9f5..59744df 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -5265,11 +5265,12 @@ bool ChainstateManager::CheckSignetKeysBeforeStore(const CBlock& block, CBlockIn
+ }
+ 
+ /** Store block on disk. If dbp is non-nullptr, the file is known to already reside on disk */
+-bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked)
++bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked, const CBlockIndex** missing_intent)
+ {
+     const CBlock& block = *pblock;
+ 
+     if (fNewBlock) *fNewBlock = false;
++    if (missing_intent) *missing_intent = nullptr;
+     AssertLockHeld(cs_main);
+ 
+     CBlockIndex *pindexDummy = nullptr;
+@@ -5326,9 +5327,12 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
+         return false;
+     }
+ 
+-    const CBlockIndex* missing_intent{nullptr};
+-    if (!CheckSignetKeysBeforeStore(block, *pindex, state, missing_intent)) return false;
+-    if (missing_intent) return true;
++    const CBlockIndex* missing{nullptr};
++    if (!CheckSignetKeysBeforeStore(block, *pindex, state, missing)) return false;
++    if (missing) {
++        if (missing_intent) *missing_intent = missing;
++        return true;
++    }
+ 
+     // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
+     // (but if it does not build on our best tip, let the SendMessages loop relay it)
+@@ -5939,6 +5943,15 @@ void ChainstateManager::LoadExternalBlockFile(
+     const CChainParams& params{GetParams()};
+ 
+     int nLoaded = 0;
++    // External file offsets are local to this import; reindex positions survive across files.
++    std::multimap<uint256, uint64_t> deferred_blocks;
++    const auto defer{[&](const uint256& dependency, uint64_t offset, const FlatFilePos* pos) {
++        if (pos) {
++            blocks_with_unknown_parent->emplace(dependency, *pos);
++        } else {
++            deferred_blocks.emplace(dependency, offset);
++        }
++    }};
+     try {
+         BufferedFile blkdat{file_in, 2 * MAX_BLOCK_SERIALIZED_SIZE, MAX_BLOCK_SERIALIZED_SIZE + 8};
+         // nRewind indicates where to resume scanning in case something goes wrong,
+@@ -5991,9 +6004,7 @@ void ChainstateManager::LoadExternalBlockFile(
+                     if (hash != params.GetConsensus().hashGenesisBlock && !m_blockman.LookupBlockIndex(header.hashPrevBlock)) {
+                         LogDebug(BCLog::REINDEX, "%s: Out of order block %s, parent %s not known\n", __func__, hash.ToString(),
+                                  header.hashPrevBlock.ToString());
+-                        if (dbp && blocks_with_unknown_parent) {
+-                            blocks_with_unknown_parent->emplace(header.hashPrevBlock, *dbp);
+-                        }
++                        defer(header.hashPrevBlock, nBlockPos, dbp);
+                         continue;
+                     }
+ 
+@@ -6007,9 +6018,12 @@ void ChainstateManager::LoadExternalBlockFile(
+                         nRewind = blkdat.GetPos();
+ 
+                         BlockValidationState state;
+-                        if (AcceptBlock(pblock, state, nullptr, true, dbp, nullptr, true)) {
++                        const CBlockIndex* missing{nullptr};
++                        bool stored{false};
++                        if (AcceptBlock(pblock, state, nullptr, true, dbp, &stored, true, &missing) && stored) {
+                             nLoaded++;
+                         }
++                        if (missing) defer(missing->GetBlockHash(), nBlockPos, dbp);
+                         if (state.IsError()) {
+                             break;
+                         }
+@@ -6048,30 +6062,64 @@ void ChainstateManager::LoadExternalBlockFile(
+ 
+                 NotifyHeaderTip();
+ 
+-                if (!blocks_with_unknown_parent) continue;
++                // Retry only after the dependency's body has actually been stored.
++                if (!WITH_LOCK(cs_main, return m_blockman.LookupBlockIndex(hash) &&
++                    (m_blockman.LookupBlockIndex(hash)->nStatus & BLOCK_HAVE_DATA))) continue;
+ 
+-                // Recursively process earlier encountered successors of this block
++                // Recursively process blocks waiting for this header or intent body.
+                 std::deque<uint256> queue;
+                 queue.push_back(hash);
+                 while (!queue.empty()) {
+                     uint256 head = queue.front();
+                     queue.pop_front();
+-                    auto range = blocks_with_unknown_parent->equal_range(head);
+-                    while (range.first != range.second) {
+-                        std::multimap<uint256, FlatFilePos>::iterator it = range.first;
++                    while (true) {
++                        std::optional<FlatFilePos> pos;
++                        uint64_t offset{0};
++                        if (blocks_with_unknown_parent) {
++                            const auto it{blocks_with_unknown_parent->find(head)};
++                            if (it == blocks_with_unknown_parent->end()) break;
++                            pos = it->second;
++                            blocks_with_unknown_parent->erase(it);
++                        } else {
++                            const auto it{deferred_blocks.find(head)};
++                            if (it == deferred_blocks.end()) break;
++                            offset = it->second;
++                            deferred_blocks.erase(it);
++                        }
+                         std::shared_ptr<CBlock> pblockrecursive = std::make_shared<CBlock>();
+-                        if (m_blockman.ReadBlock(*pblockrecursive, it->second, {})) {
++                        bool read{false};
++                        if (pos) {
++                            read = m_blockman.ReadBlock(*pblockrecursive, *pos, {});
++                        } else {
++                            // BufferedFile may have read ahead. Restore the underlying position,
++                            // including on deserialization failure, so its buffer remains valid.
++                            const auto resume{file_in.tell()};
++                            try {
++                                file_in.seek(offset, SEEK_SET);
++                                file_in >> TX_WITH_WITNESS(*pblockrecursive);
++                            } catch (...) {
++                                file_in.seek(resume, SEEK_SET);
++                                throw;
++                            }
++                            file_in.seek(resume, SEEK_SET);
++                            read = true;
++                        }
++                        if (read) {
+                             const auto& block_hash{pblockrecursive->GetHash()};
+                             LogDebug(BCLog::REINDEX, "%s: Processing out of order child %s of %s", __func__, block_hash.ToString(), head.ToString());
+                             LOCK(cs_main);
+                             BlockValidationState dummy;
+-                            if (AcceptBlock(pblockrecursive, dummy, nullptr, true, &it->second, nullptr, true)) {
+-                                nLoaded++;
++                            const CBlockIndex* missing{nullptr};
++                            CBlockIndex* index{nullptr};
++                            bool stored{false};
++                            if (AcceptBlock(pblockrecursive, dummy, &index, true, pos ? &*pos : nullptr, &stored, true, &missing) &&
++                                (index->nStatus & BLOCK_HAVE_DATA)) {
++                                if (stored) nLoaded++;
+                                 queue.push_back(block_hash);
+                             }
++                            if (missing) defer(missing->GetBlockHash(), offset, pos ? &*pos : nullptr);
++                            if (dummy.IsError()) return;
+                         }
+-                        range.first++;
+-                        blocks_with_unknown_parent->erase(it);
+                         NotifyHeaderTip();
+                     }
+                 }
+diff --git a/src/validation.h b/src/validation.h
+index e22f6f8..4383155 100644
+--- a/src/validation.h
++++ b/src/validation.h
+@@ -1301,10 +1301,12 @@ public:
+      *                          CBlockIndex pointer for this block.
+      * @param[out]  fNewBlock   Optional return parameter to indicate if the
+      *                          block is new to our storage.
++     * @param[out]  missing_intent Optional dependency whose data must be stored
++     *                          before this block can be stored.
+      *
+      * @returns   False if the block or header is invalid, or if saving to disk fails (likely a fatal error); true otherwise.
+      */
+-    bool AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
++    bool AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked, const CBlockIndex** missing_intent = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+     /** Ancestor-based pre-store verification. A missing intent is returned without invalidating. */
+     bool CheckSignetKeysBeforeStore(const CBlock& block, CBlockIndex& index, BlockValidationState& state,
+                                     const CBlockIndex*& missing) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+-- 
+2.49.0.windows.1
+

@@ -1,0 +1,52 @@
+From 2e9d9c425ef033f9f2e58aa75db25dbc159576da Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 15:07:00 -0700
+Subject: [PATCH 155/162] test: run the block key download test with
+ -signetmockable
+
+The receivers of feature_signet_blockkeys_download.py mock time and open outbound test
+connections; they now start with -signetmockable. The source does not, and still refuses
+setmocktime and addconnection.
+---
+ .../functional/feature_signet_blockkeys_download.py | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/test/functional/feature_signet_blockkeys_download.py b/test/functional/feature_signet_blockkeys_download.py
+index 0164fcb..d7ebbbf 100644
+--- a/test/functional/feature_signet_blockkeys_download.py
++++ b/test/functional/feature_signet_blockkeys_download.py
+@@ -67,13 +67,15 @@ class SignetBlockKeysDownloadTest(SignetBlockKeysTest):
+     def set_test_params(self):
+         super().set_test_params()
+         self.num_nodes = 3
+-        self.extra_args = [self.base_args + ["-debug=net"] for _ in range(self.num_nodes)]
++        # The receivers use the mock time and connection RPCs of regtest; the source does not.
++        self.extra_args = [self.base_args + ["-debug=net"] + (["-signetmockable"] if i else []) for i in range(self.num_nodes)]
+         self.compact_funding_height = 2
+ 
+     def run_test(self):
++        self.test_not_mockable()
+         self.setup_blockkey_chain()
+         self.old_follows = False
+-        self.download_rules = self.rules + ["-debug=net"]
++        self.download_rules = self.rules + ["-debug=net", "-signetmockable"]
+         self.restart_node(1, extra_args=self.download_rules.copy())
+         self.until(H5 + 1)
+         self.test_prestore()
+@@ -84,6 +86,13 @@ class SignetBlockKeysDownloadTest(SignetBlockKeysTest):
+         self.test_withheld_intent()
+         self.test_ibd_landing()
+ 
++    def test_not_mockable(self):
++        self.log.info("Without -signetmockable a signet refuses the mock time and connection RPCs")
++        source = self.nodes[0]
++        assert_raises_rpc_error(-1, "setmocktime is for regression testing (-regtest mode) only", source.setmocktime, int(time.time()))
++        assert_raises_rpc_error(-1, "addconnection is for regression testing (-regtest mode) only.",
++                                source.addconnection, "127.0.0.1:1", "outbound-full-relay", False)
++
+     def test_prestore(self):
+         self.log.info("Missing-intent blocks and forged equal-work landings are neither stored nor relayed")
+         intent, landing, child = self.prepare_landing(compact=True)
+-- 
+2.49.0.windows.1
+

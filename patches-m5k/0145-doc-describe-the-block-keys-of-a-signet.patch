@@ -1,0 +1,792 @@
+From 5b62f64b4a252fd436525d5682ec6ba5415ca0da Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 11:49:44 -0700
+Subject: [PATCH 145/162] doc: describe the block keys of a signet
+
+doc/signet-blockkeys.md, which the code comments of this series cite: what the rules prove and do not, -signetblockkeys and the Ark-0 constants, the formats of the key set, the key anchor, the record, the reference and the announcement, the keys in force, the two-step landing, the key change rules and delays, where each rule is checked and its reject reason, the migration of an existing chain state, the mempool checks, the download backpressure, the limit on repeated block requests, getblockkeyinfo, the logs, and what the block producer has to do.
+---
+ doc/signet-blockkeys.md | 772 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 772 insertions(+)
+ create mode 100644 doc/signet-blockkeys.md
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+new file mode 100644
+index 0000000..017e628
+--- /dev/null
++++ b/doc/signet-blockkeys.md
+@@ -0,0 +1,772 @@
++# Signet block keys (`-signetblockkeys`)
++
++A custom signet that requires both block signatures, ML-DSA-44
++([signet-pqblock.md](signet-pqblock.md)) and SLH-DSA-SHA2-128s
++([signet-slhblock.md](signet-slhblock.md)), can let their keys change on the chain. From a height
++on, a node with these rules checks the two block signatures against the *keys in force* instead of
++the keys fixed in its configuration. The keys in force follow a *key anchor*: an output that only
++one offline SLH-DSA-SHA2-128s key, the *cold key*, can spend. A spend of the anchor is a *key
++change*. It leaves a record of the new keys in the UTXO set and names the height they land at,
++between a least and a greatest delay after the block that holds it. The change lands in two steps:
++the block before that height is signed with the old keys and announces the new ones, and the block
++at that height sets a landing bit and is signed with the new ones. Without both steps the change
++lapses and the old keys stay in force. Every block from the height on refers to the current key
++anchor in its coinbase.
++
++The rules only narrow what is valid. A node without them checks both signatures against the keys
++fixed in its configuration, as before, and follows the chain until the first change lands.
++
++This is an experiment of the Ark-0 test network (M5-K of its M5 design). It is not part of BIP 325
++or any other BIP. On the Ark-0 signet the rules are fixed in the code but do not run yet: they
++start once the initial key anchor is on the chain and set in the code (see [Ark-0](#ark-0)).
++
++## What it proves and what it does not
++
++From the height on, a node with these rules stores a block only if both block signatures verify
++with the keys its ancestors put in force, and connects it only if the key anchor it refers to, in
++the UTXO set it builds on, puts the same keys in force. Only the cold key can change the keys. A
++change lands no sooner than `min_delay` blocks after the block that holds it, and only if the
++block before the landing height, signed with the old keys, announces the new ones. Until then the
++cold key can cancel the change, and the block producer can let it lapse.
++
++A party that holds only the challenge key cannot make such a node store a block with contents of
++its own. A party that holds the block keys in force but not the cold key cannot change them. A
++party that holds the cold key but not the block keys in force cannot land a change.
++
++It does not make anything else post-quantum. Transaction outputs, proof of work, the signet
++challenge and nodes without the rules are not covered. Like the two signatures it relies on, it
++does not cover `nNonce` or `nBits`. One party holds the challenge key, the block keys and the cold
++key. See [What these rules do not do](#what-these-rules-do-not-do).
++
++## Configuration
++
++    -signetblockkeys=<height>@<txid>:<vout>,<cold pubkey>[,<min_delay>,<max_delay>]
++
++- `<height>`: the first height under the rules, at least 1.
++- `<txid>:<vout>`: the initial key anchor, `A0`, with the txid in hex as RPCs print it. The txid
++  must not be null. On the chain, `A0` must be an output to the anchor script of the cold key,
++  created at or above the height from which `OP_CHECKSLHDSA128S` executes and below `<height>`.
++  The node does not check this at startup; if it does not hold, no block at `<height>` can refer
++  to a valid key anchor.
++- `<cold pubkey>`: the 32-byte SLH-DSA-SHA2-128s public key of the cold key, `PK.seed || PK.root`,
++  in hex.
++- `<min_delay>`, `<max_delay>`: both or neither; by default 1920 and 20160. They must satisfy
++  `0 < min_delay <= max_delay <= 1000000` (`SIGNET_BLOCK_KEYS_MAX_DELAY_LIMIT`), and
++  `<height> + <max_delay>` must not exceed 2147483647.
++
++The option takes one value. It requires `-signetchallenge`, `-signetpqblock`, `-signetslhblock` and
++`-signetslhdsa128s`, with `<height>` at or above the `-signetslhblock` height (itself at or above
++the `-signetpqblock` height) and at or above the `-signetslhdsa128s` height. It is refused on the
++Ark-0 signet and on the default signet, whose rules are fixed in the code. It is a consensus rule
++of that network: every node must use the same value before the chain reaches `<height>`.
++
++A malformed value is refused with
++`-signetblockkeys must be <height>@<txid>:<vout>,<cold pubkey>[,<min_delay>,<max_delay>], not '<value>'.`;
++the other refusals name the check that failed (key size, delays, height, null txid, missing
++option).
++
++At startup a node logs
++
++    Signet block keys follow a key anchor from height <height>: anchor <txid>:<vout>, cold key SHA256 <hex>, anchor script <hex>, change delay <min_delay> to <max_delay> blocks, announce bit 6, landing bit 5
++
++which operators compare.
++
++## Ark-0
++
++On the Ark-0 signet the rules are fixed in the code (`src/kernel/chainparams.h`), with no option to
++change them:
++
++| | |
++|---|---|
++| Height | 73000 (`ARK0_BLOCK_KEYS_HEIGHT`, equal to `ARK0_H5`, the height of the P2MR standing rules of [p2mr-standing.md](p2mr-standing.md)) |
++| `min_delay` | 1920 (`ARK0_BLOCK_KEYS_MIN_DELAY`): 48 hours at the fastest pace of 960 blocks a day |
++| `max_delay` | 20160 (`ARK0_BLOCK_KEYS_MAX_DELAY`) |
++| Initial key anchor, its creation height, cold key | not set yet (`ARK0_BLOCK_KEYS_ANCHOR0_TXID`, `ARK0_BLOCK_KEYS_ANCHOR0_VOUT`, `ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT`, `ARK0_BLOCK_KEYS_COLD_PUBKEY`) |
++
++The rules run on Ark-0 only once `ARK0_BLOCK_KEYS_ANCHOR0_TXID` is set (`ARK0_BLOCK_KEYS_DECIDED`).
++Until then an Ark-0 node does not require the reference, has no key changes, does not apply the
++mempool checks or the migration, and `getblockkeyinfo` fails with
++`The signet block key rules are not enabled on this network`. The limit on repeated block requests
++does apply there, from height 73000 (see [Repeated block requests](#repeated-block-requests)).
++
++The txid and the cold key must be set together, as 64 lower-case hex digits, not all zero, with a
++creation height at or above 32000 (`ARK0_SLHDSA128S_HEIGHT`, from which `OP_CHECKSLHDSA128S`
++executes) and below 73000; the build fails otherwise. The hash of the block that created the anchor
++is not fixed: every node validates the chain up to it under the same rules. Once a build carrying
++these values has left the network's own nodes, none of them changes.
++
++## Formats
++
++These formats compare bytes at fixed offsets; nothing parses them opcode by opcode. The record,
++the reference and the announcement carry the version byte `01`. The examples come from
++`src/test/data/signet_blockkeys_vectors.json`, written by `blockkeys_vectors()` in
++`test/functional/test_framework/signet_keys.py`, which implements the formats byte for byte. They
++use test keys.
++
++Below, `c` is the index of the witness commitment output: the last coinbase output whose script
++starts with `6a 24 aa 21 a9 ed` and has at least 38 bytes.
++
++### Key set
++
++| Offset | Size | Content |
++|---|---|---|
++| 0 | 1 | `02`: two algorithms |
++| 1 | 3 | `01 01 01`: ML-DSA-44 (algorithm 1), `k = 1`, `n = 1` |
++| 4 | 1312 | the ML-DSA-44 public key |
++| 1316 | 3 | `02 01 01`: SLH-DSA-SHA2-128s (algorithm 2), `k = 1`, `n = 1` |
++| 1319 | 32 | the SLH-DSA-SHA2-128s public key, `PK.seed \|\| PK.root` |
++
++1351 bytes. This version accepts this layout only: both algorithms, in this order, one key each.
++The `k` and `n` fields leave room for other layouts; none is defined.
++
++The example key set `P` starts `02 010101 ea27db31…` and ends `… 020101 498a01c90ce1b489a35dab69b7dcdd11fdc44656739792e9daee74ab9774d9b5`.
++
++### Key anchor
++
++A P2MR output ([p2mr.md](p2mr.md)) of two leaves of leaf version `0xc0`, both at depth one:
++
++| Leaf | Script | Size |
++|---|---|---|
++| cold key leaf | `20 <cold key:32> f1`: `<cold key> OP_CHECKSLHDSA128S`, the SLH1 template of [p2mr-slhdsa128s.md](p2mr-slhdsa128s.md) | 34 |
++| marker leaf | `6a 10 41726b2d3020626c6f636b206b657973`: `OP_RETURN` and the 16 ASCII bytes `Ark-0 block keys` | 18 |
++
++- Each leaf hash is `TaggedHash("TapLeaf", c0 || <script size> || <script>)`; the root is
++  `TaggedHash("TapBranch", <smaller hash> || <larger hash>)`; the anchor script is `52 20 <root>`
++  (`OP_2` and the root), 34 bytes.
++- The control block that spends the cold key leaf is `c1 <marker leaf hash>`, 33 bytes: the leaf
++  version with its lowest bit set, as P2MR requires, and the one node on the path. It does not
++  depend on the cold key.
++- The marker leaf fails whenever it runs. It keeps the anchor script apart from the SLH1 address
++  of the same key, and puts the cold key leaf at depth one, where it executes.
++- The anchor script does not name a network; the record does.
++
++Example, cold key `8f26397181fae98fd0543ff3cab9aa81ee77e068c31c2e84e6efe0032974da0f`:
++
++| | |
++|---|---|
++| cold key leaf | `208f26397181fae98fd0543ff3cab9aa81ee77e068c31c2e84e6efe0032974da0ff1` |
++| cold key leaf hash | `9c134798cbc1bdc8f1b56db1d2a325ab38b928c2d9c8de9a1f8b4e145372fa53` |
++| marker leaf hash | `25bc54f98b336877911590292a2aef6cd9b8fbffdca10c44dbd016c2dd95b3eb` |
++| control block | `c125bc54f98b336877911590292a2aef6cd9b8fbffdca10c44dbd016c2dd95b3eb` |
++| root | `9a26bc4b505d722089c99d639c08bfe547bf0441ac4ec7f2f844549cbde5f40a` |
++| anchor script | `52209a26bc4b505d722089c99d639c08bfe547bf0441ac4ec7f2f844549cbde5f40a` |
++
++### Key record (`PQR1`)
++
++A key change leaves the record at its output 1, with amount 0. The script is 2747 bytes:
++`4d <LE16 2743> <payload> 6a`, that is `OP_PUSHDATA2`, the length, the 2743-byte payload and
++`OP_RETURN`.
++
++| Offset in the script | Size | Content |
++|---|---|---|
++| 0 | 3 | `4d b7 0a` |
++| 3 | 4 | `50 51 52 31` (`PQR1`) |
++| 7 | 1 | `01` |
++| 8 | 32 | network: SHA256 of the raw signet challenge, as SHA256 outputs it |
++| 40 | 4 | `E`, the height the change lands at, little-endian, read as unsigned |
++| 44 | 1351 | `P`: the key set in force for the block that holds the change |
++| 1395 | 1351 | `N`: the key set the change lands |
++| 2746 | 1 | `6a` |
++
++- The script does not start with `OP_RETURN`, so the output stays in the UTXO set. Its first push
++  is longer than 520 bytes, so no script can spend it.
++- A record with `N` equal to `P` changes nothing: it cancels a pending change and lands nothing.
++- The network field binds the change to one signet. The cold key signs with `SIGHASH_DEFAULT`,
++  which covers every output, so a change signed for one network is invalid on another.
++
++Network fields: challenge `5121026fc5d8e79a9fbc8bc3dea07d82641d16717ce0b000c13c512d8e8c1788c6e5da51ae`
++(Ark-0) gives `afd1fcbb77d445f14e06eb1a7dff52807c71d7765c311e6181e698734337b38e`; challenge `51`
++gives `4ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260`. The Ark-0 example record
++with `E` = 80000 starts
++
++    4db70a 50515231 01 afd1fcbb77d445f14e06eb1a7dff52807c71d7765c311e6181e698734337b38e 80380100 02010101 ea27db31…
++
++and ends with the key set `N` and `6a`.
++
++### Reference (`PQA1`)
++
++From the height on, every block's coinbase refers to the current key anchor. At index `c - 2`
++(so `c >= 2`), with amount 0, a script of 43 bytes:
++
++    6a 29 50514131 01 <txid:32, serialization order> <vout:LE32>
++
++No other coinbase output may start with `6a 29 50 51 41 31`, whatever follows. The SLH-DSA block
++signature's output is at `c - 1` ([signet-slhblock.md](signet-slhblock.md)), so the reference comes
++right before it.
++
++Example: txid `435260d85652cafcd481d693bf62e828d2b8fe41a9d103e9c2f8d75623efd3ec`, vout 16909060
++(`0x01020304`):
++
++    6a295051413101 ecd3ef2356d7f8c2e903d1a941feb8d228e862bf93d681d4fcca5256d8605243 04030201
++
++The reference adds 52 bytes (208 weight units) to every coinbase.
++
++### Announcement (`PQN1`)
++
++A block that sets the intent bit announces the key set that lands in the next block. At index
++`c - 3` (so `c >= 3`), with amount 0, a script of 1360 bytes:
++
++    6a 4d 4c05 50514e31 01 <key set:1351>
++
++that is `OP_RETURN`, `OP_PUSHDATA2` with the length `0x054c` = 1356 (header, version and key set),
++`PQN1`, the version and the key set. No other coinbase output may start with
++`6a 4d 4c 05 50 51 4e 31`, and a block that does not set the intent bit has no output that starts
++so (rule L-1N). The output adds 1371 bytes (5484 weight units) to the coinbase of an intent block.
++
++Example, announcing `N`: `6a4d4c0550514e3101 02010101 8140cb5a…`.
++
++## Keys in force
++
++### The reference's target
++
++A block's reference names an outpoint. The node looks it up in the UTXO set the block builds on,
++its parent's, and reads it as the current key anchor if the output is there, its script is the
++anchor script of the cold key, and either:
++
++- it is the initial key anchor `A0`, created at or above the height from which
++  `OP_CHECKSLHDSA128S` executes and below the height of the rules; or
++- it was created at or above the height of the rules, and output 1 of the same transaction is a
++  record in the required form for this network.
++
++Otherwise the block is invalid with `bad-signet-keyref`. Only the parent's UTXO set is read, never
++the active chain state, so every branch is checked on its own. On a chain validated under these
++rules at most one output meets these conditions at a time (rules K-1 and K-2 below), so the
++reference has one possible target.
++
++### InForce
++
++The keys in force for a block at height `h` whose reference resolves to the anchor `A`:
++
++1. `A` is `A0`: the initial key set, the keys of `-signetpqblock` and `-signetslhblock`.
++2. Otherwise, with `A`'s record `(E, P, N)`: if `N` equals `P`, or `h < E`: `P`.
++3. `h = E`: `N` if the block sets the landing bit, `P` if not.
++4. `h > E`: `N` if the block at height `E` on this block's branch set the landing bit, `P` if not.
++
++The ML-DSA-44 signature is checked with the set's ML-DSA-44 key and the SLH-DSA signature with its
++SLH-DSA key, the message and the context strings unchanged. A block that holds a key change is
++checked against the keys of its parent's UTXO set and its own bits; the change affects later
++blocks. Where the landing bit may be set at all is rule L-2, checked on its own.
++
++## Landing
++
++A change lands in two steps, marked by two bits of the block's `nVersion`:
++
++- the *intent bit*, bit 6 (`0x00000040`), on the block at `E - 1`, which is signed with `P` and
++  announces `N` in `PQN1`;
++- the *landing bit*, bit 5 (`0x00000020`), on the block at `E`, which is signed with `N`.
++
++The bits are not configurable, and no version bits deployment of a signet uses them: a node checks
++this at startup. Below the height of the rules they mean nothing, nor does `PQN1`. With the rules,
++`getblocktemplate` clears both bits; a producer sets them itself.
++
++A change *can land* when the current anchor is not `A0` and its record has `N` other than `P`.
++
++| Rule | | Reject reason |
++|---|---|---|
++| L-1 | The intent bit only on a block at height `E - 1` of the current anchor's record, which can land, and which holds no key change | `bad-signet-keyland` |
++| L-1N | A block with the intent bit has `PQN1` in exactly the required form, and its key set equals the record's `N` byte for byte; a block without it has no output that starts with the `PQN1` prefix | `bad-signet-keynext` |
++| L-2 | The landing bit only on a block at height `E`, which can land, and whose parent sets the intent bit | `bad-signet-keyland` |
++| L-3 | At `E`: the landing bit set, the block is checked against `N` (the change lands); not set, against `P` (the change lapses) | `bad-signet-pqblk`, `bad-signet-slhblk` |
++| L-4 | Above `E`: against `N` if the block at `E` on the branch set the landing bit, against `P` if not | the same |
++| L-5 | Every other block (anchor `A0`, `N` equal to `P`, height below `E`): against `P`, or the initial key set for `A0` | the same |
++
++So either bit is `bad-signet-keyland` while the anchor is `A0`, under a record with `N` equal to
++`P` at any height, at the `E - 1` and `E` of a record a later change replaced, and at any height
++other than `E - 1` and `E`.
++
++Why two steps: the landing block is checked against the set its parent announced, and the parent
++was checked against `P`. A party without `P` cannot announce a set, so it cannot make a node store
++a landing block, even if it holds `N` and the cold key.
++
++A change lapses if the block at `E - 1` does not set the intent bit, or the block at `E` does not
++set the landing bit. Either keeps the chain going under `P`; at the first change, nodes without
++the rules follow it. After a lapse the record still reads `(E, P, N)`, but `P` stays in force until the next key
++change. A pending change can be stopped in three ways:
++
++- the cold key makes a change with `N` equal to `P` in a block at or below `E - 1` (a block that
++  sets the intent bit cannot hold a key change);
++- the block at `E - 1` does not set the intent bit;
++- the block at `E` does not set the landing bit. This is final only against parties without `N`
++  (see [What these rules do not do](#what-these-rules-do-not-do)).
++
++### Behavior around a change
++
++The table shows what a node with the rules and a node without them do around the first change,
++whose `P` is the key set fixed in the configuration. "Before storing" is the check described in
++[Before storing](#before-storing); "tip check" is the check described in [At the tip](#at-the-tip).
++
++| Height | Parent has the intent bit | This block | Signed with | Node with the rules | Rejected in | Node without them |
++|---|---|---|---|---|---|---|
++| `E - 1` | - | neither bit, no `PQN1` | `P` | accepts | - | accepts |
++| `E - 1` | - | intent bit, `PQN1` = `N`, no key change | `P` | accepts, records the announcement | - | accepts |
++| `E - 1` | - | intent bit, `PQN1` missing or malformed | `P` | `bad-signet-keynext` | `CheckBlock` | accepts |
++| `E - 1` | - | intent bit, `PQN1` other than `N` | `P` | `bad-signet-keynext` | tip check or `ConnectBlock` | accepts |
++| `E - 1` | - | intent bit, a key change in the block | `P` | `bad-signet-keyland` | tip check or `ConnectBlock` | accepts |
++| `E - 1` | - | landing bit | `P` | `bad-signet-keyland` | before storing, by the headers | accepts |
++| `E - 1` | - | any | `N` | `bad-signet-pqblk` (fails under `P`) | before storing | rejects |
++| `E` | yes | landing bit | `N` | accepts, the change lands | - | rejects (`bad-signet-pqblk`), stays at `E - 1` |
++| `E` | yes | neither bit | `P` | accepts, the change lapses | - | accepts |
++| `E` | yes | landing bit | `P` | `bad-signet-pqblk` (fails under `N`) | before storing | accepts |
++| `E` | yes | landing bit | other keys `N'` | `bad-signet-pqblk` (fails under the announced `N`) | before storing | rejects |
++| `E` | yes | neither bit | `N` | `bad-signet-pqblk` (fails under `P`) | before storing | rejects |
++| `E` | no | landing bit | `N` | `bad-signet-keyland` | before storing, by the headers | rejects |
++| `E` | no | landing bit | `P` | `bad-signet-keyland` | before storing, by the headers | accepts |
++| `E` | no | neither bit | `P` | accepts, the change lapses | - | accepts |
++| `E` | any | intent bit or `PQN1` | `P` | `bad-signet-keyland` or `bad-signet-keynext` | `CheckBlock` (`PQN1` form), tip check or `ConnectBlock` (intent bit) | accepts |
++| `E + 1` | - | neither bit | `N`, after a landing | accepts | - | cannot connect it: its parent was rejected |
++| `E + 1` | - | neither bit | `P`, after a landing | `bad-signet-pqblk` | before storing | cannot connect it |
++| `E + 1` | - | neither bit | `P`, after a lapse | accepts | - | accepts |
++| `E + 1` | - | either bit or `PQN1` | `P`, after a lapse | `bad-signet-keyland` or `bad-signet-keynext` | before storing (landing bit), `CheckBlock` (`PQN1` form), tip check or `ConnectBlock` (intent bit) | accepts |
++
++The table assumes the ML-DSA-44 key changes; where only the SLH-DSA key does, read
++`bad-signet-slhblk`. A block at `E - 1` signed with `N` that also sets the landing bit fails with
++`bad-signet-keyland` first. A block at `E` whose parent has the intent bit, which sets both bits
++and is signed with `P`, fails with `bad-signet-pqblk` first: signatures are checked before the
++bits.
++
++A block that nodes with the rules accept and nodes without them reject is a landing block or one
++of its descendants. Up to the first landing, and through any lapse before it, nodes without the
++rules follow the chain. The blocks that only nodes with the rules reject carry misplaced bits or
++outputs, or the wrong signatures, all made with `P`: only the producer, or a party that holds `P`
++and the challenge key, can make them.
++
++## Key changes
++
++- The *anchor script* is the anchor script of the configured cold key.
++- A *key anchor coin* is `A0` while it is unspent, or an unspent output to the anchor script
++  created at or above the height of the rules.
++- The *current key anchor* is the target of the block's reference.
++
++From the height on:
++
++| Rule | | Reject reason |
++|---|---|---|
++| K-1 | A transaction that is not a key change, the coinbase included, creates no output to the anchor script | `bad-keyanchor-output` |
++| K-2 | A transaction that spends a key anchor coin is a key change, and K-3 to K-9 apply to it | - |
++| K-3 | A block holds at most one key change | `bad-keyrot-multiple` |
++| K-4 | A key change has exactly one input, the current key anchor. A block without a reference holds no key change | `bad-keyrot-input` |
++| K-5 | A key change has exactly two outputs: output 0 to the anchor script, with the amount of the current anchor (no fee); output 1 with amount 0 and a script of 2747 bytes | `bad-keyrot-outputs` |
++| K-6 | The input's witness spends the cold key leaf: 18 elements, the sixteenth (the last signature chunk) of 56 bytes, so `SIGHASH_DEFAULT`; then the cold key leaf and the control block `c1 <marker leaf hash>`; no annex | `bad-keyrot-witness` |
++| K-7 | Output 1 is a record in the required form for this network (version, network field, both key sets in their layout); its `P` equals the keys in force for this block; `c + min_delay <= E <= c + max_delay`, where `c` is the height of the block; the SLH-DSA key of `N` is not the cold key | `bad-keyrot-record` |
++| K-8 | Not used | - |
++| K-9 | The cold key's signature, checked by the script checks of the input | `block-script-verify-flag-failed (...)` |
++
++- A key change in a block that sets the intent bit is `bad-signet-keyland` (L-1).
++- The SLH-DSA-SHA2-128s signature is 7856 bytes: fifteen chunks of 520 bytes and one of 56. An
++  explicit hash type would make the last chunk 57 bytes.
++- An output to the anchor script created below the height, other than `A0`, is not a key anchor
++  coin: spending it is not a key change, and a spend of it that creates an output to the anchor
++  script breaks K-1.
++- A key change in the block at `E` must start from the keys that block itself is checked against:
++  `N` if it sets the landing bit, `P` if not.
++- The rules do not constrain `nLockTime` or `nSequence` beyond the usual checks.
++- The failure messages name the transaction, for example
++  `output to the key anchor script outside a key change in transaction <txid>`.
++
++### Delays
++
++A key change in the block at height `c` must name a landing height `E` with
++`c + min_delay <= E <= c + max_delay`. `E` is read as unsigned 32 bits and compared as a 64-bit
++integer, so no value wraps. The bounds also apply to a record with `N` equal to `P`, although
++nothing lands. On the Ark-0 signet, and by default with `-signetblockkeys`, `min_delay` is 1920
++and `max_delay` 20160. `getblockkeyinfo` reports both.
++
++## Where it is checked
++
++### CheckBlock
++
++On the same condition as the signet solution (`fCheckPOW`), for a block whose coinbase starts with
++a height (BIP34, exactly `CScript() << height`) at or above the height of the rules. The genesis
++block is never under these rules.
++
++- The ML-DSA-44 push and the SLH-DSA output: only their form, else `bad-signet-pqblk` or
++  `bad-signet-slhblk`. Their signatures are checked later, against the keys in force.
++- The reference: its form, else `bad-signet-keyref`.
++- L-1N: the form and presence of `PQN1`, else `bad-signet-keynext`.
++
++For a coinbase without a readable height, both signatures are checked here against the configured
++keys, as without these rules, and the reference and `PQN1` are not looked at. Such a block breaks
++BIP34, which `ContextualCheckBlock` enforces.
++
++### Before storing
++
++In `AcceptBlock`, after `ContextualCheckBlock`, before the block is announced to peers and before
++it is written, for every block at or above the height of the rules, those read by `-reindex` and
++`-loadblock` included:
++
++1. Find the keys of the block with [KeysFor](#keysfor), from the headers of its ancestors and the
++   intent table.
++2. If KeysFor finds the block invalid, reject it with `bad-signet-keyland`.
++3. If the keys depend on an intent block not stored yet, drop the block: it is not stored, not
++   marked invalid, the peer is not penalized, and nothing is kept. With `-debug=validation` the
++   node logs it. See [Downloads](#downloads).
++4. Run `CheckBlock` and `ContextualCheckBlock`. This matters for an intent block that software
++   without these rules stored.
++5. Check both signatures against those keys: ML-DSA-44 first (`bad-signet-pqblk`), then SLH-DSA
++   (`bad-signet-slhblk`).
++6. If its parent is the active tip, run the [tip check](#at-the-tip).
++7. If the block sets the intent bit, enter its `PQN1` key set in the intent table.
++
++A block rejected here is marked invalid and is neither stored nor relayed; its header stays. So
++are the intent blocks checked on its behalf in step 4 of KeysFor, when the failure is theirs.
++
++#### KeysFor
++
++1. Walk back from the block itself through the headers to the nearest block `L` at or above the
++   height of the rules that sets the landing bit.
++2. With no such `L`: the initial key set.
++3. `L`'s parent `I` must be at or above the height of the rules and set the intent bit. If not,
++   `L` breaks L-2 by its headers alone, whatever the UTXO set, and the block is invalid.
++4. Otherwise the keys are the set `I` announced:
++   - if `I` is marked invalid, the block is invalid (`bad-signet-keyland`);
++   - if `I` is in the intent table, that set;
++   - if `I`'s data is stored but `I` is not in the table (stored by software without these rules,
++     or on a side branch), `I` goes through the check before storing first: it enters the table,
++     or it and the block are marked invalid;
++   - if `I`'s data is not stored, the block waits for `I`.
++
++Steps 1 to 3 read headers only. Their result is cached per block, so a block whose parent was
++looked up costs one step. On a valid chain KeysFor and [InForce](#inforce) give the same keys,
++because L-1N requires the announced set to equal the record's `N`. The keys depend only on the
++block's ancestors, whose headers and announcements their hashes fix, so a block that fails under
++them is invalid on any chain.
++
++The intent table maps the hash of an intent block to the key set it announced. Entries are
++written to the block index database, one per intent block, in the same batch as the block index
++entries, which is written before block files are pruned. They never change and do not depend on
++which chain is active. A node loads them at startup. Entries come from the check before storing,
++from `ConnectBlock` when it connects an intent block, and from step 4 above.
++
++### At the tip
++
++When the parent of a block, or of an intent block checked on its behalf, is the active tip, the
++check before storing also runs `TestBlockValidity` with proof of work against the UTXO set of the
++tip. That runs every rule: the reference's target, the bits, the content of `PQN1`, the K rules,
++the signatures against [InForce](#inforce) and the scripts. A block that fails is marked invalid
++and is neither stored nor relayed, so a producer's mistake stops at the first node. Other blocks
++meet these checks in `ConnectBlock`.
++
++### ConnectBlock
++
++For a block at or above the height of the rules, against the UTXO set of its parent:
++
++- With a reference: resolve [its target](#the-references-target) (`bad-signet-keyref`); check
++  L-1, L-2 and L-1N (`bad-signet-keyland`, `bad-signet-keynext`); find the keys in force
++  ([InForce](#inforce)); then, unless the caller asks not to, check both signatures against them
++  (`bad-signet-pqblk`, `bad-signet-slhblk`).
++- Without a reference: only `TestBlockValidity` without proof of work accepts it, and then the
++  block must set neither bit (`bad-signet-keyland`) and carry no `PQN1` (`bad-signet-keynext`).
++  Otherwise `bad-signet-keyref`.
++- For each transaction, after its inputs are checked and before it is applied: K-1 to K-7, and
++  `bad-signet-keyland` for a key change in a block that sets the intent bit. An output an earlier
++  transaction of the block created is already in the view.
++- Once an intent block is connected, outside `TestBlockValidity`, its key set enters the intent
++  table.
++
++`ConnectBlock` checks every block it connects, under `-reindex-chainstate` and a rebuild too. The K
++and L rules and the block signatures do not depend on script checking, so `-assumevalid` does not
++skip them; K-9 is a script check and follows it.
++
++### TestBlockValidity
++
++`TestBlockValidity` passes its proof-of-work flag on as whether `ConnectBlock` checks the block
++signatures.
++
++- Without proof of work (`getblocktemplate` and block proposals): `CheckBlock` skips the forms, and
++  the signatures are not checked. A block without a reference passes if it sets neither bit and
++  has no `PQN1`, and then may hold no key change (K-4). A reference not in the required form
++  reads as none. A proposal with a reference has its target, its bits and its `PQN1` checked.
++- With proof of work (the tip check, and callers that check proof of work): the reference is
++  required and both signatures are checked against the keys in force.
++
++### Reject reasons
++
++All are `BLOCK_CONSENSUS`.
++
++| Reason | Where | When |
++|---|---|---|
++| `bad-signet-keyref` | `CheckBlock` (form); tip check, `ConnectBlock` (target) | no reference, or not in the required form or place, or another output with its prefix; the target is not the current key anchor |
++| `bad-signet-keynext` | `CheckBlock` (form and presence); tip check, `ConnectBlock` (content) | the intent bit without `PQN1` in the required form; `PQN1` without the intent bit; another output with its prefix; a key set other than the record's `N` |
++| `bad-signet-keyland` | before storing (by the headers); tip check, `ConnectBlock` | a bit outside its block (L-1, L-2); a key change in an intent block; the intent block a landing depends on is invalid |
++| `bad-signet-pqblk` | `CheckBlock` (form); before storing, tip check, `ConnectBlock` | the ML-DSA-44 signature does not verify with the key in force |
++| `bad-signet-slhblk` | the same | the SLH-DSA signature does not verify with the key in force |
++| `bad-keyanchor-output` | tip check, `ConnectBlock` | K-1 |
++| `bad-keyrot-multiple`, `bad-keyrot-input`, `bad-keyrot-outputs`, `bad-keyrot-witness`, `bad-keyrot-record` | tip check, `ConnectBlock` | K-3, K-4, K-5, K-6, K-7 |
++
++## Migration
++
++Software without these rules stored blocks and built chain states without checking them. At
++startup, after the chain state database is opened and before `ReplayBlocks` or any write, a node
++with the rules decides whether its chain state was built under them from the genesis block. The
++decision does not depend on the height of the chain.
++
++Three keys of the chain state database record it. Software without these rules writes none of
++them.
++
++- `M5K_VALIDATED`: the certification, a block hash and the height of the active chain when it was
++  written. It is written once.
++- `M5K_LAST`: the block of the last completed write of the chain state by software with the
++  rules, written in that write's last batch, with the best block.
++- `M5K_FLUSHING`: the block a write in progress by software with the rules is bringing the chain
++  state to, written in its first batch, with the recovery heads, and erased in its last batch.
++
++A chain state is *fresh* if this start wipes it (`-reindex`, `-reindex-chainstate`), keeps it in
++memory, or its directory did not exist before it was opened. *Recovery heads* exist only while a
++write of the chain state is interrupted.
++
++| # | Chain state | Decision |
++|---|---|---|
++| 1 | fresh, no recovery heads | empty: connect from the genesis block |
++| 2 | `M5K_VALIDATED`; no recovery heads; a best block equal to `M5K_LAST` | trusted: start as usual |
++| 3 | `M5K_VALIDATED`; recovery heads; `M5K_FLUSHING` equal to the target of the interrupted flush | trusted: start as usual, `ReplayBlocks` completes the flush |
++| 4 | `M5K_VALIDATED`; no recovery heads; no best block, or not `M5K_LAST` | rebuild |
++| 5 | `M5K_VALIDATED`; recovery heads; no `M5K_FLUSHING`, or another block | rebuild |
++| 6 | no `M5K_VALIDATED`; a best block, at any height | rebuild |
++| 7 | no `M5K_VALIDATED`; no best block; recovery heads | rebuild |
++| 8 | no `M5K_VALIDATED`; no best block and no recovery heads; not fresh | rebuild |
++
++A fresh chain state with recovery heads is rebuilt too.
++
++- **Rebuild**: wipe the chain state, its keys with it, and connect from the genesis block with the
++  blocks on disk, as `-reindex-chainstate` does.
++- **Pruned nodes**: a node that has pruned block files cannot rebuild. It stops with the error
++  `Signet block key validation requires all blocks; restart with -reindex`.
++- **Old validity**: before an empty start or a rebuild, every block index entry at or above the
++  height of the rules is lowered to `BLOCK_VALID_TRANSACTIONS`. Its data, header validity and
++  failure flags stay. No block that older software validated, on any branch, counts as valid until
++  `ConnectBlock` connects it under these rules.
++- **Certification**: a chain state this process built from the genesis block, out of initial
++  block download and not shutting down, is certified by its next full flush, which writes
++  `M5K_VALIDATED` with the height of the active chain in its last batch.
++  `getblockkeyinfo` reports that height as `migration.since`. A chain state loaded from an
++  assumeutxo snapshot is certified when it is loaded; the chain state that validates the snapshot
++  in the background is certified when it completes, if it was built from the genesis block.
++- **Interruptions**: a rebuild, or an initial block download, interrupted before the
++  certification starts again at the next start, from the blocks on disk.
++
++If software without the rules writes the chain state after software with them, `M5K_LAST` or
++`M5K_FLUSHING` no longer matches, and the next start with the rules rebuilds.
++
++## Mempool
++
++A node with the rules refuses two kinds of transaction, at every height, with reason `keyanchor`
++(`TX_NOT_STANDARD`). Neither check depends on `-acceptnonstdtxn`.
++
++- At the start of `PreChecks`, before the standardness checks: a transaction with an output to the
++  anchor script, key changes included.
++- Once its inputs are fetched: a transaction that spends a key anchor coin, `A0` at any height
++  included.
++
++Why every height and not only from the height of the rules:
++
++- A payment to the anchor script that entered the mempool below the height would stay there and
++  go into the templates at and above it, where K-1 fails. The template check would fail, and the
++  producer would get no template.
++- A spend of `A0` that confirms below the height leaves the first block at the height nothing to
++  refer to: no block there could be valid. Only the cold key can sign such a spend, but relay must
++  not carry a signed change into a block early.
++
++Key changes are therefore never relayed: the producer puts them in its blocks. One in a
++disconnected block does not return to the mempool. As for any invalid transaction, the peer that
++relays one is not penalized.
++
++## Downloads
++
++A block whose keys depend on an intent block that is neither stored nor in the intent table cannot
++be checked before storing, and is dropped. So that it is not downloaded again and again, a node
++does not request such blocks; it requests the intent block first. The dependency comes from the
++headers alone ([KeysFor](#keysfor) steps 1 and 3), cached per block; whether the intent is
++available is checked on each request. Three paths request blocks:
++
++1. Parallel download (`FindNextBlocks`): the check comes after the "already stored or in the
++   active chain" check and before the in-flight and window-end checks. A skipped block is not
++   waited for.
++2. Direct fetch on new headers (`HeadersDirectFetchBlocks`): skipped in the loop that requests
++   blocks from the earliest to the latest.
++3. Compact blocks (`cmpctblock`): after the "already stored" check, the block is not marked in
++   flight, no `getblocktxn` or `getdata` is sent and no reconstruction is tried; the announcement is
++   processed as headers instead.
++
++The dependency check comes before the stall check. While an intent block is missing, every block
++of that branch from the landing block on depends on it, so the skipped blocks form the tail of the
++download window. Skipping them before the window-end check means no peer is blamed for stalling,
++in particular not the one sending the intent block. That peer remains subject to the usual in-flight
++timeout.
++
++`getblockfrompeer` does not apply this check; a block it fetches whose intent is missing is not
++stored either. With `-debug=net` a node logs the intent it waits for, once each time that changes.
++
++## Repeated block requests
++
++After the first change lands, nodes without the rules reject the landing block without marking it
++invalid, and keep requesting it from the peers that serve the chain. A node with the rules limits,
++per connection, repeated requests for whole blocks:
++
++- A request is *repeated* when this connection already received the whole block from us. Each
++  connection remembers at least the last 2048 whole blocks sent to it, in a rolling bloom filter with a
++  false positive rate of one in a million.
++- `getdata` requests for a block or a witness block, and for a compact block the node answers
++  with the whole block, count. First requests, blocks below the start height, compact blocks answered as compact blocks,
++  merkle blocks, transactions and `getblocktxn` do not, nor do peers with the `download`
++  permission.
++- A repeated request takes a token from the connection's bucket, which holds 8, starts full and
++  gains one a minute. A repeated request that finds the bucket empty, or older requests still
++  waiting, is deferred: it waits in a queue of at most 16, which drops its oldest request to make
++  room. Each token that comes back serves the oldest waiting request, when the send buffer allows.
++- Other messages of the connection are processed as usual. No `notfound` is sent, and no one is
++  disconnected or banned for it. Nothing is shared between connections.
++
++The limit starts at the height of the block key rules where they are configured; otherwise at the
++height of the P2MR standing rules, where the chain has them. On the Ark-0 signet that is 73000. A
++chain with neither is not limited.
++
++`getpeerinfo` reports two fields per peer:
++
++| Field | Description |
++|---|---|
++| `repeat_block_tokens` | The tokens left for repeated requests from this peer for whole blocks we already sent it. Each such request takes one, and once none are left they wait to be answered. One token comes back each minute, up to 8 |
++| `deferred_block_requests` | The number of repeated requests from this peer for whole blocks that wait for a token, at most 16; the oldest is dropped to make room for a new one |
++
++## getblockkeyinfo
++
++    getblockkeyinfo ( verbose )
++
++Returns the signet block key rules and the state for the next block. With `verbose` (default
++`false`) it includes public keys. It fails with
++`The signet block key rules are not enabled on this network` on a network without the rules.
++
++| Field | Description |
++|---|---|
++| `height` | The height from which the block key rules apply |
++| `cold_key_sha256` | SHA256 of the cold public key |
++| `anchor_script` | The key anchor script |
++| `initial_anchor` | The initial key anchor, as `txid:vout` |
++| `min_delay`, `max_delay` | Minimum and maximum key change delay in blocks |
++| `intent_bit` | The version bit announcing a key change |
++| `land_bit` | The version bit landing a key change |
++| `tip_hash`, `tip_height` | The active chain tip at which the state is read, and its height |
++| `anchor` | The key anchor in the tip UTXO view: `outpoint` (`txid:vout`), `state` (`unspent` or `missing`), `created_height` (null if missing), and `error`, an explanation when the anchor or record is missing or invalid |
++| `next_block` | Null if the anchor is missing; otherwise `{height, step, mldsa44, slhdsa128s}`. Each algorithm has `{k, n, keys: [{sha256, pubkey (verbose only)}]}`. `step` is null, `intent` (with `announce`), or `land` (with `landing` and `fallback` key sets) |
++| `pending` | Null, or `{effective_height, intent, mldsa44, slhdsa128s, record_sha256}`; `intent` is null until the announcement height, then true or false |
++| `last_change` | Null, or `{height, result: landed or lapsed, block}` |
++| `migration` | Validation of the chain state under the block key rules: `validated`, whether it has been validated from genesis, and `since`, the active tip height at certification, or null if not certified |
++| `blocked_on_intent` | Null, or `{hash, height}` of an unavailable intent on the best header branch |
++
++What the fields mean in terms of the rules:
++
++- The key sets of `next_block` are those a block on the tip that does not set the landing bit is
++  checked against. `step` is `intent` when the next block is at `E - 1` of a record that can land;
++  `announce` is then the set its `PQN1` must carry. `step` is `land` when the next block is at `E`
++  and the tip set the intent bit; `landing` is then the set a block with the landing bit is
++  checked against, and `fallback` the set for one without.
++- `pending` appears while the tip is below `E` of a record that can land. `intent` is the intent
++  bit of the block at `E - 1` once the tip is that block. `record_sha256` is the SHA256 of the
++  record's whole script, 2747 bytes.
++- `last_change` reports the block at `E` of the current anchor's record once the tip has reached
++  it.
++- `blocked_on_intent` walks back from the best header to the earliest intent block that blocks
++  are waiting for (see [Downloads](#downloads)).
++
++Known limitations:
++
++- `anchor` is found from the tip block's reference, or from the key change that block holds; below
++  the height of the rules it is `A0`. A node without the tip block's data, such as one started from
++  an assumeutxo snapshot, may report `missing`.
++- `last_change` considers only the current anchor's record, when its keys differ and its `E` is at
++  or below the tip. It is not a history of earlier anchors: after any later key change, a cancel
++  included, it is null.
++
++## Logs
++
++At startup, after the parameters line of [Configuration](#configuration), a node logs the decision
++of the [migration](#migration) when it rebuilds or stops:
++
++    Signet block keys: this chain state was not built under the M5-K rules from the genesis block; rebuilding it from the blocks on disk, as -reindex-chainstate does
++    Signet block keys: this chain state was not built under the M5-K rules from the genesis block, and this pruned node no longer has all the blocks; restart with -reindex
++
++and, once the chain is loaded, the state at the tip:
++
++    Signet block key state at height <h>: anchor <txid>:<vout> unspent; for the next block ML-DSA-44 key SHA256 <hex>, SLH-DSA key SHA256 <hex>; pending: none
++    Signet block key state at height <h>: anchor <txid>:<vout> unspent; for the next block ML-DSA-44 key SHA256 <hex>, SLH-DSA key SHA256 <hex>; pending: landing at height <E>, ML-DSA-44 key SHA256 <hex>, SLH-DSA key SHA256 <hex>
++    Signet block key state at height <h>: anchor <txid>:<vout> missing or invalid
++
++`pending` names the record's `N` while the tip is below `E` of a record that can land. When a
++chain state is certified:
++
++    Signet block keys: the chain state is now built under the M5-K rules from the genesis block
++
++When a block is connected to the active chain (`ConnectTip`), at or above the height of the rules:
++
++    Signet block key change <txid> in block <hash> (height <c>): anchor <txid>:<vout> -> <txid>:0; landing at height <E>: ML-DSA-44 key SHA256 <old> -> <new>, SLH-DSA key SHA256 <hex> unchanged
++    Signet block key change <txid> in block <hash> (height <c>): anchor <txid>:<vout> -> <txid>:0; the pending change for height <E> is cancelled, keys unchanged
++    Signet block key change for height <E>: announced by block <hash> (height <E - 1>), new ML-DSA-44 key SHA256 <hex>, SLH-DSA key SHA256 <hex>
++    Signet block key change for height <E>: not announced by block <hash> (height <E - 1>); the change lapses
++    Signet block keys landed at height <E> by block <hash>: ML-DSA-44 key SHA256 <hex>, SLH-DSA key SHA256 <hex>
++    Signet block key change lapsed at height <E> in block <hash>: keys unchanged
++    Signet block key rules active from height <height>, reached by block <hash>: <state>
++
++- In the first line each key reads `SHA256 <hex> unchanged` or `SHA256 <old> -> <new>`.
++- The second line is logged for every change with `N` equal to `P`, whether or not a change was
++  pending. Its `<E>` is that of the record it replaces, or its own when it replaces `A0`.
++- The third to sixth lines are logged at `E - 1` and `E` of a record that can land.
++- `<state>` in the last line is the state as in the startup line.
++
++With `-debug=validation`:
++
++    CheckSignetBlockKeys: block <hash> below height <height>, key anchor reference valid
++    CheckSignetBlockKeys: block <hash> below height <height>, key anchor reference invalid
++    CheckSignetBlockKeys: block <hash> below height <height>, key anchor reference absent or not in the required form
++    CheckSignetBlockKeys: block <hash> dropped until block <hash>, which announced its keys, is stored
++
++The first three are logged for each block connected to the active chain from 1920 blocks below the
++height of the rules to the block before it, so that the references can be checked before they are
++required. The fourth comes from [Before storing](#before-storing).
++
++With `-debug=net`:
++
++    Signet block downloads blocked until intent <hash> (height <h>) is stored
++    Deferring repeated request for block <hash> (<height>), <n> deferred, peer=<id>
++    Answering deferred request for block <hash>, peer=<id>
++
++## Producing blocks
++
++1. Build the block from `getblocktemplate`, which sets neither bit and carries no `PQN1`.
++2. Add a key change, if one is due, as a transaction of the block: the mempool refuses it.
++3. For the block at `E - 1` of a record that can land, set the intent bit and insert `PQN1` with
++   `next_block.announce`; for the block at `E` with `next_block.step` equal to `land`, set the
++   landing bit if the change is to land.
++4. Insert the reference to the current anchor, and the SLH-DSA output as
++   [signet-slhblock.md](signet-slhblock.md) describes: the SLH-DSA output at `c - 1`, the reference
++   at `c - 2`, `PQN1` at `c - 3`.
++5. Check the block as a proposal (`getblocktemplate` in proposal mode). It checks the reference's
++   target, the bits, `PQN1` and the K rules, but not the signatures, nor the forms `CheckBlock`
++   checks with proof of work: a reference not in the required form reads as none.
++6. Sign with the keys of `next_block`, or of `next_block.landing` with the landing bit, as the two
++   signature documents describe, and verify both signatures with those keys before submitting.
++
++Bits and outputs are set before signing: both signatures and the signet solution cover `nVersion`
++and the coinbase.
++
++## What these rules do not do
++
++- They do not make block production decentralized: one party holds the challenge key, the block
++  keys and the cold key.
++- They cannot change the challenge or its elliptic curve key. A signet's challenge fixes the
++  network: the start of its P2P messages derives from it, and records name the network by its
++  SHA256.
++- A party that holds both the challenge key and the block keys in force can produce valid blocks
++  as fast as proof of work allows, outpace the producer's chain, and override its cancellations
++  and lapses. Recovering from that takes a new release.
++- After a change lands, a party that holds the old keys `P` and the challenge key can fork from
++  `E - 1` and build a chain on which the change lapsed. It needs more work than the producer's
++  chain, and on the Ark-0 signet proof of work offers little protection. Old keys need the same
++  care as the keys in force.
++- After the block at `E - 1` sets the intent bit, a party that holds `N` and the challenge key can
++  land the change on a branch of its own, even if the producer lets it lapse at `E`. Doubts about
++  `N` must be settled before `E - 1`: by not setting the intent bit, or by a cancel from the cold
++  key.
++- A party that holds only the challenge key cannot make a node store a block with new contents. It
++  can still reuse public signatures: neither block signature covers `nNonce` or the signet
++  solution, so anyone can make blocks with the same contents and other hashes, as without these
++  rules. Nodes store such blocks when they have as much work as the tip.
++- If the cold key is lost, the keys cannot change again.
+-- 
+2.49.0.windows.1
+

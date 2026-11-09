@@ -1,0 +1,30 @@
+From 80a040db587156195a451b5771d6062b2b495d17 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 15:25:05 -0700
+Subject: [PATCH 159/162] doc: a proposal with a malformed reference is
+ refused, as a block with proof of work is
+
+---
+ doc/signet-blockkeys.md | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+index 173f73f..fbff4dd 100644
+--- a/doc/signet-blockkeys.md
++++ b/doc/signet-blockkeys.md
+@@ -747,8 +747,10 @@ With `-debug=net`:
+    [signet-slhblock.md](signet-slhblock.md) describes: the SLH-DSA output at `c - 1`, the reference
+    at `c - 2`, `PQN1` at `c - 3`.
+ 5. Check the block as a proposal (`getblocktemplate` in proposal mode). It checks the reference's
+-   target, the bits, `PQN1` and the K rules, but not the signatures, nor the forms `CheckBlock`
+-   checks with proof of work: a reference not in the required form reads as none.
++   target, the bits, `PQN1` and the K rules, but not the signatures. A proposal may omit the
++   reference only if no coinbase output starts with `SIGNET_KEYREF_PREFIX`. Once that prefix is
++   present, a malformed, misplaced or repeated reference is refused with `bad-signet-keyref`,
++   just as it is with proof of work.
+ 6. Sign with the keys of `next_block`, or of `next_block.landing` with the landing bit, as the two
+    signature documents describe, and verify both signatures with those keys before submitting.
+ 
+-- 
+2.49.0.windows.1
+

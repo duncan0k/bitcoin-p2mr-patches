@@ -1,0 +1,47 @@
+From d17c2d94930a38cf9c2c34c9df7fd9430c50f38f Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 12:29:58 -0700
+Subject: [PATCH 148/162] doc: the record hash, the proposal check of the
+ reference, and the log of a key change that changes nothing
+
+---
+ doc/signet-blockkeys.md | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+index 017e628..2093d5e 100644
+--- a/doc/signet-blockkeys.md
++++ b/doc/signet-blockkeys.md
+@@ -474,8 +474,9 @@ signatures.
+ 
+ - Without proof of work (`getblocktemplate` and block proposals): `CheckBlock` skips the forms, and
+   the signatures are not checked. A block without a reference passes if it sets neither bit and
+-  has no `PQN1`, and then may hold no key change (K-4). A reference not in the required form
+-  reads as none. A proposal with a reference has its target, its bits and its `PQN1` checked.
++  has no `PQN1`, and then may hold no key change (K-4). An output starting with `SIGNET_KEYREF_PREFIX`
++  requires a reference in the required form; a malformed or misplaced reference is rejected.
++  A proposal with a reference has its target, its bits and its `PQN1` checked.
+ - With proof of work (the tip check, and callers that check proof of work): the reference is
+   required and both signatures are checked against the keys in force.
+ 
+@@ -661,7 +662,8 @@ What the fields mean in terms of the rules:
+   checked against, and `fallback` the set for one without.
+ - `pending` appears while the tip is below `E` of a record that can land. `intent` is the intent
+   bit of the block at `E - 1` once the tip is that block. `record_sha256` is the SHA256 of the
+-  record's whole script, 2747 bytes.
++  record's 2743-byte payload, excluding `OP_PUSHDATA2`, its length and the final `OP_RETURN`, as
++  computed by `SignetKeyRecordHash` in `src/signet_keys.cpp` and declared in `src/signet_keys.h`.
+ - `last_change` reports the block at `E` of the current anchor's record once the tip has reached
+   it.
+ - `blocked_on_intent` walks back from the best header to the earliest intent block that blocks
+@@ -699,6 +701,7 @@ When a block is connected to the active chain (`ConnectTip`), at or above the he
+ 
+     Signet block key change <txid> in block <hash> (height <c>): anchor <txid>:<vout> -> <txid>:0; landing at height <E>: ML-DSA-44 key SHA256 <old> -> <new>, SLH-DSA key SHA256 <hex> unchanged
+     Signet block key change <txid> in block <hash> (height <c>): anchor <txid>:<vout> -> <txid>:0; the pending change for height <E> is cancelled, keys unchanged
++    Signet block key change <txid> in block <hash> (height <c>): anchor <txid>:<vout> -> <txid>:0; no change was pending, keys unchanged
+     Signet block key change for height <E>: announced by block <hash> (height <E - 1>), new ML-DSA-44 key SHA256 <hex>, SLH-DSA key SHA256 <hex>
+     Signet block key change for height <E>: not announced by block <hash> (height <E - 1>); the change lapses
+     Signet block keys landed at height <E> by block <hash>: ML-DSA-44 key SHA256 <hex>, SLH-DSA key SHA256 <hex>
+-- 
+2.49.0.windows.1
+
