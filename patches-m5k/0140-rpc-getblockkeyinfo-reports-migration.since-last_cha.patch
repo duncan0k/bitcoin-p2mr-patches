@@ -1,0 +1,93 @@
+From 77dc383aab502372515eff0bf836795cfff9bb4a Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 10:31:22 -0700
+Subject: [PATCH 140/142] rpc: getblockkeyinfo reports migration.since,
+ last_change and blocked_on_intent
+
+migration.since is the height the chain state was certified at, or null. last_change reads the record of the current anchor only: when its change has reached its landing height, whether it landed or lapsed and in which block. blocked_on_intent is the intent block the next downloads wait for, from the same lookup the download logic uses. The help states that a node without the tip's block, as after loading a snapshot, reports the anchor as missing.
+---
+ src/rpc/blockkeys.cpp | 29 +++++++++++++++++++----------
+ 1 file changed, 19 insertions(+), 10 deletions(-)
+
+diff --git a/src/rpc/blockkeys.cpp b/src/rpc/blockkeys.cpp
+index 5115def..b21751f 100644
+--- a/src/rpc/blockkeys.cpp
++++ b/src/rpc/blockkeys.cpp
+@@ -88,7 +88,7 @@ RPCHelpMan getblockkeyinfo()
+             {RPCResult::Type::NUM, "land_bit", "The version bit landing a key change"},
+             {RPCResult::Type::STR_HEX, "tip_hash", "The active chain tip at which the state is read"},
+             {RPCResult::Type::NUM, "tip_height", "The height of that tip"},
+-            {RPCResult::Type::OBJ, "anchor", "The key anchor in the tip UTXO view", {
++            {RPCResult::Type::OBJ, "anchor", "The key anchor in the tip UTXO view; an assumeutxo snapshot without the tip block may report missing", {
+                 {RPCResult::Type::STR, "outpoint", "The key anchor, as txid:vout"},
+                 {RPCResult::Type::STR, "state", "unspent or missing"},
+                 {RPCResult::Type::ELISION, "created_height", "created_height: creation height, or null if missing"},
+@@ -97,8 +97,10 @@ RPCHelpMan getblockkeyinfo()
+             {RPCResult::Type::ELISION, "next_block", "next_block: null if the anchor is missing; otherwise {height, step, mldsa44, slhdsa128s}. "
+                 "Each algorithm has {k, n, keys: [{sha256, pubkey (verbose only)}]}. step is null, intent (with announce), or land (with landing and fallback key sets)"},
+             {RPCResult::Type::ELISION, "pending", "pending: null, or {effective_height, intent, mldsa44, slhdsa128s, record_sha256}; intent is null until the announcement height, then true or false"},
++            {RPCResult::Type::ELISION, "last_change", "last_change: null, or {height, result: landed or lapsed, block}. Only the current anchor record is considered, when its keys differ and its effective height is at or below the tip; this is not a history of earlier anchors"},
+             {RPCResult::Type::OBJ, "migration", "Validation of the chainstate under the block key rules", {
+                 {RPCResult::Type::BOOL, "validated", "Whether the chainstate has been validated from genesis"},
++                {RPCResult::Type::ELISION, "since", "since: active tip height at certification, or null if not certified"},
+             }},
+             {RPCResult::Type::ELISION, "blocked_on_intent", "blocked_on_intent: null, or {hash, height} of an unavailable intent on the best header branch"},
+         }},
+@@ -122,7 +124,7 @@ RPCHelpMan getblockkeyinfo()
+             anchor.pushKV("created_height", state ? UniValue{state->height} : NullUniValue);
+             if (!state) anchor.pushKV("error", "Key anchor or its record is missing or invalid in the tip UTXO view");
+             result.pushKV("anchor", std::move(anchor));
+-            UniValue next, pending;
++            UniValue next, pending, last_change;
+             if (state) {
+                 next = KeySet(SignetKeysInForce(*state, tip.nHeight + 1, 0, &tip, params), verbose);
+                 next.pushKV("height", tip.nHeight + 1);
+@@ -136,6 +138,12 @@ RPCHelpMan getblockkeyinfo()
+                         pending.pushKV("effective_height", r->effective_height);
+                         pending.pushKV("intent", intent ? UniValue{SignetKeyIntentBit(intent->nVersion)} : NullUniValue);
+                         pending.pushKV("record_sha256", Fingerprint(SignetKeyRecordScript(*r)));
++                    } else {
++                        const auto& decided{*Assert(tip.GetAncestor(e))};
++                        last_change = UniValue{UniValue::VOBJ};
++                        last_change.pushKV("height", r->effective_height);
++                        last_change.pushKV("result", SignetKeyLandBit(decided.nVersion) ? "landed" : "lapsed");
++                        last_change.pushKV("block", decided.GetBlockHash().GetHex());
+                     }
+                     if (tip.nHeight + 2 == e) {
+                         next.pushKV("step", "intent");
+@@ -150,8 +158,11 @@ RPCHelpMan getblockkeyinfo()
+             }
+             result.pushKV("next_block", std::move(next));
+             result.pushKV("pending", std::move(pending));
++            result.pushKV("last_change", std::move(last_change));
+             UniValue migration{UniValue::VOBJ};
+-            migration.pushKV("validated", chainstate.CoinsDB().SignetKeysValidated().has_value());
++            const auto since{chainstate.CoinsDB().SignetKeysValidated()};
++            migration.pushKV("validated", since.has_value());
++            migration.pushKV("since", since ? UniValue{*since} : NullUniValue);
+             result.pushKV("migration", std::move(migration));
+             UniValue blocked;
+             if (chainman.m_best_header && chainman.m_best_header->nHeight >= params.signet_block_keys->height) {
+@@ -159,14 +170,12 @@ RPCHelpMan getblockkeyinfo()
+                 const CBlockIndex* candidate{chainman.m_best_header};
+                 while (candidate && !chainstate.m_chain.Contains(candidate) &&
+                        !(candidate->nStatus & BLOCK_HAVE_DATA)) {
+-                    const auto source{chainman.m_blockman.SignetKeySource(*candidate)};
+-                    if (source.kind != SignetKeysSource::Kind::ANNOUNCED ||
+-                        chainman.m_blockman.HaveSignetKeyIntent(source.intent->GetBlockHash()) ||
+-                        (source.intent->nStatus & BLOCK_HAVE_DATA)) break;
++                    const auto* intent{chainman.m_blockman.MissingSignetKeyIntent(*candidate)};
++                    if (!intent) break;
+                     blocked = UniValue{UniValue::VOBJ};
+-                    blocked.pushKV("hash", source.intent->GetBlockHash().GetHex());
+-                    blocked.pushKV("height", source.intent->nHeight);
+-                    candidate = source.intent;
++                    blocked.pushKV("hash", intent->GetBlockHash().GetHex());
++                    blocked.pushKV("height", intent->nHeight);
++                    candidate = intent;
+                 }
+             }
+             result.pushKV("blocked_on_intent", std::move(blocked));
+-- 
+2.49.0.windows.1
+

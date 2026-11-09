@@ -1,0 +1,123 @@
+From 31d968b2783b8124a39cb8a931ad80aa30a862bc Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 10:31:22 -0700
+Subject: [PATCH 139/142] net: do not request blocks that depend on an intent
+ block not yet stored
+
+A block whose keys were announced by an intent block cannot be checked before that intent block is stored, and is dropped if it arrives first. The three download paths, FindNextBlocks, HeadersDirectFetchBlocks and compact blocks, now skip such blocks until the intent block's data is stored. In FindNextBlocks the dependency is checked before the in-flight and window-end checks, so a skipped block never counts towards a stall. -debug=net logs the intent block a download waits for.
+---
+ src/net_processing.cpp    | 26 ++++++++++++++++++++++++++
+ src/node/blockstorage.cpp | 10 ++++++++++
+ src/node/blockstorage.h   |  3 +++
+ 3 files changed, 39 insertions(+)
+
+diff --git a/src/net_processing.cpp b/src/net_processing.cpp
+index 3789636..9639528 100644
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -722,6 +722,8 @@ private:
+     bool MaybeSendGetHeaders(CNode& pfrom, const CBlockLocator& locator, Peer& peer) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
+     /** Potentially fetch blocks from this peer upon receipt of a new headers tip */
+     void HeadersDirectFetchBlocks(CNode& pfrom, const Peer& peer, const CBlockIndex& last_header);
++    const CBlockIndex* m_last_blocked_signet_intent GUARDED_BY(cs_main){nullptr};
++    bool IsBlockedOnSignetKeyIntent(const CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+     /** Update peer state based on received headers message */
+     void UpdatePeerStateForReceivedHeaders(CNode& pfrom, Peer& peer, const CBlockIndex& last_header, bool received_new_header, bool may_have_more_headers)
+         EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
+@@ -1530,6 +1532,10 @@ void PeerManagerImpl::FindNextBlocks(std::vector<const CBlockIndex*>& vBlocks, c
+                 continue;
+             }
+ 
++            // Dependency backpressure must precede in-flight and window-end checks: a skipped
++            // descendant cannot make the peer downloading its intent look like a staller.
++            if (IsBlockedOnSignetKeyIntent(*pindex)) continue;
++
+             // Is block in-flight?
+             if (IsBlockRequested(pindex->GetBlockHash())) {
+                 if (waitingfor == -1) {
+@@ -2908,6 +2914,19 @@ bool PeerManagerImpl::MaybeSendGetHeaders(CNode& pfrom, const CBlockLocator& loc
+     return false;
+ }
+ 
++bool PeerManagerImpl::IsBlockedOnSignetKeyIntent(const CBlockIndex& index)
++{
++    AssertLockHeld(cs_main);
++    const auto* intent{m_chainman.m_blockman.MissingSignetKeyIntent(index)};
++    if (!intent) return false;
++    if (m_last_blocked_signet_intent != intent) {
++        LogDebug(BCLog::NET, "Signet block downloads blocked until intent %s (height %d) is stored\n",
++                 intent->GetBlockHash().ToString(), intent->nHeight);
++        m_last_blocked_signet_intent = intent;
++    }
++    return true;
++}
++
+ /*
+  * Given a new headers tip ending in last_header, potentially request blocks towards that tip.
+  * We require that the given tip have at least as much work as our tip, and for
+@@ -2943,6 +2962,7 @@ void PeerManagerImpl::HeadersDirectFetchBlocks(CNode& pfrom, const Peer& peer, c
+             std::vector<CInv> vGetData;
+             // Download as much as possible, from earliest to latest.
+             for (const CBlockIndex* pindex : vToFetch | std::views::reverse) {
++                if (IsBlockedOnSignetKeyIntent(*pindex)) continue;
+                 if (nodestate->vBlocksInFlight.size() >= MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
+                     // Can't download any more from this peer
+                     break;
+@@ -4714,6 +4734,11 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
+         if (pindex->nStatus & BLOCK_HAVE_DATA) // Nothing to do here
+             return;
+ 
++        if (IsBlockedOnSignetKeyIntent(*pindex)) {
++            // Do not register in flight or try even an optimistic reconstruction. Process the
++            // announcement as headers so that the missing intent can be downloaded first.
++            fRevertToHeaderProcessing = true;
++        } else {
+         auto range_flight = mapBlocksInFlight.equal_range(pindex->GetBlockHash());
+         size_t already_in_flight = std::distance(range_flight.first, range_flight.second);
+         bool requested_block_from_this_peer{false};
+@@ -4840,6 +4865,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
+                 fRevertToHeaderProcessing = true;
+             }
+         }
++        } // dependency available
+         } // cs_main
+ 
+         if (fProcessBLOCKTXN) {
+diff --git a/src/node/blockstorage.cpp b/src/node/blockstorage.cpp
+index d3e6670..7e3eebe 100644
+--- a/src/node/blockstorage.cpp
++++ b/src/node/blockstorage.cpp
+@@ -571,6 +571,16 @@ bool BlockManager::HaveSignetKeyIntent(const uint256& hash) const
+     return m_signet_key_intents.contains(hash);
+ }
+ 
++const CBlockIndex* BlockManager::MissingSignetKeyIntent(const CBlockIndex& index)
++{
++    AssertLockHeld(::cs_main);
++    if (!GetConsensus().signet_block_keys || index.nHeight < GetConsensus().signet_block_keys->height) return nullptr;
++    const auto source{SignetKeySource(index)};
++    if (source.kind != SignetKeysSource::Kind::ANNOUNCED ||
++        HaveSignetKeyIntent(source.intent->GetBlockHash()) || (source.intent->nStatus & BLOCK_HAVE_DATA)) return nullptr;
++    return source.intent;
++}
++
+ bool BlockManager::LoadBlockIndexDB(const std::optional<uint256>& snapshot_blockhash)
+ {
+     if (!LoadBlockIndex(snapshot_blockhash)) {
+diff --git a/src/node/blockstorage.h b/src/node/blockstorage.h
+index 39ecec5..b8279e8 100644
+--- a/src/node/blockstorage.h
++++ b/src/node/blockstorage.h
+@@ -324,6 +324,9 @@ public:
+     using Options = kernel::BlockManagerOpts;
+     SignetKeysSource SignetKeySource(const CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+     bool HaveSignetKeyIntent(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
++    /** Unavailable intent needed to check this block, or nullptr. Only the dependency pointer is
++     *  cached; availability is checked on each call, including after pruning or a reorg. */
++    const CBlockIndex* MissingSignetKeyIntent(const CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+     using ReadRawBlockResult = util::Expected<std::vector<std::byte>, ReadRawError>;
+ 
+     explicit BlockManager(const util::SignalInterrupt& interrupt, Options opts);
+-- 
+2.49.0.windows.1
+

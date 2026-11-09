@@ -1,0 +1,152 @@
+From c8a617501e5166ad693a42256a164c7b07208f22 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 10:31:23 -0700
+Subject: [PATCH 142/142] fuzz: add signet_blockkeys
+
+The target parses arbitrary bytes as a key set, a record, a reference and PQN1, checks the form rule of PQN1, and checks that what the serializers write parses back to the same values.
+---
+ src/test/fuzz/CMakeLists.txt       |   1 +
+ src/test/fuzz/signet_blockkeys.cpp | 119 +++++++++++++++++++++++++++++
+ 2 files changed, 120 insertions(+)
+ create mode 100644 src/test/fuzz/signet_blockkeys.cpp
+
+diff --git a/src/test/fuzz/CMakeLists.txt b/src/test/fuzz/CMakeLists.txt
+index 0bba4f6..bd15962 100644
+--- a/src/test/fuzz/CMakeLists.txt
++++ b/src/test/fuzz/CMakeLists.txt
+@@ -119,6 +119,7 @@ add_executable(fuzz
+   secp256k1_ecdsa_signature_parse_der_lax.cpp
+   signature_checker.cpp
+   signet.cpp
++  signet_blockkeys.cpp
+   signet_blocksig.cpp
+   slhdsa128s_verify.cpp
+   socks5.cpp
+diff --git a/src/test/fuzz/signet_blockkeys.cpp b/src/test/fuzz/signet_blockkeys.cpp
+new file mode 100644
+index 0000000..2ad6227
+--- /dev/null
++++ b/src/test/fuzz/signet_blockkeys.cpp
+@@ -0,0 +1,119 @@
++// Copyright (c) 2026 The Bitcoin Core developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <consensus/params.h>
++#include <consensus/validation.h>
++#include <crypto/mldsa44.h>
++#include <crypto/slhdsa128s.h>
++#include <primitives/block.h>
++#include <primitives/transaction.h>
++#include <script/script.h>
++#include <signet_keys.h>
++#include <test/fuzz/FuzzedDataProvider.h>
++#include <test/fuzz/fuzz.h>
++#include <test/fuzz/util.h>
++#include <util/check.h>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace {
++// Repeat a short seed so that short fuzz inputs also reach complete, correctly sized formats.
++std::vector<unsigned char> KeyBytes(FuzzedDataProvider& provider, size_t size)
++{
++    auto seed{provider.ConsumeBytes<unsigned char>(32)};
++    if (seed.empty()) seed.push_back(0);
++    std::vector<unsigned char> bytes(size);
++    for (size_t i{0}; i < size; ++i) bytes[i] = seed[i % seed.size()];
++    return bytes;
++}
++
++SignetKeySet KeySet(FuzzedDataProvider& provider)
++{
++    return {KeyBytes(provider, MLDSA44_PUBKEY_SIZE), KeyBytes(provider, SLHDSA128S_PUBKEY_SIZE)};
++}
++
++void Mutate(FuzzedDataProvider& provider, CScript& script)
++{
++    if (!script.empty() && provider.ConsumeBool()) {
++        script[provider.ConsumeIntegralInRange<size_t>(0, script.size() - 1)] = provider.ConsumeIntegral<uint8_t>();
++    }
++    if (provider.ConsumeBool()) script.resize(provider.ConsumeIntegralInRange<size_t>(0, script.size()));
++    if (provider.ConsumeBool()) script.push_back(provider.ConsumeIntegral<uint8_t>());
++}
++} // namespace
++
++FUZZ_TARGET(signet_blockkeys)
++{
++    FuzzedDataProvider arbitrary_provider{buffer.data(), buffer.size()};
++    const auto bytes{arbitrary_provider.ConsumeBytes<unsigned char>(arbitrary_provider.ConsumeIntegralInRange<size_t>(0, SIGNET_KEYRECORD_SCRIPT_SIZE + 1))};
++    const auto network{ConsumeUInt256(arbitrary_provider)};
++    if (const auto keys{ParseSignetKeySet(bytes)}) Assert(SerializeSignetKeySet(*keys) == bytes);
++    const CScript arbitrary(bytes.begin(), bytes.end());
++    if (const auto record{ParseSignetKeyRecord(arbitrary, network)}) Assert(SignetKeyRecordScript(*record) == arbitrary);
++    if (const auto block{ConsumeDeserializable<CBlock>(arbitrary_provider, TX_WITH_WITNESS)}) {
++        (void)SignetKeyRef(*block);
++        (void)SignetKeyNext(*block);
++        (void)CheckSignetKeyNextForm(*block);
++    }
++
++    // Arbitrary deserialization must not consume the choices for the structured mutations.
++    FuzzedDataProvider provider{buffer.data(), buffer.size()};
++    const auto current{KeySet(provider)}, next{KeySet(provider)};
++    const auto serialized{SerializeSignetKeySet(current)};
++    Assert(ParseSignetKeySet(serialized) == current);
++    CScript layout(serialized.begin(), serialized.end());
++    Mutate(provider, layout);
++    if (const auto parsed{ParseSignetKeySet(layout)}) Assert(std::ranges::equal(SerializeSignetKeySet(*parsed), layout));
++    const SignetKeyRecord record{network, provider.ConsumeIntegral<uint32_t>(), current, next};
++    auto script{SignetKeyRecordScript(record)};
++    Assert(ParseSignetKeyRecord(script, network) == record);
++    auto other_network{network};
++    other_network.data()[0] ^= 1;
++    Assert(!ParseSignetKeyRecord(script, other_network));
++    Mutate(provider, script);
++    if (const auto parsed{ParseSignetKeyRecord(script, network)}) Assert(SignetKeyRecordScript(*parsed) == script);
++
++    const COutPoint anchor{Txid::FromUint256(ConsumeUInt256(provider)), provider.ConsumeIntegral<uint32_t>()};
++    CMutableTransaction coinbase;
++    coinbase.vin.resize(1);
++    coinbase.vout.emplace_back(0, SignetKeyNextScript(next));
++    coinbase.vout.emplace_back(0, SignetKeyRefScript(anchor));
++    coinbase.vout.emplace_back(0, CScript{});
++    // Only the commitment prefix and its 32-byte payload matter to these parsers.
++    std::vector<unsigned char> commitment_bytes{0xaa, 0x21, 0xa9, 0xed};
++    commitment_bytes.resize(36);
++    const CScript commitment{CScript() << OP_RETURN << commitment_bytes};
++    coinbase.vout.emplace_back(0, commitment);
++    CBlock block;
++    block.nVersion = 1 << Consensus::SIGNET_KEY_INTENT_BIT;
++    block.vtx.push_back(MakeTransactionRef(coinbase));
++    Assert(SignetKeyRef(block) == anchor);
++    Assert(SignetKeyNext(block) == next);
++    Assert(CheckSignetKeyNextForm(block));
++    block.nVersion = 0;
++    Assert(!CheckSignetKeyNextForm(block));
++    block.nVersion = provider.ConsumeIntegral<int32_t>();
++    for (auto& output : coinbase.vout) {
++        Mutate(provider, output.scriptPubKey);
++        if (provider.ConsumeBool()) output.nValue = provider.ConsumeIntegral<int64_t>();
++    }
++    if (provider.ConsumeBool()) {
++        const auto index{provider.ConsumeIntegralInRange<size_t>(0, coinbase.vout.size() - 1)};
++        const auto output{coinbase.vout[index]};
++        coinbase.vout.insert(coinbase.vout.begin() + index, output);
++    }
++    if (provider.ConsumeBool()) std::ranges::reverse(coinbase.vout);
++    block.vtx[0] = MakeTransactionRef(coinbase);
++    if (const auto ref{SignetKeyRef(block)}) {
++        // A successful parse always reproduces the exact reference at c - 2.
++        Assert(SignetKeyRefScript(*ref) == block.vtx[0]->vout[GetWitnessCommitmentIndex(block) - 2].scriptPubKey);
++    }
++    if (const auto announced{SignetKeyNext(block)}) {
++        Assert(SignetKeyNextScript(*announced) == block.vtx[0]->vout[GetWitnessCommitmentIndex(block) - 3].scriptPubKey);
++    }
++    (void)CheckSignetKeyNextForm(block);
++}
+-- 
+2.49.0.windows.1
+

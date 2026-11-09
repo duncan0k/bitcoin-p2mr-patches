@@ -1,0 +1,751 @@
+From d2a30e2211ef0cffea5a5e24fc451017ab3d6d20 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 10:31:23 -0700
+Subject: [PATCH 141/142] test: cover the mempool checks, the stored
+ certification height, the download backpressure, and more key changes
+
+signet_blockkeys_tests checks the stored certification height, height zero included, and how the dependency of a header on an intent block changes once that block is stored. feature_signet_blockkeys.py adds the two mempool checks below and above the rules height with both relay settings, test_two_step, test_rotation_in_landing_block, test_revoke and test_behavior_table. feature_signet_blockkeys_download.py covers the download backpressure: a withheld intent block, no false stall, headers-direct fetch, compact blocks and a landing during the initial block download. Block variants build their coinbase scriptSig anew, since CScript refuses concatenation.
+---
+ src/test/signet_blockkeys_tests.cpp           |  66 +++-
+ test/functional/feature_signet_blockkeys.py   | 232 +++++++++++++-
+ .../feature_signet_blockkeys_download.py      | 284 ++++++++++++++++++
+ test/functional/test_runner.py                |   1 +
+ 4 files changed, 559 insertions(+), 24 deletions(-)
+ create mode 100644 test/functional/feature_signet_blockkeys_download.py
+
+diff --git a/src/test/signet_blockkeys_tests.cpp b/src/test/signet_blockkeys_tests.cpp
+index 6949ced..94a2061 100644
+--- a/src/test/signet_blockkeys_tests.cpp
++++ b/src/test/signet_blockkeys_tests.cpp
+@@ -17,6 +17,7 @@
+ #include <crypto/sha256.h>
+ #include <crypto/slhdsa128s.h>
+ #include <kernel/chainparams.h>
++#include <kernel/notifications_interface.h>
+ #include <node/blockstorage.h>
+ #include <policy/policy.h>
+ #include <primitives/block.h>
+@@ -34,6 +35,7 @@
+ #include <txdb.h>
+ #include <uint256.h>
+ #include <util/chaintype.h>
++#include <util/signalinterrupt.h>
+ #include <util/strencodings.h>
+ 
+ #include <univalue.h>
+@@ -1358,22 +1360,54 @@ BOOST_AUTO_TEST_CASE(migration_state)
+     BOOST_CHECK(GetSignetKeyMigration(true, false, zero, {}, zero, zero, true) == M::EMPTY);
+     BOOST_CHECK(GetSignetKeyMigration(false, false, best, {}, zero, zero, true) == M::REINDEX);
+ 
+-    CCoinsViewDB db{{.path = "signet_keys_migration", .cache_bytes = 1 << 20, .memory_only = true}, {}};
+-    db.EnableSignetKeyWrites();
+-    CCoinsViewCache view{&db};
+-    view.SetBestBlock(best);
+-    view.Flush();
+-    BOOST_CHECK(!db.SignetKeysValidated());
+-    BOOST_CHECK(db.SignetKeyMigrationState(false, false) == M::REBUILD);
+-    db.CertifySignetKeysOnFlush();
+-    view.SetBestBlock(other);
+-    view.Flush();
+-    BOOST_CHECK(db.SignetKeysValidated() == other);
+-    BOOST_CHECK(db.SignetKeyMigrationState(false, false) == M::TRUSTED);
+-    view.SetBestBlock(best);
+-    view.Flush();
+-    BOOST_CHECK(db.SignetKeysValidated() == other);
+-    BOOST_CHECK(db.SignetKeyMigrationState(false, false) == M::TRUSTED);
++    for (const int height : {0, 123}) {
++        CCoinsViewDB db{{.path = "signet_keys_migration", .cache_bytes = 1 << 20, .memory_only = true}, {}};
++        db.EnableSignetKeyWrites();
++        CCoinsViewCache view{&db};
++        view.SetBestBlock(best);
++        view.Flush();
++        BOOST_CHECK(!db.SignetKeysValidated());
++        BOOST_CHECK(db.SignetKeyMigrationState(false, false) == M::REBUILD);
++        db.CertifySignetKeysOnFlush(height);
++        view.SetBestBlock(other);
++        view.Flush();
++        BOOST_CHECK(db.SignetKeysValidated() == height);
++        BOOST_CHECK(db.SignetKeyMigrationState(false, false) == M::TRUSTED);
++        view.SetBestBlock(best);
++        db.CertifySignetKeysOnFlush(height + 1);
++        view.Flush();
++        BOOST_CHECK(db.SignetKeysValidated() == height);
++        BOOST_CHECK(db.SignetKeyMigrationState(false, false) == M::TRUSTED);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(download_dependency)
++{
++    const auto params{KeysParams()};
++    kernel::Notifications notifications;
++    util::SignalInterrupt interrupt;
++    node::BlockManager blockman{interrupt, {
++        .chainparams = *params,
++        .blocks_dir = m_args.GetBlocksDirPath(),
++        .notifications = notifications,
++        .block_tree_db_params = {.path = "signet_keys_download", .cache_bytes = 0, .memory_only = true},
++    }};
++    HeaderTree tree;
++    auto* tip{tree.Extend(nullptr, RULES_HEIGHT + 10, {{RULES_HEIGHT + 1, INTENT}, {RULES_HEIGHT + 2, LAND}})};
++    auto* intent{tip->GetAncestor(RULES_HEIGHT + 1)};
++    const uint256 hash{uint256::ONE};
++    intent->phashBlock = &hash;
++    LOCK(cs_main);
++    BOOST_CHECK(blockman.MissingSignetKeyIntent(*intent) == nullptr);
++    BOOST_CHECK(blockman.MissingSignetKeyIntent(*tip) == intent);
++    BOOST_CHECK(blockman.MissingSignetKeyIntent(*tip->GetAncestor(RULES_HEIGHT + 2)) == intent);
++    intent->nStatus |= BLOCK_HAVE_DATA;
++    BOOST_CHECK(blockman.MissingSignetKeyIntent(*tip) == nullptr);
++    // Availability is not cached: a missing dependency stays blocked even after a prior lookup.
++    intent->nStatus &= ~BLOCK_HAVE_DATA;
++    BOOST_CHECK(blockman.MissingSignetKeyIntent(*tip) == intent);
++    auto* sibling{tree.Extend(tip->GetAncestor(RULES_HEIGHT), RULES_HEIGHT + 10)};
++    BOOST_CHECK(blockman.MissingSignetKeyIntent(*sibling) == nullptr);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(intent_storage)
+diff --git a/test/functional/feature_signet_blockkeys.py b/test/functional/feature_signet_blockkeys.py
+index c2569f0..8387e7c 100644
+--- a/test/functional/feature_signet_blockkeys.py
++++ b/test/functional/feature_signet_blockkeys.py
+@@ -69,11 +69,11 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         assert_equal(tmpl["version"] & 0x60, 0)
+         return tmpl
+ 
+-    def unsigned(self, *, ref=True, intent=False, land=False, announce=None, txs=(), mutate=None):
+-        tmpl = self.template()
++    def unsigned(self, *, ref=True, intent=False, land=False, announce=None, txs=(), mutate=None, tmpl=None):
++        tmpl = self.template() if tmpl is None else tmpl
+         self.serial += 1
+         coinbase = create_coinbase(tmpl["height"], script_pubkey=CScript([OP_TRUE]), halving_period=210_000)
+-        coinbase.vin[0].scriptSig += CScript([self.serial])
++        coinbase.vin[0].scriptSig = CScript(bytes(coinbase.vin[0].scriptSig) + bytes(CScript([self.serial])))
+         block = create_block(tmpl=tmpl, coinbase=coinbase, txlist=list(txs))
+         block.nVersion = signet_key_bits(block.nVersion, intent=intent, land=land)
+         add_witness_commitment(block)
+@@ -93,13 +93,16 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+             add_signet_slh_and_pq_signatures(block, CHALLENGE, self.signers[keys.slhdsa128s], secret)
+         else:
+             add_signet_pq_signature(block, secret, CHALLENGE)
++        return self.grind(block)
++
++    def grind(self, block):
+         header = CBlockHeader.serialize(block).hex()
+         out = subprocess.run(self.nodes[0].binaries.util_argv() + ["grind", header], check=True, stdout=subprocess.PIPE).stdout
+         block.nNonce = from_hex(CBlockHeader(), out.decode().strip()).nNonce
+         return block
+ 
+-    def reject(self, block, reason, *, stored_header=False):
+-        block = self.signed(block)
++    def reject(self, block, reason, *, stored_header=False, keys=None):
++        block = self.signed(block, keys)
+         assert_equal(self.nodes[0].submitblock(block.serialize().hex()), reason)
+         if stored_header:
+             self.nodes[0].getblockheader(block.hash_hex)
+@@ -118,10 +121,10 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         while self.nodes[0].getblockcount() < height:
+             self.mine()
+ 
+-    def rotation(self, following, *, effective=None, mutate=None):
++    def rotation(self, following, *, effective=None, mutate=None, current=None):
+         c = self.nodes[0].getblockcount() + 1
+         effective = c + MIN_DELAY if effective is None else effective
+-        record = SignetKeyRecord(signet_keys_network(CHALLENGE), effective, self.current, following)
++        record = SignetKeyRecord(signet_keys_network(CHALLENGE), effective, self.current if current is None else current, following)
+         tx = signet_key_change_tx(self.anchor, ANCHOR_VALUE, self.cold_pubkey,
+                                   signet_key_record_script(record), locktime=H5)
+         signature = slhdsa128s_sign(self.cold_secret, signet_key_change_sighash(tx, ANCHOR_VALUE, self.cold_pubkey))
+@@ -138,7 +141,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         assert_equal(self.nodes[0].getblockkeyinfo()["anchor"]["outpoint"], f"{tx.txid_hex}:0")
+         return effective
+ 
+-    def run_test(self):
++    def setup_blockkey_chain(self):
+         self.signers = {}
+         for i, (seed, (pubkey, _)) in enumerate(zip(self.slh_seeds, self.slh_keys)):
+             path = os.path.join(self.options.tmpdir, f"blockkeys-slh-{i}.key")
+@@ -162,6 +165,9 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         with self.nodes[0].assert_debug_log(["rebuilding it from the blocks on disk"]):
+             self.restart_node(0, extra_args=self.rules)
+         assert_equal(self.nodes[0].getblockcount(), ANCHOR_HEIGHT)
++
++    def run_test(self):
++        self.setup_blockkey_chain()
+         self.test_below_h5()
+         self.test_at_h5()
+         self.test_ref_forms()
+@@ -169,6 +175,10 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         self.test_lapse()
+         self.test_rotation_forms()
+         self.test_anchor_outputs()
++        self.test_behavior_table()
++        self.test_two_step()
++        self.test_rotation_in_landing_block()
++        self.test_revoke()
+         self.test_landing()
+         self.test_restart()
+ 
+@@ -182,6 +192,9 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         info = self.nodes[0].getblockkeyinfo()
+         assert_equal(info["next_block"]["height"], self.nodes[0].getblockcount() + 1)
+         assert_equal(info["anchor"]["state"], "unspent")
++        assert_equal(info["last_change"], None)
++        assert_equal(info["migration"]["validated"], info["migration"]["since"] is not None)
++        self.test_mempool()
+         self.until(H5 - 1)
+         self.test_template()
+ 
+@@ -210,10 +223,29 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         self.test_template()
+         self.mine()
+         self.test_template()
++        self.test_mempool()
+         info = self.nodes[0].getblockkeyinfo(True)
+         assert_equal((info["height"], info["min_delay"], info["max_delay"], info["intent_bit"], info["land_bit"]), (H5, 5, 50, 6, 5))
+         assert_equal(info["next_block"]["mldsa44"]["keys"][0]["pubkey"], self.current.mldsa44.hex())
+ 
++    def test_mempool(self):
++        payment = CTransaction()
++        payment.vin = [CTxIn(self.ordinary)]
++        payment.vout = [CTxOut(ANCHOR_VALUE, signet_key_anchor_script(self.cold_pubkey))]
++        spend = CTransaction()
++        spend.vin = [CTxIn(self.anchor)]
++        spend.vout = [CTxOut(ANCHOR_VALUE - 1000, CScript([0, bytes(32)]))]
++        rotation, _ = self.rotation(self.current)
++        for nonstandard in (0, 1):
++            self.restart_node(0, extra_args=self.rules + [f"-acceptnonstdtxn={nonstandard}"])
++            for tx in (payment, rotation, spend):
++                result = self.nodes[0].testmempoolaccept([tx.serialize().hex()])[0]
++                assert_equal(result["allowed"], False)
++                assert_equal(result["reject-reason"], "keyanchor")
++                assert_raises_rpc_error(-26, "keyanchor", self.nodes[0].sendrawtransaction, tx.serialize().hex())
++            assert_equal(self.nodes[0].getrawmempool(), [])
++        self.restart_node(0, extra_args=self.rules)
++
+     def test_ref_forms(self):
+         def ref_script(script):
+             return lambda b: setattr(b.vtx[0].vout[witness_commitment_index(b) - 1], "scriptPubKey", script)
+@@ -231,6 +263,8 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         old = self.anchor
+         e = self.include_rotation(self.current)
+         assert_equal(self.nodes[0].getblockkeyinfo()["pending"], None)
++        assert_equal(self.nodes[0].getblockkeyinfo()["last_change"], None)
++        self.test_mempool()
+         self.reject(self.unsigned(mutate=lambda b: setattr(b.vtx[0].vout[witness_commitment_index(b) - 1],
+                     "scriptPubKey", signet_key_ref_script(old))), "bad-signet-keyref", stored_header=True)
+         self.until(e - 2)
+@@ -255,6 +289,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+             self.mine()
+             info = self.nodes[0].getblockkeyinfo()
+             assert_equal(info["pending"], None)
++            assert_equal(info["last_change"], {"height": e, "result": "lapsed", "block": self.last_block.hash_hex})
+             wrong = self.signed(self.unsigned(), following)
+             assert_equal(self.nodes[0].submitblock(wrong.serialize().hex()), "bad-signet-pqblk")
+             assert_equal(self.nodes[1].getbestblockhash(), self.nodes[0].getbestblockhash())
+@@ -329,6 +364,182 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         self.nodes[0].getblockheader(forged.hash_hex)
+         assert_raises_rpc_error(-1, "Block not available", self.nodes[0].getblock, forged.hash_hex)
+ 
++    def restore_rotation(self, rotation_block, anchor, keys):
++        for node in self.nodes:
++            node.invalidateblock(rotation_block)
++        self.anchor, self.current, self.old_follows = anchor, keys, True
++        assert_equal(self.nodes[0].getbestblockhash(), self.nodes[1].getbestblockhash())
++        # Disconnected key changes must not return to the mempool.
++        assert_equal(self.nodes[0].getrawmempool(), [])
++
++    def branch_template(self, tmpl, parent, height):
++        result = dict(tmpl)
++        result.update(previousblockhash=parent.hash_hex, height=height, curtime=parent.nTime + 1)
++        return result
++
++    def test_two_step(self):
++        self.log.info("A new key cannot manufacture intent, but can land after genuine intent")
++        original_anchor, original_keys = self.anchor, self.current
++        following = SignetKeySet(self.pq[1][0], self.current.slhdsa128s)
++        for announced in (False, True):
++            e = self.include_rotation(following)
++            rotation_block = self.last_block.hash_hex
++            self.until(e - 2)
++            intent_template = self.template()
++            self.mine(intent=announced, announce=following if announced else None)
++            landing_template = self.template()
++            self.mine()  # The operator lets the change lapse.
++            operator_tip = self.mine().hash_hex
++            attacker = self.signed(self.unsigned(tmpl=landing_template, land=True), following)
++            if not announced:
++                assert_equal(self.nodes[0].submitblock(attacker.serialize().hex()), "bad-signet-keyland")
++                extension = self.signed(self.unsigned(tmpl=self.branch_template(landing_template, attacker, e + 1)), following)
++                assert_equal(self.nodes[0].submitblock(extension.serialize().hex()), "bad-prevblk")
++                forged_intent = self.signed(self.unsigned(tmpl=intent_template, intent=True, announce=following), following)
++                assert_equal(self.nodes[0].submitblock(forged_intent.serialize().hex()), "bad-signet-pqblk")
++                assert_equal(self.nodes[0].getbestblockhash(), operator_tip)
++            else:
++                # Genuine intent permits an alternative landing even after the operator lapsed.
++                assert_equal(self.nodes[0].submitblock(attacker.serialize().hex()), None)
++                parent = attacker
++                for height in (e + 1, e + 2):
++                    parent = self.signed(self.unsigned(tmpl=self.branch_template(landing_template, parent, height)), following)
++                    assert_equal(self.nodes[0].submitblock(parent.serialize().hex()), None)
++                assert_equal(self.nodes[0].getbestblockhash(), parent.hash_hex)
++                assert_equal(self.nodes[0].getblockkeyinfo()["last_change"],
++                             {"height": e, "result": "landed", "block": attacker.hash_hex})
++            self.restore_rotation(rotation_block, original_anchor, original_keys)
++
++    def test_rotation_in_landing_block(self):
++        self.log.info("A rotation in the decision block starts from that block's keys")
++        original_anchor, original_keys = self.anchor, self.current
++        following = SignetKeySet(self.pq[1][0], self.current.slhdsa128s)
++        for land in (False, True):
++            e = self.include_rotation(following)
++            rotation_block = self.last_block.hash_hex
++            self.until(e - 2)
++            tx, _ = self.rotation(following)
++            self.reject(self.unsigned(intent=True, announce=following, txs=[tx]), "bad-signet-keyland", stored_header=True)
++            self.mine(intent=True, announce=following)
++            in_force, wrong = (following, original_keys) if land else (original_keys, following)
++            tx, _ = self.rotation(original_keys, current=wrong)
++            self.reject(self.unsigned(land=land, txs=[tx]), "bad-keyrot-record", stored_header=True, keys=in_force)
++            tx, _ = self.rotation(original_keys, current=in_force)
++            self.mine(land=land, txs=[tx], keys=in_force, compare=not land)
++            self.anchor, self.current = COutPoint(tx.txid_int, 0), in_force
++            self.old_follows = not land
++            info = self.nodes[0].getblockkeyinfo()
++            # The replacement record has a future E, so the previous decision is not reported.
++            assert_equal(info["last_change"], None)
++            assert_equal(self.nodes[0].getblockcount(), e)
++            self.mine()
++            self.restore_rotation(rotation_block, original_anchor, original_keys)
++
++    def test_revoke(self):
++        self.log.info("Revoke during the pending period, at intent height, and in either decision block")
++        original_anchor, original_keys = self.anchor, self.current
++        following = SignetKeySet(self.pq[1][0], self.current.slhdsa128s)
++        for when in ("pending", "intent", "lapse", "land"):
++            e = self.include_rotation(following)
++            rotation_block = self.last_block.hash_hex
++            land = when == "land"
++            if when != "pending":
++                self.until(e - 2)
++            if when in ("lapse", "land"):
++                self.mine(intent=True, announce=following)
++            in_force = following if land else original_keys
++            revoke, noop_e = self.rotation(in_force, current=in_force)
++            if when == "intent":
++                self.reject(self.unsigned(intent=True, announce=following, txs=[revoke]), "bad-signet-keyland", stored_header=True)
++            if when in ("lapse", "land"):
++                wrong = original_keys if land else following
++                bad_revoke, _ = self.rotation(wrong, current=wrong)
++                self.reject(self.unsigned(land=land, txs=[bad_revoke]), "bad-keyrot-record", stored_header=True, keys=in_force)
++            self.mine(land=land, txs=[revoke], keys=in_force, compare=not land)
++            self.anchor, self.current, self.old_follows = COutPoint(revoke.txid_int, 0), in_force, not land
++            assert_equal(self.nodes[0].getblockkeyinfo()["pending"], None)
++            assert_equal(self.nodes[0].getblockkeyinfo()["last_change"], None)
++            # Neither the superseded record's E nor the no-op record's E permits either bit.
++            for boundary in sorted({e - 1, e, noop_e - 1, noop_e}):
++                if boundary <= self.nodes[0].getblockcount():
++                    continue
++                self.until(boundary - 1)
++                self.reject(self.unsigned(intent=True, announce=in_force), "bad-signet-keyland", stored_header=True)
++                self.reject(self.unsigned(land=True), "bad-signet-keyland", stored_header=True)
++                self.mine()
++            self.mine()
++            self.restore_rotation(rotation_block, original_anchor, original_keys)
++
++    def test_behavior_table(self):
++        self.log.info("Check the two-step behavior table against a node without block key rules")
++        original_anchor, original_keys = self.anchor, self.current
++        following = SignetKeySet(self.pq[1][0], self.current.slhdsa128s)
++        other = SignetKeySet(self.pq[2][0], self.slh_keys[2][0])
++
++        def check(block, keys, expected, old_accepts):
++            block = self.signed(block, keys)
++            assert_equal(self.nodes[0].submitblock(block.serialize().hex()), expected)
++            old_result = self.nodes[1].submitblock(block.serialize().hex())
++            if old_accepts:
++                assert_equal(old_result, None)
++            else:
++                assert old_result is not None, old_result
++            for node, accepted in ((self.nodes[0], expected is None), (self.nodes[1], old_accepts)):
++                if accepted:
++                    node.invalidateblock(block.hash_hex)
++
++        def unflagged_next(block):
++            block.vtx[0].vout.insert(0, CTxOut(0, signet_key_next_script(following)))
++
++        for announced in (False, True):
++            e = self.include_rotation(following)
++            rotation_block = self.last_block.hash_hex
++            self.until(e - 2)
++            if not announced:
++                # E - 1: the complete set of intent forms and signing-key choices.
++                check(self.unsigned(), original_keys, None, True)
++                check(self.unsigned(intent=True, announce=following), original_keys, None, True)
++                check(self.unsigned(intent=True), original_keys, "bad-signet-keynext", True)
++                def malformed_next(block):
++                    script = bytearray(block.vtx[0].vout[witness_commitment_index(block) - 2].scriptPubKey)
++                    script[8] = 2
++                    block.vtx[0].vout[witness_commitment_index(block) - 2].scriptPubKey = bytes(script)
++                check(self.unsigned(intent=True, announce=following, mutate=malformed_next), original_keys, "bad-signet-keynext", True)
++                check(self.unsigned(intent=True, announce=original_keys), original_keys, "bad-signet-keynext", True)
++                tx, _ = self.rotation(following)
++                check(self.unsigned(intent=True, announce=following, txs=[tx]), original_keys, "bad-signet-keyland", True)
++                check(self.unsigned(land=True), original_keys, "bad-signet-keyland", True)
++                check(self.unsigned(), following, "bad-signet-pqblk", False)
++            self.mine(intent=announced, announce=following if announced else None)
++            # E: landing is only authorized by the actual parent's intent.
++            check(self.unsigned(land=True), following, None if announced else "bad-signet-keyland", False)
++            check(self.unsigned(), original_keys, None, True)
++            check(self.unsigned(land=True), original_keys, "bad-signet-pqblk" if announced else "bad-signet-keyland", True)
++            if announced:
++                check(self.unsigned(land=True), other, "bad-signet-pqblk", False)
++                check(self.unsigned(), following, "bad-signet-pqblk", False)
++            check(self.unsigned(intent=True, announce=following), original_keys, "bad-signet-keyland", True)
++            check(self.unsigned(mutate=unflagged_next), original_keys, "bad-signet-keynext", True)
++            # E + 1 after lapse: only the old keys and no key outputs/bits are accepted.
++            self.mine()
++            check(self.unsigned(), original_keys, None, True)
++            check(self.unsigned(intent=True, announce=following), original_keys, "bad-signet-keyland", True)
++            check(self.unsigned(land=True), original_keys, "bad-signet-keyland", True)
++            check(self.unsigned(mutate=unflagged_next), original_keys, "bad-signet-keynext", True)
++            self.restore_rotation(rotation_block, original_anchor, original_keys)
++
++        # E + 1 after landing: the comparison node cannot connect either signing-key choice.
++        e = self.include_rotation(following)
++        rotation_block = self.last_block.hash_hex
++        self.until(e - 2)
++        self.mine(intent=True, announce=following)
++        landed = self.mine(land=True, keys=following, compare=False)
++        assert_equal(self.nodes[1].submitblock(landed.serialize().hex()), "bad-signet-pqblk")
++        self.old_follows = False
++        check(self.unsigned(), following, None, False)
++        check(self.unsigned(), original_keys, "bad-signet-pqblk", False)
++        self.restore_rotation(rotation_block, original_anchor, original_keys)
++
+     def test_landing(self):
+         original_keys, original_anchor = self.current, self.anchor
+         original_tip = self.nodes[0].getbestblockhash()
+@@ -350,6 +561,8 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+             self.test_forged_landing(following)
+             old_keys = self.current
+             landed = self.mine(land=True, keys=following, compare=False)
++            assert_equal(self.nodes[0].getblockkeyinfo()["last_change"],
++                         {"height": e, "result": "landed", "block": landed.hash_hex})
+             assert_equal(self.nodes[1].getblockcount(), e - 1)
+             assert_equal(self.nodes[1].submitblock(landed.serialize().hex()), expected)
+             self.old_follows = False
+@@ -370,6 +583,9 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+         assert_equal(after["next_block"], before["next_block"])
+         assert_equal(after["anchor"], before["anchor"])
+         assert_equal(after["migration"]["validated"], True)
++        assert isinstance(after["migration"]["since"], int)
++        if before["migration"]["validated"]:
++            assert_equal(after["migration"]["since"], before["migration"]["since"])
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/test/functional/feature_signet_blockkeys_download.py b/test/functional/feature_signet_blockkeys_download.py
+new file mode 100644
+index 0000000..8ab14e3
+--- /dev/null
++++ b/test/functional/feature_signet_blockkeys_download.py
+@@ -0,0 +1,284 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 The Bitcoin Core developers
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Exercise intent backpressure in parallel, direct and compact block downloads."""
++
++import copy
++import time
++
++from feature_signet_blockkeys import H5, SignetBlockKeysTest
++from test_framework.messages import (
++    CBlock, CBlockHeader, COutPoint, CTransaction, CTxIn, CTxOut, HeaderAndShortIDs,
++    MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TYPE_MASK,
++    from_hex, msg_block, msg_cmpctblock, msg_headers, msg_sendcmpct,
++)
++from test_framework.p2p import P2PDataStore, p2p_lock
++from test_framework.script import CScript, OP_TRUE
++from test_framework.signet_keys import SignetKeySet
++from test_framework.util import assert_equal, assert_raises_rpc_error
++
++
++class IntentPeer(P2PDataStore):
++    def __init__(self, blocks, withheld=()):
++        super().__init__()
++        self.block_store = {block.hash_int: block for block in blocks}
++        self.withheld = set(withheld)
++        self.blocktxn_requests = []
++
++    def on_getheaders(self, message):
++        # Headers are announced explicitly, independently of which bodies are withheld.
++        pass
++
++    def on_getdata(self, message):
++        for inv in message.inv:
++            if inv.type & MSG_TYPE_MASK not in (MSG_BLOCK, MSG_CMPCT_BLOCK):
++                continue
++            self.getdata_requests.append(inv.hash)
++            if inv.hash in self.block_store and inv.hash not in self.withheld:
++                self.send_without_ping(msg_block(self.block_store[inv.hash]))
++
++    def on_getblocktxn(self, message):
++        self.blocktxn_requests.append(message.block_txn_request.blockhash)
++
++
++class SignetBlockKeysDownloadTest(SignetBlockKeysTest):
++    def set_test_params(self):
++        super().set_test_params()
++        self.num_nodes = 3
++        self.extra_args = [self.base_args + ["-debug=net"] for _ in range(self.num_nodes)]
++
++    def run_test(self):
++        self.setup_blockkey_chain()
++        self.old_follows = False
++        self.download_rules = self.rules + ["-debug=net"]
++        self.restart_node(1, extra_args=self.download_rules)
++        self.until(H5 + 1)
++        self.test_download_backpressure()
++        self.test_backpressure_no_false_stall()
++        self.test_backpressure_direct_fetch()
++        self.test_backpressure_compact()
++        self.test_withheld_intent()
++        self.test_ibd_landing()
++
++    def sync_receiver(self, *, behind=0):
++        source, receiver = self.nodes[:2]
++        for height in range(receiver.getblockcount() + 1, source.getblockcount() + 1 - behind):
++            assert_equal(receiver.submitblock(source.getblock(source.getblockhash(height), 0)), None)
++
++    def prepare_landing(self, *, compact=False):
++        # Use a new anchor for each case: prior announcements remain in the intent table.
++        following = SignetKeySet(next(pk for pk, _ in self.pq if pk != self.current.mldsa44),
++                                next(pk for pk, _ in self.slh_keys if pk != self.current.slhdsa128s))
++        effective = self.include_rotation(following)
++        self.until(effective - 2)
++        self.sync_receiver(behind=1 if compact else 0)
++        if compact:
++            self.download_warmup = from_hex(CBlock(), self.nodes[0].getblock(self.nodes[0].getbestblockhash(), 0))
++        txs = []
++        if compact:
++            # The short ID must be unknown to the receiver, so an attempted reconstruction
++            # would send getblocktxn rather than silently completing from the coinbase alone.
++            funding = from_hex(CBlock(), self.nodes[0].getblock(self.nodes[0].getblockhash(2), 0)).vtx[0]
++            spend = CTransaction()
++            spend.vin = [CTxIn(COutPoint(funding.txid_int, 0))]
++            spend.vout = [CTxOut(funding.vout[0].nValue, CScript([OP_TRUE]))]
++            txs.append(spend)
++        intent = self.mine(intent=True, announce=following)
++        landing = self.mine(land=True, keys=following, txs=txs)
++        self.current = following
++        child = self.mine()
++        self.download_blocks = [intent, landing, child]
++        return intent, landing, child
++
++    def connect_download_peer(self, blocks, withheld=(), *, index=0):
++        return self.nodes[1].add_outbound_p2p_connection(IntentPeer(blocks, withheld), p2p_idx=index)
++
++    def announce(self, peer, blocks):
++        peer.send_and_ping(msg_headers([CBlockHeader(block) for block in blocks]))
++
++    def set_download_time(self, *, direct):
++        receiver = self.nodes[1]
++        tip_time = receiver.getblockheader(receiver.getbestblockhash())["time"]
++        self.download_time = max(int(time.time()), tip_time) + (0 if direct else 24 * 60 * 60)
++        receiver.setmocktime(self.download_time)
++
++    def assert_blocked(self, peers, intent, descendants):
++        receiver = self.nodes[1]
++        expected = {"hash": intent.hash_hex, "height": receiver.getblockcount() + 1}
++        assert_equal(receiver.getblockkeyinfo()["blocked_on_intent"], expected)
++        heights = set(range(expected["height"] + 1, expected["height"] + len(descendants) + 1))
++        for info in receiver.getpeerinfo():
++            assert not heights.intersection(info.get("inflight", [])), info
++        with p2p_lock:
++            for peer in peers:
++                assert peer.is_connected
++                for block in descendants:
++                    assert block.hash_int not in peer.getdata_requests
++                    assert block.hash_int not in peer.blocktxn_requests
++        for block in descendants:
++            assert_raises_rpc_error(-1, "Block not available", receiver.getblock, block.hash_hex)
++        invalid = {tip["hash"] for tip in receiver.getchaintips() if tip["status"] == "invalid"}
++        assert not invalid.intersection(block.hash_hex for block in descendants)
++
++    def finish_download(self, peers, intent, tip):
++        receiver = self.nodes[1]
++        with p2p_lock:
++            for peer in peers:
++                peer.withheld.discard(intent.hash_int)
++        peers[-1].send_and_ping(msg_block(intent))
++        self.wait_until(lambda: receiver.getbestblockhash() == tip.hash_hex)
++        assert_equal(receiver.getblockkeyinfo()["blocked_on_intent"], None)
++        assert_equal(receiver.getblockkeyinfo()["next_block"], self.nodes[0].getblockkeyinfo()["next_block"])
++        receiver.disconnect_p2ps()
++
++    def test_download_backpressure(self):
++        self.log.info("Parallel downloads wait for the stored intent")
++        intent, landing, child = self.prepare_landing()
++        self.set_download_time(direct=False)
++        peers = [self.connect_download_peer(self.download_blocks, [intent.hash_int], index=i) for i in range(2)]
++        with self.nodes[1].assert_debug_log([f"Signet block downloads blocked until intent {intent.hash_hex}"]):
++            for peer in peers:
++                self.announce(peer, self.download_blocks)
++        self.wait_until(lambda: any(intent.hash_int in p.getdata_requests for p in peers))
++        # Unsolicited descendants are discarded, without a block request or invalid status.
++        for block in (landing, child):
++            peers[-1].send_and_ping(msg_block(block))
++        self.assert_blocked(peers, intent, [landing, child])
++        self.finish_download(peers, intent, child)
++
++    def test_backpressure_no_false_stall(self):
++        self.log.info("A window blocked on an intent never marks its serving peer as stalling")
++        intent, landing, child = self.prepare_landing()
++        self.set_download_time(direct=False)
++        # Header-only suffix crosses the 1024-block window without requiring 1024 PQ signatures.
++        suffix = []
++        parent = CBlockHeader(child)
++        for i in range(1025):
++            header = CBlockHeader(parent)
++            header.hashPrevBlock = parent.hash_int
++            header.hashMerkleRoot = i + 1
++            header.nTime += 1
++            header.nNonce = 0
++            self.grind(header)
++            suffix.append(header)
++            parent = header
++        peers = [self.connect_download_peer(self.download_blocks, [intent.hash_int], index=i) for i in range(3)]
++        receiver = self.nodes[1]
++        with receiver.assert_debug_log([], unexpected_msgs=["Stall started", "Peer is stalling block download"]):
++            for peer in peers:
++                self.announce(peer, self.download_blocks + suffix)
++            self.wait_until(lambda: any(intent.hash_int in p.getdata_requests for p in peers))
++            for _ in range(4):
++                self.download_time += 30
++                receiver.setmocktime(self.download_time)
++                for peer in peers:
++                    peer.sync_with_ping()
++            self.assert_blocked(peers, intent, [landing, child])
++        # Remove the artificial suffix; complete the real chain after the delayed body arrives.
++        receiver.invalidateblock(suffix[0].hash_hex)
++        self.finish_download(peers, intent, child)
++
++    def test_backpressure_direct_fetch(self):
++        self.log.info("Headers direct fetch requests only the intent, then resumes")
++        intent, landing, child = self.prepare_landing()
++        self.set_download_time(direct=True)
++        peers = [self.connect_download_peer(self.download_blocks, [intent.hash_int], index=i) for i in range(2)]
++        with self.nodes[1].assert_debug_log([f"Requesting block {intent.hash_hex} from  peer="]):
++            self.announce(peers[0], self.download_blocks)
++        self.announce(peers[1], self.download_blocks)
++        self.assert_blocked(peers, intent, [landing, child])
++        self.finish_download(peers, intent, child)
++
++    def compact(self, peer, block):
++        compact = HeaderAndShortIDs()
++        compact.initialize_from_block(block, use_witness=True)
++        peer.send_and_ping(msg_cmpctblock(compact.to_p2p()))
++
++    def test_backpressure_compact(self):
++        self.log.info("Compact announcements with missing intent do not start reconstruction")
++        intent, landing, child = self.prepare_landing(compact=True)
++        self.set_download_time(direct=True)
++        peers = [self.connect_download_peer([self.download_warmup] + self.download_blocks, [intent.hash_int], index=i) for i in range(2)]
++        peers[0].send_and_ping(msg_sendcmpct(announce=True, version=2))
++        self.announce(peers[0], [self.download_warmup])
++        self.wait_until(lambda: self.nodes[1].getbestblockhash() == self.download_warmup.hash_hex)
++        self.wait_until(lambda: self.nodes[1].getpeerinfo()[0]["bip152_hb_to"])
++        self.announce(peers[0], [intent])
++        self.compact(peers[0], landing)
++        self.announce(peers[1], self.download_blocks)
++        self.assert_blocked(peers, intent, [landing, child])
++        self.finish_download(peers, intent, child)
++
++    def test_withheld_intent(self):
++        self.log.info("Withheld intent times out normally despite unsolicited descendants")
++        intent, landing, child = self.prepare_landing()
++        self.set_download_time(direct=False)
++        malicious = self.connect_download_peer(self.download_blocks, [intent.hash_int])
++        self.announce(malicious, self.download_blocks)
++        self.wait_until(lambda: intent.hash_int in malicious.getdata_requests)
++        honest = self.connect_download_peer(self.download_blocks, [intent.hash_int], index=1)
++        self.announce(honest, self.download_blocks)
++        for _ in range(16):
++            self.compact(honest, child)
++        # Challenge-only variants have well-formed but invalid PQ signatures. The missing
++        # dependency must discard them before signature checks, without marking them invalid.
++        variants = []
++        for i in range(2000):
++            variant = copy.deepcopy(child)
++            variant.vtx[0].vin[0].scriptSig = CScript(bytes(variant.vtx[0].vin[0].scriptSig) + bytes(CScript([i])))
++            variant.hashMerkleRoot = variant.calc_merkle_root()
++            variant.nNonce = 0
++            self.grind(variant)
++            malicious.send_without_ping(msg_headers([CBlockHeader(variant)]))
++            malicious.send_without_ping(msg_block(variant))
++            variants.append(variant)
++        malicious.sync_with_ping()
++        honest.sync_with_ping()
++        self.assert_blocked([malicious, honest], intent, [landing, child])
++        for variant in variants:
++            assert_raises_rpc_error(-1, "Block not available", self.nodes[1].getblock, variant.hash_hex)
++        invalid = {tip["hash"] for tip in self.nodes[1].getchaintips() if tip["status"] == "invalid"}
++        assert not invalid.intersection(variant.hash_hex for variant in variants)
++        with p2p_lock:
++            honest.withheld.clear()
++        with self.nodes[1].assert_debug_log([f"Timeout downloading block {intent.hash_hex}"],
++                                            unexpected_msgs=["Stall started", "Peer is stalling block download"]):
++            self.download_time += 601
++            self.nodes[1].setmocktime(self.download_time)
++            malicious.wait_for_disconnect()
++        self.wait_until(lambda: self.nodes[1].getbestblockhash() == child.hash_hex)
++        assert_equal(self.nodes[1].getblockkeyinfo()["blocked_on_intent"], None)
++        assert_equal(self.nodes[1].listbanned(), [])
++        with p2p_lock:
++            assert honest.is_connected
++            assert honest.getdata_requests.count(child.hash_int) <= 8
++        self.nodes[1].disconnect_p2ps()
++
++    def test_ibd_landing(self):
++        self.log.info("A fresh node downloads a chain containing multiple landings from several peers")
++        node = self.nodes[2]
++        self.restart_node(2, extra_args=self.download_rules)
++        blocks = [from_hex(CBlock(), self.nodes[0].getblock(self.nodes[0].getblockhash(h), 0))
++                  for h in range(1, self.nodes[0].getblockcount() + 1)]
++        peers = [node.add_outbound_p2p_connection(IntentPeer(blocks), p2p_idx=i) for i in range(3)]
++        log_start = node.debug_log_size(encoding="utf-8")
++        started = time.monotonic()
++        for peer in peers:
++            self.announce(peer, blocks)
++        self.wait_until(lambda: node.getbestblockhash() == self.nodes[0].getbestblockhash())
++        assert_equal(node.getblockkeyinfo()["anchor"], self.nodes[0].getblockkeyinfo()["anchor"])
++        assert_equal(node.getblockkeyinfo()["next_block"], self.nodes[0].getblockkeyinfo()["next_block"])
++        assert_equal(node.getblockkeyinfo()["blocked_on_intent"], None)
++        with p2p_lock:
++            counts = [sum(p.getdata_requests.count(b.hash_int) for p in peers) for b in blocks]
++        with open(node.debug_log_path, encoding="utf-8") as debug_log:
++            debug_log.seek(log_start)
++            waits = debug_log.read().count("Signet block downloads blocked until intent ")
++        self.log.info("IBD completed in %.2f seconds, %d intent waits, %d repeated block requests", time.monotonic() - started, waits,
++                      sum(max(0, count - 1) for count in counts))
++        node.disconnect_p2ps()
++
++
++if __name__ == "__main__":
++    SignetBlockKeysDownloadTest(__file__).main()
+diff --git a/test/functional/test_runner.py b/test/functional/test_runner.py
+index 06d7f0c..4e897bb 100755
+--- a/test/functional/test_runner.py
++++ b/test/functional/test_runner.py
+@@ -111,6 +111,7 @@ BASE_SCRIPTS = [
+     'p2p_node_network_limited.py --v2transport',
+     'feature_signet_slhblock.py',
+     'feature_signet_blockkeys.py',
++    'feature_signet_blockkeys_download.py',
+     'feature_signet_slhblock_lattice.py',
+     # vv Tests less than 2m vv
+     'feature_signet_pqblock_edges.py',
+-- 
+2.49.0.windows.1
+

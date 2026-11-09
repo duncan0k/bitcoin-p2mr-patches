@@ -1,0 +1,144 @@
+From 1840b991ffe31a4c70b04efa1cfbddc25efa66e0 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 10:31:22 -0700
+Subject: [PATCH 138/142] validation: keep key anchor transactions out of the
+ mempool, and record the height a chain state was certified at
+
+With block key rules, at every height, a transaction is refused to the mempool when one of its outputs pays to the anchor script, before the standardness checks, and when one of its inputs spends a key anchor coin, once its inputs are known: reason keyanchor, TX_NOT_STANDARD, with or without -acceptnonstdtxn. Key changes reach blocks only through the producer, and a payment to the anchor script let into the mempool would make block templates from the rules height on fail their own checks. Key changes from disconnected blocks are dropped by the same checks.
+
+The certification that a chain state was built under these rules from the genesis block now stores the height of the tip it was written at; a marker without it, from an earlier build of this series, leads to a rebuild.
+---
+ src/txdb.cpp       | 12 ++++++------
+ src/txdb.h         |  7 ++++---
+ src/validation.cpp | 25 ++++++++++++++++++++++---
+ 3 files changed, 32 insertions(+), 12 deletions(-)
+
+diff --git a/src/txdb.cpp b/src/txdb.cpp
+index 2aff8a0..568bb5f 100644
+--- a/src/txdb.cpp
++++ b/src/txdb.cpp
+@@ -49,11 +49,11 @@ SignetKeyMigration GetSignetKeyMigration(bool fresh, bool validated, const uint2
+     return pruned ? SignetKeyMigration::REINDEX : SignetKeyMigration::REBUILD;
+ }
+ 
+-std::optional<uint256> CCoinsViewDB::SignetKeysValidated() const
++std::optional<int> CCoinsViewDB::SignetKeysValidated() const
+ {
+-    uint256 since;
+-    if (!m_db->Read(M5K_VALIDATED, since)) return std::nullopt;
+-    return since;
++    std::pair<uint256, int> certification;
++    if (!m_db->Read(M5K_VALIDATED, certification)) return std::nullopt;
++    return certification.second;
+ }
+ 
+ SignetKeyMigration CCoinsViewDB::SignetKeyMigrationState(bool fresh, bool pruned) const
+@@ -208,13 +208,13 @@ void CCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& hashB
+     if (m_signet_key_writes) {
+         batch.Write(M5K_LAST, hashBlock);
+         batch.Erase(M5K_FLUSHING);
+-        if (certify) batch.Write(M5K_VALIDATED, hashBlock);
++        if (certify) batch.Write(M5K_VALIDATED, std::pair{hashBlock, *m_certify_signet_keys});
+     }
+ 
+     LogDebug(BCLog::COINDB, "Writing final batch of %.2f MiB\n", batch.ApproximateSize() * (1.0 / 1048576.0));
+     m_db->WriteBatch(batch);
+     if (certify) LogInfo("Signet block keys: the chain state is now built under the M5-K rules from the genesis block");
+-    m_certify_signet_keys = false;
++    m_certify_signet_keys.reset();
+     LogDebug(BCLog::COINDB, "Committed %u changed transaction outputs (out of %u) to coin database...", (unsigned int)dirty_count, (unsigned int)count);
+ }
+ 
+diff --git a/src/txdb.h b/src/txdb.h
+index 1c6c42d..0ead780 100644
+--- a/src/txdb.h
++++ b/src/txdb.h
+@@ -50,7 +50,7 @@ protected:
+     std::unique_ptr<CDBWrapper> m_db;
+     std::shared_future<void> m_compaction;
+     bool m_signet_key_writes{false};
+-    bool m_certify_signet_keys{false};
++    std::optional<int> m_certify_signet_keys;
+ public:
+     explicit CCoinsViewDB(DBParams db_params, CoinsViewOptions options);
+     ~CCoinsViewDB() override;
+@@ -65,9 +65,10 @@ public:
+     //! Whether an unsupported database format is used.
+     bool NeedsUpgrade();
+     SignetKeyMigration SignetKeyMigrationState(bool fresh, bool pruned) const;
+-    std::optional<uint256> SignetKeysValidated() const;
++    //! Active tip height when certified, or nullopt until certification is stored.
++    std::optional<int> SignetKeysValidated() const;
+     void EnableSignetKeyWrites() { m_signet_key_writes = true; }
+-    void CertifySignetKeysOnFlush() { m_certify_signet_keys = true; }
++    void CertifySignetKeysOnFlush(int height) { m_certify_signet_keys = height; }
+     size_t EstimateSize() const override;
+ 
+     //! Dynamically alter the underlying leveldb cache size.
+diff --git a/src/validation.cpp b/src/validation.cpp
+index ddaf6d7..741bf99 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -1057,6 +1057,17 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
+     if (tx.IsCoinBase())
+         return state.Invalid(TxValidationResult::TX_CONSENSUS, "coinbase");
+ 
++    const auto& key_params{m_active_chainstate.m_chainman.GetConsensus()};
++    const std::optional<CScript> anchor_script{key_params.signet_block_keys ?
++        std::optional{SignetKeyAnchorScript(key_params.signet_block_keys->cold_pubkey)} : std::nullopt};
++    if (anchor_script) {
++        for (const auto& output : tx.vout) {
++            if (output.scriptPubKey == *anchor_script) {
++                return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "keyanchor");
++            }
++        }
++    }
++
+     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
+     std::string reason;
+     if (m_pool.m_opts.require_standard && !IsStandardTx(tx, m_pool.m_opts.max_datacarrier_bytes, m_pool.m_opts.permit_bare_multisig, m_pool.m_opts.dust_relay_feerate, reason)) {
+@@ -1132,6 +1143,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
+ 
+     assert(m_active_chainstate.m_blockman.LookupBlockIndex(m_view.GetBestBlock()) == m_active_chainstate.m_chain.Tip());
+ 
++    if (anchor_script) {
++        for (const auto& input : tx.vin) {
++            if (IsSignetKeyAnchorCoin(input.prevout, m_view.AccessCoin(input.prevout), key_params, *anchor_script)) {
++                return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "keyanchor");
++            }
++        }
++    }
++
+     // Only accept BIP68 sequence locked transactions that can be mined in the next
+     // block; we don't want our mempool filled up with transactions that can't
+     // be mined yet.
+@@ -3357,7 +3376,7 @@ bool Chainstate::FlushStateToDisk(
+                 // Flush the chainstate (which may refer to block index entries).
+                 if (m_signet_keys_from_genesis && !m_from_snapshot_blockhash && !m_target_blockhash &&
+                     !m_chainman.IsInitialBlockDownload() && !m_chainman.m_interrupt) {
+-                    CoinsDB().CertifySignetKeysOnFlush();
++                    CoinsDB().CertifySignetKeysOnFlush(m_chainman.ActiveChain().Height());
+                 }
+                 empty_cache ? CoinsTip().Flush() : CoinsTip().Sync();
+                 full_flush_completed = true;
+@@ -6829,7 +6848,7 @@ util::Result<void> ChainstateManager::PopulateAndValidateSnapshot(
+ 
+     if (GetConsensus().signet_block_keys) {
+         snapshot_coinsdb->EnableSignetKeyWrites();
+-        snapshot_coinsdb->CertifySignetKeysOnFlush();
++        snapshot_coinsdb->CertifySignetKeysOnFlush(ActiveChain().Height());
+         coins_cache.Sync();
+     }
+ 
+@@ -6984,7 +7003,7 @@ SnapshotCompletionResult ChainstateManager::MaybeValidateSnapshot(Chainstate& va
+         unvalidated_cs.m_from_snapshot_blockhash->ToString());
+ 
+     if (GetConsensus().signet_block_keys && validated_cs.m_signet_keys_from_genesis) {
+-        validated_coins_db.CertifySignetKeysOnFlush();
++        validated_coins_db.CertifySignetKeysOnFlush(ActiveChain().Height());
+         validated_cs.ForceFlushStateToDisk();
+     }
+ 
+-- 
+2.49.0.windows.1
+
