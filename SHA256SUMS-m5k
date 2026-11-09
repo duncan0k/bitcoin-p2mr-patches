@@ -6,7 +6,7 @@ bb3847626a0e8e18c1f77a405964fa97316b5c135816d42e24dc6cdf993a2283 *0126-signet-ad
 8e3b072316f8035bd2ecf73e15c8e3bdf24af29e390525a3b171fa42d9bcb313 *0131-net-limit-repeated-requests-for-whole-blocks-per-con.patch
 662367c924effc00031b1b7e2da2f529195e7c1d4a963dcdbdd2b1fe39af2579 *0132-test-add-repeat_block_limiter_tests.patch
 1891ff15392681b13de78450cd1dc1ee1dc28bb933626725ce57cff6dd7edd37 *0133-test-add-p2p_repeat_block_limit.py.patch
-25a896993ff63b9bf37277359276cefd410e563367acc305d6dc131ac80525a3 *0134-validation-check-the-block-keys-of-a-signet-and-rebu.patch
-a869559d12e965c654123e9df83a1b8bb493b0d38c15ceafef6d34f3b607b3b9 *0135-rpc-add-getblockkeyinfo-and-log-the-block-key-state-.patch
-fbc1ab88352c82d4372f749625d4680e0382c39fd2c7d8c58703b1162769bac4 *0136-test-add-key_bits-single_source-and-migration_state-.patch
-b5fdb51a48193ea89ae8737df8c18f631e2179415d0f74ebce87ea7e80c908a5 *0137-test-add-feature_signet_blockkeys.py.patch
+0322b91746b5aed0e35145758f521fa600e4748f3d2a04b61e7b1d50ac09b765 *0134-validation-check-the-block-keys-of-a-signet-and-rebu.patch
+fa39717c232dc80ac4bfaf0b5005279959a8e1b518407eb764e87b54fd261330 *0135-rpc-add-getblockkeyinfo-and-log-the-block-key-state-.patch
+f2cd06d4fb093df86d916d04f7a596071a6ea20e6f7a1e215fa626e73a9535cd *0136-test-add-key_bits-single_source-and-migration_state-.patch
+e727cc8314764ff1bb277c4979fd929d6647e545699f5607cc0f44d725b77a48 *0137-test-add-feature_signet_blockkeys.py.patch

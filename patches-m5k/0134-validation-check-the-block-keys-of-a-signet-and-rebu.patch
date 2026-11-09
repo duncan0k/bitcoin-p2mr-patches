@@ -1,4 +1,4 @@
-From 26d4b0fc2de338da9115cda979181834c3664469 Mon Sep 17 00:00:00 2001
+From c6ebe9906f079d8a63d024b287309bf7760de75e Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 09:53:39 -0700
 Subject: [PATCH 134/137] validation: check the block keys of a signet, and
@@ -522,7 +522,7 @@ index 4164590..1c6c42d 100644
  
      //! Dynamically alter the underlying leveldb cache size.
 diff --git a/src/validation.cpp b/src/validation.cpp
-index 8148723..015d4da 100644
+index 8148723..ddaf6d7 100644
 --- a/src/validation.cpp
 +++ b/src/validation.cpp
 @@ -18,6 +18,7 @@
@@ -824,7 +824,7 @@ index 8148723..015d4da 100644
 +        Work& item{work.back()};
 +        const auto source{GetSignetKeysSource(*item.index, params.signet_block_keys->height, &m_blockman.m_signet_landing_cache)};
 +        if (source.kind == SignetKeysSource::Kind::INVALID ||
-+            (source.intent && (source.intent->nStatus & BLOCK_FAILED_MASK))) {
++            (source.intent && (source.intent->nStatus & BLOCK_FAILED_VALID))) {
 +            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyland");
 +            return invalid();
 +        }

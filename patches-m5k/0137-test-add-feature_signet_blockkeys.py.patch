@@ -1,4 +1,4 @@
-From dc5ccbf10f658882c373fbef068a317d723e61a9 Mon Sep 17 00:00:00 2001
+From 3ae34a57bc9d9e596716b72578f5dcf4eb535d21 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 09:53:39 -0700
 Subject: [PATCH 137/137] test: add feature_signet_blockkeys.py
