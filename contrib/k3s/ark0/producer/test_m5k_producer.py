@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import uuid
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_m4b_producer import Env, check, fake_signer, load_ark0, raises
@@ -142,7 +143,38 @@ def unit_checks(src):
         stale = state(keys)
         stale["anchor"]["outpoint"] = "56" * 32 + ":0"
         m.queued_key_change(template(), stale)
-        check(not os.path.exists(path), "stale anchor spend is retired")
+        archived = os.path.join(m.KEY_CHANGE_ARCHIVE, tx.txid_hex + ".json")
+        with open(archived) as f:
+            check(json.load(f)["raw"] == tx.serialize().hex() and not os.path.exists(path),
+                  "a temporary anchor mismatch archives the complete transaction")
+        restored = m.queued_key_change(template(H5 + 1), state(keys, H5 + 1))
+        check(len(restored) == 1 and not os.path.exists(archived), "a restored anchor requeues a change inside its window")
+        inclusion = "67" * 32
+        m.archive_key_change(*restored[0], block_hash=inclusion, height=H5 + 1)
+        with patch.object(m, "cli_json", return_value={"confirmations": 1}):
+            check(not m.queued_key_change(template(H5 + 1), stale), "an active inclusion stays archived")
+        with patch.object(m, "cli_json", return_value={"confirmations": -1}):
+            restored = m.queued_key_change(template(H5 + 1), state(keys, H5 + 1))
+        check(len(restored) == 1, "a detached inclusion restores the signed change")
+        m.archive_key_change(*restored[0], block_hash=inclusion, height=H5 + 1)
+        check(not m.queued_key_change(template(H5 + 2), state(keys, H5 + 2)) and os.path.exists(archived),
+              "an expired archived change stays archived after a reorganization")
+        with open(path, "w") as f:
+            f.write(tx.serialize().hex())
+        m.queued_key_change(template(H5 + 2), stale)
+        with open(archived) as f:
+            check(json.load(f)["inclusion_block"] == inclusion,
+                  "a crash leaving both copies does not erase archived inclusion metadata")
+        with open(path, "w") as f:
+            f.write(tx.serialize().hex())
+        mined = state(keys)
+        mined["anchor"].update(outpoint=tx.txid_hex + ":0", created_height=H5 + 1)
+        with patch.object(m, "cli", return_value=inclusion):
+            m.queued_key_change(template(H5 + 2), mined)
+        with open(archived) as f:
+            entry = json.load(f)
+        check(entry["inclusion_block"] == inclusion and entry["inclusion_height"] == H5 + 1,
+              "a restart after acceptance recovers the mined inclusion from the current anchor")
         with open(path, "w") as f:
             f.write("01")
         check(not m.queued_key_change(template(), state(keys)) and os.path.exists(path), "malformed queue entry alerts and remains for repair")
@@ -160,6 +192,8 @@ def unit_checks(src):
             check(m.mine_block()[2] is None and legacy.call_count == 1, "missing A0 below H5 alerts and keeps producing")
         test_full_template_unit(m, keys)
         test_boundary_unit(m, keys, following)
+        test_trial_unit(m, keys)
+        test_legacy_parity_unit(m)
     print("unit checks passed", flush=True)
 
 
@@ -170,6 +204,14 @@ def fake_assembly(m, info, tmpl, events):
         if method == "walletprocesspsbt":
             return json.dumps({"complete": True, "psbt": "signed"})
         if method == "submitblock":
+            from test_framework.messages import CBlock, from_hex
+            block = from_hex(CBlock(), args[0])
+            if block.nVersion & 0x60:
+                with open(os.path.join(m.BLOCK_ATTEMPTS, block.hash_hex + ".json")) as f:
+                    check(json.load(f) == {"block_hash": block.hash_hex, "parent_hash": tmpl["previousblockhash"],
+                                          "height": tmpl["height"], "record_sha256": info["pending"]["record_sha256"],
+                                          "step": "land" if block.nVersion & 0x20 else "intent"},
+                          "the boundary attempt is durable before submitblock")
             return ""
         raise RuntimeError(f"unexpected RPC {method}")
     holder = {}
@@ -177,9 +219,13 @@ def fake_assembly(m, info, tmpl, events):
         holder["block"] = block
         return "unsigned"
     def sign(block, index, _tmpl, _keys, _secret):
+        from test_framework.script import CScriptOp
+        from test_framework.signet_pq import WITNESS_COMMITMENT_SIZE, signet_pq_push
+        from test_framework.signet_slh import signet_slh_script
         events.append("sign")
-        block.vtx[0].vout[index].scriptPubKey = b"\x6a" + bytes(7864)
-        block.vtx[0].vout[-1].scriptPubKey += bytes(2428)
+        block.vtx[0].vout[index].scriptPubKey = signet_slh_script(bytes(7856))
+        commitment = bytes(block.vtx[0].vout[-1].scriptPubKey)[:WITNESS_COMMITMENT_SIZE]
+        block.vtx[0].vout[-1].scriptPubKey = commitment + CScriptOp.encode_op_pushdata(signet_pq_push(bytes(2420)))
         block.hashMerkleRoot = block.calc_merkle_root()
     return [patch.object(m, "signing_keys", return_value=b"secret"),
             patch.object(m, "reward_spk", return_value=b"\x51"),
@@ -191,6 +237,22 @@ def fake_assembly(m, info, tmpl, events):
             patch.object(m.miner, "get_block_from_psbt", side_effect=lambda _: holder["block"]),
             patch.object(m.miner, "get_solution_from_psbt", return_value=bytes(76)),
             patch.object(m.miner, "finish_block", side_effect=lambda block, *_: block)]
+
+
+def full_template_tx(outpoint, value, witness_script, weight):
+    from test_framework.messages import CTransaction, CTxIn, CTxInWitness, CTxOut
+    tx = CTransaction()
+    tx.vin = [CTxIn(outpoint)]
+    tx.vout = [CTxOut(value - 100000, b"\x51")]
+    tx.wit.vtxinwit = [CTxInWitness()]
+    stack = tx.wit.vtxinwit[0].scriptWitness.stack = [b""] * 23 + [witness_script]
+    for i in range(23):
+        remaining = weight - tx.get_weight()
+        size = min(400, remaining - 2 if remaining > 252 else remaining)
+        stack[i] = bytes(size)
+    if tx.get_weight() != weight:
+        raise SystemExit("fixture transaction does not have the requested weight")
+    return tx
 
 
 def test_full_template_unit(m, keys):
@@ -219,6 +281,45 @@ def test_full_template_unit(m, keys):
     check(block.vtx[0].vout[0].nValue == original["coinbasevalue"] - sum(t["fee"] for t in dropped), "every dropped fee is subtracted")
     check(events.count("proposal") == events.count("sign") > 1 and events.count("submitblock") == 1,
           "each rebuild is prechecked and signed; only the final block is submitted")
+    from test_framework.script import CScript, OP_DROP, OP_TRUE
+    from test_framework.signet_keys import SignetKeySet, signet_key_next
+    witness_script = bytes(CScript([OP_DROP] * 23 + [OP_TRUE]))
+    following = SignetKeySet(bytes([3]) * 1312, keys.slhdsa128s)
+    record_hash = "de" * 32
+    with open(m.LANDING_ALLOWLIST, "w") as f:
+        f.write(record_hash + "\n")
+    for reserved in (52000, 48000):
+        for step in ("intent", "land"):
+            info, tmpl, events = state(keys), template(), []
+            info["pending"] = {"effective_height": H5 + (step == "intent"), "record_sha256": record_hash}
+            info["next_block"].update(step=step, announce=key_set(following), landing=key_set(following))
+            target = 4_000_000 - reserved - 1
+            weights = [9000] * (target // 9000) + [target % 9000]
+            for i, weight in enumerate(weights):
+                tx = full_template_tx(COutPoint(i + 1, 0), 1_000_000, witness_script, weight)
+                tmpl["transactions"].append({"data": tx.serialize().hex(), "fee": 100000,
+                                             "weight": tx.get_weight(), "txid": tx.txid_hex})
+            tmpl["coinbasevalue"] += sum(t["fee"] for t in tmpl["transactions"])
+            check(sum(t["weight"] for t in tmpl["transactions"]) >= 3_947_000,
+                  f"{reserved} {step}: exact full-template fixture reaches the required weight")
+            original = copy.deepcopy(tmpl)
+            with ExitStack() as stack:
+                for p in fake_assembly(m, info, tmpl, events):
+                    stack.enter_context(p)
+                stack.enter_context(patch.object(m, "invalid_landing", return_value=False))
+                raw, _, result = m.mine_key_block(tmpl, info, ())
+            block = from_hex(CBlock(), raw)
+            included = {t.txid_hex for t in block.vtx}
+            fees = sum(t["fee"] for t in original["transactions"] if t["txid"] not in included)
+            check(result is None and block.get_weight() <= 4_000_000
+                  and block.vtx[0].vout[0].nValue == original["coinbasevalue"] - fees,
+                  f"{reserved} {step}: full block fits and pays only retained fees")
+            check(bool(block.nVersion & 0x40) == (step == "intent") and bool(block.nVersion & 0x20) == (step == "land")
+                  and (signet_key_next(block) == following if step == "intent" else signet_key_next(block) is None),
+                  f"{reserved} {step}: full-template rebuild preserves boundary layout")
+            if reserved == 48000 and step == "intent":
+                check(fees > 0 and events.count("proposal") > 1, "48,000 reservation forces a signed intent rebuild with fee subtraction")
+    os.unlink(m.LANDING_ALLOWLIST)
 
 
 def test_boundary_unit(m, keys, following):
@@ -268,16 +369,23 @@ def test_boundary_unit(m, keys, following):
     check(result is None and len(from_hex(CBlock(), raw).vtx) == 1 and os.path.exists(queue_path),
           "failed queue precheck retains the file and produces an ordinary block")
     os.unlink(queue_path)
-    # An invalid landing on this parent blocks landing after a process restart;
-    # an invalid sibling on a different parent must not poison a reorganization.
+    # Only a durable, attributable attempt may cause an automatic lapse.
     info["next_block"].update(step="land", landing=key_set(following), fallback=key_set(keys))
     info["pending"]["effective_height"] = H5
     tip = {"height": H5, "status": "invalid", "hash": "78" * 32}
     header = {"version": 0x20000020, "previousblockhash": info["tip_hash"]}
     with patch.object(m, "cli_json", side_effect=[[tip], header]):
-        check(m.invalid_landing(info), "invalid landing at E on the current parent is detected")
+        check(not m.invalid_landing(info), "an unowned invalid landing at E alerts without lapsing")
+    m.remember_attempt(SimpleNamespace(hash_hex=tip["hash"]), template(), info, "land")
+    fresh = load_ark0({"ARK0_HOME": m.ARK0, "ARK0_MINER_PATH": m.MINER_PATH,
+                       "ARK0_PRODUCER_STATE_DIR": m.PRODUCER_STATE})
+    with patch.object(fresh, "cli_json", side_effect=[[tip], header]):
+        check(not fresh.lapse_requested(record_hash) and fresh.invalid_landing(info)
+              and fresh.lapse_requested(record_hash), "a restart closes the rejection-to-marker crash window")
+    os.unlink(m.MANUAL_LAPSE)
     with patch.object(m, "cli_json", side_effect=[[tip], {**header, "previousblockhash": "90" * 32}]):
         check(not m.invalid_landing(info), "invalid landing on another parent does not poison a reorg")
+    os.unlink(os.path.join(m.BLOCK_ATTEMPTS, tip["hash"] + ".json"))
     with open(m.LANDING_ALLOWLIST, "w") as f:
         f.write(record_hash + "\n")
     # Landing bit and key selection are one decision, on both success and lapse.
@@ -286,7 +394,7 @@ def test_boundary_unit(m, keys, following):
         with ExitStack() as stack:
             for p in fake_assembly(m, info, template(), events):
                 stack.enter_context(p)
-            stack.enter_context(patch.object(m, "invalid_landing", return_value=False))
+            stack.enter_context(patch.object(m, "cli_json", side_effect=[[tip], header]))
             if missing:
                 stack.enter_context(patch.object(m, "signing_keys", side_effect=lambda k: None if k == following else b"secret"))
             signed = stack.enter_context(patch.object(m, "sign_key_block"))
@@ -294,6 +402,8 @@ def test_boundary_unit(m, keys, following):
         block = from_hex(CBlock(), raw)
         check(bool(block.nVersion & 0x20) == (not missing) and signed.call_args.args[3] == (keys if missing else following),
               "landing bit and signing keys change together")
+        if not missing:
+            check(not m.lapse_requested(record_hash), "an unowned invalid sibling does not prevent this producer's approved landing")
     events = []
     with ExitStack() as stack:
         for p in fake_assembly(m, info, template(), events):
@@ -301,9 +411,181 @@ def test_boundary_unit(m, keys, following):
         stack.enter_context(patch.object(m, "invalid_landing", return_value=False))
         stack.enter_context(patch.object(m, "proposal", return_value="bad-signet-keyland"))
         check(raises(lambda: m.mine_key_block(template(), info, ()), "proposal failed"), "a rejected landing proposal exits")
-    check(m.lapse_requested(record_hash) and "submitblock" not in events, "landing proposal rejection persists a lapse without submission")
+    check(not m.lapse_requested(record_hash) and "submitblock" not in events,
+          "a proposal rejection is not a submitted landing attempt and never lapses")
+    events = []
+    with ExitStack() as stack:
+        for p in fake_assembly(m, info, template(), events):
+            stack.enter_context(p)
+        stack.enter_context(patch.object(m, "invalid_landing", return_value=False))
+        submit = m.cli_stdin
+        stack.enter_context(patch.object(m, "cli_stdin", side_effect=lambda method, *a, **kw:
+                                        "bad-signet-pqblk" if method == "submitblock" else submit(method, *a, **kw)))
+        check(m.mine_key_block(template(), info, ())[2] == "bad-signet-pqblk", "a submitted landing rejection is returned")
+    check(m.lapse_requested(record_hash), "a landing-related submitblock rejection durably lapses")
     os.unlink(m.MANUAL_LAPSE)
     os.unlink(m.LANDING_ALLOWLIST)
+
+
+def test_trial_unit(m, current):
+    import builtins
+    import io
+    from contextlib import ExitStack, redirect_stderr, redirect_stdout
+    from test_framework.signet_keys import SignetKeySet
+    from test_framework.signet_pq import signet_pq_keygen, verify_signet_pq_signature
+    from test_framework.signet_slh import verify_signet_slh_signature
+    from test_framework.p2mr_slhdsa128s import slhdsa128s_keygen, slhdsa128s_sign
+    seed = hashlib.sha256(b"pending trial fixture").digest()
+    following = SignetKeySet(signet_pq_keygen(seed)[0], current.slhdsa128s)
+    info = state(current)
+    info["pending"] = {**key_set(following), "record_sha256": "cd" * 32, "effective_height": H5 + 200}
+    directory = os.path.join(m.ARK0, "trial-keys")
+    os.mkdir(directory)
+    path = os.path.join(directory, "pending.seed")
+    open_file = builtins.open
+    def read_only(path, mode="r", *args, **kwargs):
+        if any(flag in mode for flag in "wax+"):
+            raise AssertionError("trial cannot open a file for writing")
+        return open_file(path, mode, *args, **kwargs)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(m, "TRIAL_KEY_DIR", directory))
+        stack.enter_context(patch.object(m, "reward_spk", return_value=b"\x51"))
+        stack.enter_context(patch.object(m, "block_key_info", return_value=info))
+        stack.enter_context(patch.object(m, "cli_json", return_value=template()))
+        stack.enter_context(patch.object(m, "cli_stdin", side_effect=AssertionError("trial cannot write RPC")))
+        stack.enter_context(patch.object(m, "write_state", side_effect=AssertionError("trial cannot write state")))
+        for supplied in ("correct", "wrong", "missing"):
+            if supplied == "missing":
+                os.unlink(path)
+            else:
+                with open(path, "w") as f:
+                    f.write((seed if supplied == "correct" else hashlib.sha256(b"wrong trial fixture").digest()).hex())
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch("builtins.open", side_effect=read_only), redirect_stdout(stdout), redirect_stderr(stderr):
+                result = m.cmd_trial(SimpleNamespace(once=True, poll_interval=5))
+            check(result == (0 if supplied == "correct" else 1)
+                  and ("ML-DSA verified" in stdout.getvalue() if supplied == "correct" else "ALERT" in stderr.getvalue()),
+                  f"pending with step null: {supplied} seed {'passes' if supplied == 'correct' else 'alerts'} without writes")
+        with open(path, "w") as f:
+            f.write(seed.hex())
+        block, changed = m.trial_key_block(template(), info)
+        check(not changed and verify_signet_pq_signature(block, following.mldsa44, b"\x51"),
+              "trial M2 verifies against pending over the in-force SLH placeholder")
+        from test_framework.signet_keys import signet_key_next
+        for step in ("intent", "land"):
+            info["next_block"].update(step=step, announce=key_set(following), landing=key_set(following))
+            with patch("builtins.open", side_effect=read_only):
+                block, _ = m.trial_key_block(template(), info)
+            check(bool(block.nVersion & 0x40) == (step == "intent") and bool(block.nVersion & 0x20) == (step == "land")
+                  and (signet_key_next(block) == following if step == "intent" else signet_key_next(block) is None)
+                  and verify_signet_pq_signature(block, following.mldsa44, b"\x51"), f"trial signs the {step} layout using pending ML-DSA")
+        info["next_block"]["step"] = None
+        other = copy.deepcopy(info)
+        other["tip_hash"] = "89" * 32
+        other_template = {**template(), "previousblockhash": other["tip_hash"]}
+        from unittest import TestCase
+        stdout = io.StringIO()
+        with patch.object(m, "block_key_info", side_effect=[info, info, other]), \
+                patch.object(m, "cli_json", side_effect=[template(), other_template]) as calls, \
+                patch.object(m.time, "sleep", side_effect=[None, None, KeyboardInterrupt]), \
+                patch("builtins.open", side_effect=read_only), redirect_stdout(stdout), TestCase().assertRaises(KeyboardInterrupt):
+            m.cmd_trial(SimpleNamespace(once=False, poll_interval=5))
+        check(calls.call_count == 2 and len(stdout.getvalue().splitlines()) == 2,
+              "trial logs exactly once per new tip and never writes state")
+        slh_material = hashlib.sha256(b"pending SLH fixture").digest() + bytes(16)
+        slh_pubkey, slh_secret = slhdsa128s_keygen(slh_material)
+        following = SignetKeySet(following.mldsa44, slh_pubkey)
+        info["pending"].update(key_set(following))
+        with open(os.path.join(directory, "slh-key"), "wb") as f:
+            f.write(slh_material)
+        def signer(*_args, **_kwargs):
+            return lambda msg: slhdsa128s_sign(slh_secret, msg, context=b"SIGNET/SLHBLOCK/EXP0", addrnd=bytes(16))
+        with patch("test_framework.signet_slh.program_slh_pubkey", return_value=slh_pubkey), \
+                patch("test_framework.signet_slh.program_slh_signer", side_effect=signer), \
+                patch("builtins.open", side_effect=read_only):
+            block, changed = m.trial_key_block(template(), info)
+        check(changed and verify_signet_pq_signature(block, following.mldsa44, b"\x51")
+              and verify_signet_slh_signature(block, slh_pubkey, b"\x51"), "trial verifies both signatures when pending changes SLH")
+
+
+def test_legacy_parity_unit(m):
+    """Use both retained M4-B paths, identical time/randomness and real PQ signatures."""
+    from contextlib import ExitStack
+    from test_framework.signet_keys import SignetKeySet
+    from test_framework.signet_pq import add_signet_solution, signet_pq_keygen
+    from test_framework.p2mr_slhdsa128s import slhdsa128s_keygen, slhdsa128s_sign
+    seed = hashlib.sha256(b"M4-B parity fixture").digest()
+    pubkey, secret = signet_pq_keygen(seed)
+    slh_pubkey, slh_secret = slhdsa128s_keygen(hashlib.sha256(b"M4-B parity SLH").digest() + bytes(16))
+    keys = SignetKeySet(pubkey, slh_pubkey)
+    info = state(keys, H5 - 1)
+    holder, signatures = {}, {}
+    def signer(*_args, **_kwargs):
+        def sign(msg):
+            if msg not in signatures:
+                signatures[msg] = slhdsa128s_sign(slh_secret, msg, context=b"SIGNET/SLHBLOCK/EXP0", addrnd=bytes(16))
+            return signatures[msg]
+        return sign
+    def psbt(block, _challenge):
+        holder["block"] = block
+        return "unsigned"
+    def finish(block, solution, _grind):
+        if solution is not None:
+            add_signet_solution(block, solution)
+        block.nNonce = 17
+        return block
+    with ExitStack() as stack:
+        for name, value in (("PQ_BLOCK_SEED_FILE", "fixture.seed"), ("SLH_BLOCK_KEY_FILE", "fixture.key"),
+                            ("PQ_BLOCK_KEY_SHA256", hashlib.sha256(pubkey).hexdigest()),
+                            ("SLH_BLOCK_KEY_SHA256", hashlib.sha256(slh_pubkey).hexdigest())):
+            stack.enter_context(patch.object(m, name, value))
+        stack.enter_context(patch.object(m, "pq_key", return_value=(pubkey, secret)))
+        stack.enter_context(patch.object(m, "signing_keys", return_value=secret))
+        stack.enter_context(patch.object(m, "reward_spk", return_value=b"\x51"))
+        stack.enter_context(patch.object(m, "proposal", return_value=None))
+        stack.enter_context(patch.object(m.os, "urandom", side_effect=lambda size: bytes([7]) * size))
+        stack.enter_context(patch.object(m.time, "time", return_value=1700000000))
+        stack.enter_context(patch("test_framework.signet_slh.program_slh_pubkey", return_value=slh_pubkey))
+        stack.enter_context(patch("test_framework.signet_slh.program_slh_signer", side_effect=signer))
+        stack.enter_context(patch.object(m, "cli_stdin", side_effect=lambda method, *_args, **_kw:
+                                        json.dumps({"complete": True, "psbt": "signed"}) if method == "walletprocesspsbt" else ""))
+        stack.enter_context(patch.object(m.miner, "generate_psbt", side_effect=psbt))
+        stack.enter_context(patch.object(m.miner, "decode_challenge_psbt", return_value=None))
+        stack.enter_context(patch.object(m.miner, "get_block_from_psbt", side_effect=lambda _: holder["block"]))
+        stack.enter_context(patch.object(m.miner, "get_solution_from_psbt", return_value=bytes(77)))
+        stack.enter_context(patch.object(m.miner, "finish_block", side_effect=finish))
+        legacy = m.legacy_mine_block(template(H5 - 1))[0]
+        upgraded = m.mine_key_block(template(H5 - 1), info, ())[0]
+    check(upgraded == legacy, "below H5 fixed time and randomness give byte-for-byte M4-B blocks")
+
+
+def bad_pq_landing(env, module, block, finish):
+    """A valid classical solution with a well-formed, false PQ signature."""
+    from test_framework.script import CScriptOp
+    from test_framework.signet_pq import WITNESS_COMMITMENT_SIZE, signet_pq_push
+    from test_framework.signet_slh import SIGNET_SLH_PLACEHOLDER, signet_slh_script
+    if bytes(block.vtx[0].vout[-2].scriptPubKey) == SIGNET_SLH_PLACEHOLDER:
+        block.vtx[0].vout[-2].scriptPubKey = signet_slh_script(bytes(7856))
+    commitment = bytes(block.vtx[0].vout[-1].scriptPubKey)[:WITNESS_COMMITMENT_SIZE]
+    block.vtx[0].vout[-1].scriptPubKey = commitment + CScriptOp.encode_op_pushdata(signet_pq_push(bytes(2420)))
+    block.hashMerkleRoot = block.calc_merkle_root()
+    psbt = module.miner.generate_psbt(block, env.challenge.hex())
+    processed = json.loads(module.cli_stdin("walletprocesspsbt", psbt))
+    decoded = module.miner.decode_challenge_psbt(processed["psbt"])
+    block = module.miner.get_block_from_psbt(decoded)
+    return finish(block, module.miner.get_solution_from_psbt(decoded), module.GRIND)
+
+
+def reject_own_landing(env, module, *, crash=False):
+    finish = module.miner.finish_block
+    with patch.object(module.miner, "finish_block", side_effect=lambda block, *_:
+                      bad_pq_landing(env, module, block, finish)):
+        if crash:
+            import signal
+            with patch.object(module, "remember_refused_landing", side_effect=lambda _: os.kill(os.getpid(), signal.SIGKILL)):
+                module.mine_block()
+        else:
+            check(module.mine_block()[2] == "bad-signet-pqblk", "real node refuses this producer's recorded landing")
 
 
 class M5Env(Env):
@@ -432,13 +714,13 @@ def verify_block(env, block, *, land=False, intent=False, following=None):
 
 
 def test_full_template(env):
-    """A real full GBT plus a queued zero-fee key change; assert fees and weight."""
+    """Full ordinary, intent and landing templates at both reservation sizes."""
     from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut
     # Split a mature OP_TRUE output, then spend the outputs with large witnesses.
     # Consensus accepts the scripts; sendrawtransaction's maxfeerate is disabled.
     split = CTransaction()
     split.vin = [CTxIn(COutPoint(env.funding.txid_int, 1))]
-    count = 440
+    count = 3000
     value = (env.funding.vout[1].nValue - 100000) // count
     # P2WSH OP_TRUE allows large witness padding that is dropped by OP_DROP.
     from test_framework.script import CScript, OP_DROP, OP_TRUE
@@ -446,47 +728,86 @@ def test_full_template(env):
     script = b"\x00\x20" + hashlib.sha256(witness_script).digest()
     split.vout = [CTxOut(value, script) for _ in range(count)]
     check(env.module().mine_block([split.serialize().hex()])[2] is None, "full-template funding split accepted")
-    from test_framework.messages import CTxInWitness
-    # Each witness remains within standard item and stack limits, while the
-    # private node explicitly permits nonstandard transactions for the fixture.
-    for i in range(count):
-        tx = CTransaction()
-        tx.vin = [CTxIn(COutPoint(split.txid_int, i))]
-        tx.vout = [CTxOut(value - 100000, b"\x51")]
-        tx.wit.vtxinwit = [CTxInWitness()]
-        tx.wit.vtxinwit[0].scriptWitness.stack = [bytes(400)] * 23 + [witness_script]
-        env.cli("sendrawtransaction", tx.serialize().hex(), "0")
+    next_output = 0
+    def padded_tx(weight):
+        nonlocal next_output
+        tx = full_template_tx(COutPoint(split.txid_int, next_output), value, witness_script, weight)
+        next_output += 1
+        return tx
+    def fill(reserved):
+        # Equal-weight bodies plus a precisely sized high-feerate filler leave
+        # only one WU unused. Leftovers from the preceding block are 9,000 WU.
+        for _ in range(440):
+            env.cli("sendrawtransaction", padded_tx(9000).serialize().hex(), "0")
+        filler = (4_000_000 - reserved - 1) % 9000
+        env.cli("sendrawtransaction", padded_tx(filler).serialize().hex(), "0")
+        before = json.loads(env.cli("getblocktemplate", '{"rules":["signet","segwit"]}'))
+        check(sum(t["weight"] for t in before["transactions"]) >= 3_947_000
+              and all(t["fee"] > 0 for t in before["transactions"]), f"{reserved}: full template has positive fees and at least 3,947,000 WU")
+        return before
+    def mine_full(before, *, intent=False, land=False, following=None, change=None, trim=False):
+        p = env.mine(1)
+        check(p.returncode == 0, f"full boundary block accepted: {p.stderr.decode()[-400:]}")
+        block = env.block()
+        check(block.get_weight() <= 4_000_000, "full signed block meets the weight limit")
+        included = {t.txid_hex for t in block.vtx}
+        removed_fees = sum(t["fee"] for t in before["transactions"] if t["txid"] not in included)
+        check(block.vtx[0].vout[0].nValue == before["coinbasevalue"] - removed_fees,
+              "full boundary coinbase subtracts every dropped fee")
+        if trim:
+            check(removed_fees > 0 and b"weight trim:" in p.stdout, "overweight candidate trims positive-fee transactions")
+        if change is not None:
+            check(change.txid_hex in included, "full block preserves the queued change")
+        verify_block(env, block, intent=intent, land=land, following=following)
     tx, effective = env.change(env.following, queued=True)
-    before = json.loads(env.cli("getblocktemplate", '{"rules":["signet","segwit"]}'))
-    check(sum(t["weight"] for t in before["transactions"]) > 3_900_000, "node supplied a full template")
-    p = env.mine(1)
-    check(p.returncode == 0 and b"weight trim:" in p.stdout, f"producer trims the real full template: {p.stderr.decode()[-400:]}")
-    block = env.block()
-    check(block.get_weight() <= 4_000_000 and any(t.txid_hex == tx.txid_hex for t in block.vtx), "full block retains queued change and meets weight")
-    included = {t.txid_hex for t in block.vtx}
-    removed_fees = sum(t["fee"] for t in before["transactions"] if t["txid"] not in included)
-    check(block.vtx[0].vout[0].nValue == before["coinbasevalue"] - removed_fees, "real coinbase subtracts every removed fee")
-    check(not os.path.exists(os.path.join(env.producer_state, "queue", "change.tx")), "accepted queue entry retired")
-    # Remove the large fixture transactions so later boundary tests stay small.
-    env.until(env.height() + 2)
-    check(not json.loads(env.cli("getrawmempool")), "full-template fixture mempool drained")
+    mine_full(fill(52000), change=tx, trim=True)
+    with open(os.path.join(env.producer_state, "archive", tx.txid_hex + ".json")) as f:
+        archived = json.load(f)
+    check(archived["raw"] == tx.serialize().hex() and archived["inclusion_block"] == env.cli("getbestblockhash")
+          and archived["inclusion_height"] == env.height(), "accepted change retains raw transaction and inclusion in the archive")
     env.install_new_key()
     env.approve()
-    env.until(effective - 1)
-    verify_block(env, env.block(), intent=True, following=env.following)
-    env.until(effective)
-    verify_block(env, env.block(), land=True, following=env.following)
+    env.until(effective - 2)
+    mine_full(fill(52000), intent=True, following=env.following)
+    mine_full(fill(52000), land=True, following=env.following)
     env.keys = env.following
     env.until(effective + 1)
     verify_block(env, env.block())
+    # The same boundary layouts with the old reservation exercise the final
+    # signed weight check, rather than a template artificially cleared first.
+    env.stop()
+    env.proc = None
+    with open(env.conf) as f:
+        config = f.read()
+    with open(env.conf, "w") as f:
+        f.write(config.replace("blockreservedweight=52000", "blockreservedweight=48000"))
+    env.start()
+    from test_framework.signet_keys import SignetKeySet
+    original = SignetKeySet(env.pq_pubkey, env.slh_pubkey)
+    target = env.following if env.keys == original else original
+    tx, effective = env.change(target, queued=True)
+    check(env.mine(1).returncode == 0, "comparison key change included")
+    env.approve()
+    env.until(effective - 2)
+    mine_full(fill(48000), intent=True, following=target, trim=True)
+    mine_full(fill(48000), land=True, following=target)
+    env.keys = target
+    env.until(effective + 2)
+    check(not json.loads(env.cli("getrawmempool")), "full-template fixture mempool drained after both reservations")
+    env.stop()
+    env.proc = None
+    with open(env.conf, "w") as f:
+        f.write(config)
+    env.start()
 
 
 def test_producer_boundary(env):
     """Fresh processes at E-2/E-1/E/E+1, denials, restarts and transient faults."""
-    # Rotate back toward the original key, which remains available in /pq.
+    # Both ML-DSA seeds remain available for alternating changes.
     from test_framework.signet_keys import SignetKeySet
-    target = SignetKeySet(env.pq_pubkey, env.slh_pubkey)
-    for case in ("allowlist", "missing", "missing-land", "timeout", "rejected", "restart", "manual"):
+    original = SignetKeySet(env.pq_pubkey, env.slh_pubkey)
+    target = env.following if env.keys == original else original
+    for case in ("allowlist", "missing", "missing-land", "timeout", "foreign", "rejected", "crash-refusal", "restart", "manual"):
         tx, effective = env.change(target)
         check(env.module().mine_block([tx.serialize().hex()])[2] is None, f"{case}: tight min_delay change included")
         env.until(effective - 2)
@@ -514,36 +835,34 @@ time.sleep(600)""")
             with patch.object(module, "SLH_SIGNER", sleeper):
                 check(raises(module.mine_block, "did not finish within"), "landing signer timeout exits without lapsing")
             check(not os.path.exists(module.MANUAL_LAPSE), "timeout leaves marker absent")
-        if case == "rejected":
+        if case == "foreign":
             module = env.module()
-            original = module.cli_stdin
-            def reject_once(method, *args, **kwargs):
-                if method != "submitblock":
-                    return original(method, *args, **kwargs)
-                # Corrupt ML-DSA after the producer's local check, then make a
-                # valid classical solution so the real node reaches its PQ check.
-                from test_framework.messages import CBlock, from_hex
-                from test_framework.signet_pq import WITNESS_COMMITMENT_SIZE, SIGNET_PQ_PUSH_SIZE
-                block = from_hex(CBlock(), args[0])
-                size = WITNESS_COMMITMENT_SIZE + 3 + SIGNET_PQ_PUSH_SIZE
-                script = bytes(block.vtx[0].vout[-1].scriptPubKey)[:size]
-                block.vtx[0].vout[-1].scriptPubKey = script[:-1] + bytes([script[-1] ^ 1])
-                block.hashMerkleRoot = block.calc_merkle_root()
-                psbt = module.miner.generate_psbt(block, env.challenge.hex())
-                processed = json.loads(original("walletprocesspsbt", psbt))
-                decoded = module.miner.decode_challenge_psbt(processed["psbt"])
-                block = module.miner.get_block_from_psbt(decoded)
-                block = module.miner.finish_block(block, module.miner.get_solution_from_psbt(decoded), module.GRIND)
-                return original("submitblock", block.serialize().hex(), wallet=False)
-            with patch.object(module, "cli_stdin", side_effect=reject_once):
-                check(module.mine_block()[2] == "bad-signet-pqblk", "real node landing refusal is persisted")
+            tmpl = module.cli_json("getblocktemplate", '{"rules":["signet","segwit"]}', wallet=False)
+            info = module.block_key_info()
+            block, _ = module.prepare_key_block(tmpl, module.reward_spk(), info, land=True)
+            # This construction uses no PQ secret, only the challenge wallet.
+            block = bad_pq_landing(env, module, block, module.miner.finish_block)
+            check(module.cli_stdin("submitblock", block.serialize().hex(), wallet=False) == "bad-signet-pqblk",
+                  "a third party's well-formed bad landing is invalid")
+            check(any(t["hash"] == block.hash_hex and t["status"] == "invalid"
+                      for t in module.cli_json("getchaintips", wallet=False)), "foreign invalid landing is visible at startup")
+        if case == "rejected":
+            reject_own_landing(env, env.module())
+        if case == "crash-refusal":
+            code = (f"import os, sys; from types import SimpleNamespace; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); "
+                    "from test_m4b_producer import load_ark0; from test_m5k_producer import reject_own_landing; "
+                    f"reject_own_landing(SimpleNamespace(challenge=bytes.fromhex({env.challenge.hex()!r})), load_ark0(dict(os.environ)), crash=True)")
+            p = subprocess.run([sys.executable, "-B", "-c", code], env=env.producer_env(),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            check(p.returncode == -9 and not os.path.exists(env.module().MANUAL_LAPSE),
+                  "SIGKILL after rejection leaves the attempt durable and the lapse marker absent")
         if case == "manual":
             with open(env.module().MANUAL_LAPSE, "w"):
                 pass
         if case == "restart":
             env.kill_producer()
         env.until(effective)
-        landed = case not in ("allowlist", "missing", "missing-land", "rejected", "manual")
+        landed = case not in ("allowlist", "missing", "missing-land", "rejected", "crash-refusal", "manual")
         verify_block(env, env.block(), land=landed, following=target if landed else None)
         if landed:
             env.keys, target = target, env.keys
@@ -557,16 +876,37 @@ time.sleep(600)""")
 
 
 def test_anchor_reorg(env):
-    tx, _ = env.change(env.keys)
-    check(env.module().mine_block([tx.serialize().hex()])[2] is None, "empty change spends the current anchor")
-    env.until(env.height() + 1)
-    verify_block(env, env.block())
-    tip = env.cli("getbestblockhash")
+    tx, _ = env.change(env.keys, queued=True)
+    check(env.mine(1).returncode == 0, "queued change spends the current anchor")
+    included = env.cli("getbestblockhash")
     height = env.height()
-    env.cli("invalidateblock", tip)
+    env.until(height + 1)
+    env.cli("invalidateblock", included)
+    check(env.height() == height - 1 and tx.txid_hex not in json.loads(env.cli("getrawmempool")),
+          "the change block itself is disconnected and mempool does not replay it")
     env.until(height)
+    check(any(t.txid_hex == tx.txid_hex for t in env.block().vtx)
+          and env.cli("getbestblockhash") != included, "producer replays the archived change in a new block")
     verify_block(env, env.block())
-    check(env.cli("getbestblockhash") != tip, "producer continues on the reorganized tip")
+    # A queued spend of the previous anchor is preserved on a temporary branch.
+    competing, _ = env.change(env.keys, queued=True)
+    path = os.path.join(env.producer_state, "queue", "change.tx")
+    with open(path) as f:
+        raw = f.read().strip()
+    module = env.module()
+    archived = os.path.join(module.KEY_CHANGE_ARCHIVE, competing.txid_hex + ".json")
+    # Mine another valid empty change first, while this queued file is hidden.
+    saved = os.path.join(os.path.dirname(path), ".saved-change.tx")
+    os.rename(path, saved)
+    alternate, _ = env.change(env.keys)
+    check(module.mine_block([alternate.serialize().hex()])[2] is None, "temporary branch advances the anchor")
+    temporary = env.cli("getbestblockhash")
+    os.rename(saved, path)
+    check(env.mine(1).returncode == 0 and os.path.exists(archived) and not os.path.exists(path),
+          "temporary branch archives the mismatched anchor spend")
+    env.cli("invalidateblock", temporary)
+    check(env.mine(1).returncode == 0 and any(t.serialize().hex() == raw for t in env.block().vtx),
+          "restored anchor requeues and mines the archived change")
 
 
 def main():
