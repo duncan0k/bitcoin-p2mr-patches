@@ -22,6 +22,23 @@ spec:
     requests:
       storage: 20Gi
 ---
+# Queue, landing approvals, lock and lapse marker survive producer restarts.
+# Mounted only by the producer deployment; uid/gid 10000 owns its private
+# state directory (0700), and files it creates are 0600.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ark0-producer-state
+  namespace: ark0
+  labels:
+    app.kubernetes.io/part-of: ark0
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

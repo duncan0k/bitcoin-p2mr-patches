@@ -1,7 +1,7 @@
 # The block producer.
 #
-# A Deployment rather than a StatefulSet: it keeps no state. Everything it
-# needs is the node A RPC endpoint, the credentials, and the coinbase
+# A Deployment rather than a StatefulSet: its operational configuration is
+# on a separate persistent volume. It needs node A RPC, credentials and the coinbase
 # destination. The signing key is not here; it is in node A's wallet, and the
 # producer asks node A to sign the signet solution through walletprocesspsbt.
 #
@@ -49,12 +49,23 @@ spec:
         fsGroup: 10000
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: producer-state
+          image: p2mr-miner
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-ec", "umask 077; mkdir -p /producer/state/queue; chmod 700 /producer/state /producer/state/queue"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - { name: producer-state, mountPath: /producer }
       containers:
         - name: miner
           image: p2mr-miner
           imagePullPolicy: IfNotPresent
           # The producer opens outbound RPC connections and writes two client
-          # configurations into its own emptyDir. Nothing else.
+          # configurations into its emptyDir and operational state into its PVC.
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -79,6 +90,15 @@ spec:
             - { name: ARK0_PQ_BLOCK_SEED_FILE, value: "/pq/seed" }
             - { name: ARK0_PQ_BLOCK_FROM, value: "18000" }
             - { name: ARK0_PQ_BLOCK_KEY_SHA256, value: "eee8548f51f25492de3ae430b7ce7ec549edfaa663b8f577f026ce0498fdd6ad" }
+            # M5-K: all non-hidden files in /pq are hex seeds. Add new seeds
+            # as additional Secret keys; keep the bootstrap seed for fallback.
+            - { name: ARK0_PQ_BLOCK_KEY_DIR, value: "/pq" }
+            - { name: ARK0_BLOCK_KEYS_REQUIRED, value: "1" }
+            - { name: ARK0_PRODUCER_STATE_DIR, value: "/producer/state" }
+            - { name: ARK0_KEY_CHANGE_QUEUE, value: "/producer/state/queue" }
+            - { name: ARK0_LANDING_ALLOWLIST, value: "/producer/state/landing-allowlist" }
+            - { name: ARK0_PRODUCER_LOCK, value: "/producer/state/producer.lock" }
+            - { name: ARK0_MANUAL_LAPSE_FILE, value: "/producer/state/manual-lapse" }
             # M4-B (doc/signet-slhblock.md), the SLH-DSA block signature next to
             # M2's. On Ark-0 from H4T, 55000, by the key whose SHA256 is
             # a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569,
@@ -87,7 +107,7 @@ spec:
             # them in at the roll of the producer image that carries those
             # constants, not before: ARK0_SLH_BLOCK_FROM at most 53080 (H4T -
             # 1,920; ark0.py checks it) and the key SHA256 above, which the
-            # nodes log at startup; blockreservedweight=48000 on node A
+            # nodes log at startup; blockreservedweight=52000 on node A for M5-K
             # (10-configmap.yaml) must already be live.
             #   - { name: ARK0_SLH_BLOCK_KEY_FILE, value: "/slh/key" }
             #   - { name: ARK0_SLH_BLOCK_FROM, value: "<53080 or lower>" }
@@ -101,11 +121,9 @@ spec:
             # The client configurations and ark0.py's evidence log are written
             # here at start-up. Nothing on it has to survive a restart.
             - { name: home, mountPath: /var/lib/ark0 }
+            - { name: producer-state, mountPath: /producer }
             - { name: credentials, mountPath: /secrets, readOnly: true }
             - { name: config, mountPath: /config, readOnly: true }
-            # Only so the wallet can be rebuilt without going back to the host;
-            # the loop never reads it.
-            - { name: signer, mountPath: /signer, readOnly: true }
             # The ML-DSA-44 block key's seed, read at every block from 18000 on.
             - { name: pq, mountPath: /pq, readOnly: true }
             # The SLH-DSA block key of M4-B: the 48 bytes SK.seed || SK.prf ||
@@ -115,6 +133,9 @@ spec:
       volumes:
         - name: home
           emptyDir: {}
+        - name: producer-state
+          persistentVolumeClaim:
+            claimName: ark0-producer-state
         - name: credentials
           secret:
             secretName: ark0-rpc
@@ -126,10 +147,6 @@ spec:
             name: ark0-conf
             items:
               - { key: reward_address.txt, path: reward_address.txt }
-        - name: signer
-          secret:
-            secretName: ark0-signer
-            defaultMode: 0440
         - name: pq
           secret:
             secretName: ark0-pq-signer
