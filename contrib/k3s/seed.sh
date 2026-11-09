@@ -17,7 +17,7 @@ set -euo pipefail
 ensure_workspace
 
 log "clearing the patch directories"
-in_shell rm -rf /work/patches/master /work/patches/m05 /work/patches/spacing /work/patches/m1 /work/patches/m2 /work/patches/m2a /work/patches/m2b /work/patches/m3 /work/patches/m4 /work/patches/m4r /work/patches/m4t /work/patches/m4b
+in_shell rm -rf /work/patches/master /work/patches/m05 /work/patches/spacing /work/patches/m1 /work/patches/m2 /work/patches/m2a /work/patches/m2b /work/patches/m3 /work/patches/m4 /work/patches/m4r /work/patches/m4t /work/patches/m4b /work/patches/m5w
 
 log "copying the consensus series (patches/) to /work/patches/master"
 push_dir "$REPO_ROOT/patches" /work/patches/master
@@ -109,13 +109,23 @@ else
     log "patches-m4b/ is absent on this branch, skipping the M4-B series"
 fi
 
+# Leaf version 0xe4 and its standing tripwire outputs, on m4b: its patches are
+# numbered from 0114 and apply only after the M4-B series.
+if [ -d "$REPO_ROOT/patches-m5w" ]; then
+    log "copying the leaf version 0xe4 series (patches-m5w/) to /work/patches/m5w"
+    push_dir "$REPO_ROOT/patches-m5w" /work/patches/m5w
+    push_file "$REPO_ROOT/SHA256SUMS-m5w" /work/patches/m5w
+else
+    log "patches-m5w/ is absent on this branch, skipping the leaf version 0xe4 series"
+fi
+
 log "copying the image build contexts"
 push_file "$HERE/Dockerfile.builder" /work/imgctx/builder
 push_file "$HERE/Dockerfile.node" /work/imgctx/node
 in_shell mkdir -p /work/imgctx/node/bin /work/img
 
 log "verifying the checksums on the volume"
-for set_name in master m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b; do
+for set_name in master m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b m5w; do
     if in_shell test -d "/work/patches/$set_name"; then
         # sha256sum's own exit status, on its own, with nothing downstream of
         # it. The previous version ended in `| tail -3`, so the pipeline

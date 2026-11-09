@@ -30,6 +30,8 @@
 #                          "master m05 spacing m1" = all three and the M1 series
 #                          "master m05 spacing m1 m2 m3 m4 m4r m4t m4b" = up to
 #                          M4-R, then M4-T and M4-B; m4b only right after m4t
+#                          ... "m4t m4b m5w" = and leaf version 0xe4; m5w only
+#                          right after m4b
 #   FRESH_CLONE            1 = delete and re-clone the source tree first
 #   APPLY_PATCHES          1 = reset to the tag and git am the series
 #                          0 = build whatever is already in the tree
@@ -117,8 +119,9 @@ df -h "$WORK" | tail -1
 # The set names, before the source tree is touched, any checksum checked or any
 # patch applied: each canonical, lower-case letters, digits and hyphens with no
 # slash and no dot, so that "./m4b" or "m4b/" cannot name the M4-B set past the
-# order check; and the M4-B series (from 0106), built on the M4-T series (0096 to
-# 0105), right after it.
+# order check; the M4-B series (from 0106), built on the M4-T series (0096 to
+# 0105), right after it; and the series of leaf version 0xe4 (from 0114), built
+# on the M4-B series, right after that.
 previous_set=""
 for set_name in $PATCH_SETS; do
     if ! [[ "$set_name" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
@@ -127,6 +130,10 @@ for set_name in $PATCH_SETS; do
     fi
     if [ "$set_name" = "m4b" ] && [ "$previous_set" != "m4t" ]; then
         echo "patch set m4b applies on top of m4t only: list m4t right before it" >&2
+        exit 1
+    fi
+    if [ "$set_name" = "m5w" ] && [ "$previous_set" != "m4b" ]; then
+        echo "patch set m5w applies on top of m4b only: list m4b right before it" >&2
         exit 1
     fi
     previous_set="$set_name"
