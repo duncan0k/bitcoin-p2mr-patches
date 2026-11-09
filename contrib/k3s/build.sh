@@ -49,6 +49,9 @@
 #   M4S_BITCOIND           absolute path of an M4-S bitcoind on the volume, the
 #                          late node of feature_p2mr_rescue.py; empty = the test
 #                          stands in for it with this build, the lane never open
+#   M4TB_BITCOIND          absolute path of an M4-T/M4-B release bitcoind on the
+#                          volume, the older build of the block key storage
+#                          tests; empty = those cases are skipped
 #
 set -euo pipefail
 
@@ -70,6 +73,7 @@ RUN_DEFAULT_FUNCTIONAL="${RUN_DEFAULT_FUNCTIONAL:-0}"
 FUNCTIONAL_JOBS="${FUNCTIONAL_JOBS:-16}"
 FUNCTIONAL_EXTRA_ARGS="${FUNCTIONAL_EXTRA_ARGS:-}"
 M4S_BITCOIND="${M4S_BITCOIND:-}"
+M4TB_BITCOIND="${M4TB_BITCOIND:-}"
 
 # A late node that cannot start would only fail its test, after the whole build.
 if [ -n "$M4S_BITCOIND" ]; then
@@ -77,6 +81,11 @@ if [ -n "$M4S_BITCOIND" ]; then
         || { echo "M4S_BITCOIND=$M4S_BITCOIND is not the absolute path of an executable file" >&2; exit 1; }
     # On its own, so that set -e stops the run when the file cannot be read.
     M4S_SHA256="$(sha256sum < "$M4S_BITCOIND" | cut -d' ' -f1)"
+fi
+if [ -n "$M4TB_BITCOIND" ]; then
+    [ "${M4TB_BITCOIND#/}" != "$M4TB_BITCOIND" ] && [ -f "$M4TB_BITCOIND" ] && [ -x "$M4TB_BITCOIND" ] \
+        || { echo "M4TB_BITCOIND=$M4TB_BITCOIND is not the absolute path of an executable file" >&2; exit 1; }
+    M4TB_SHA256="$(sha256sum < "$M4TB_BITCOIND" | cut -d' ' -f1)"
 fi
 
 SRC="$WORK/src"
@@ -105,6 +114,7 @@ RUN_START=$(date +%s)
   echo "patch sets  : $PATCH_SETS"
   echo "build jobs  : $BUILD_JOBS"
   [ -z "$M4S_BITCOIND" ] || echo "m4s bitcoind: $M4S_BITCOIND, sha256 $M4S_SHA256"
+  [ -z "$M4TB_BITCOIND" ] || echo "m4tb bitcoind: $M4TB_BITCOIND, sha256 $M4TB_SHA256"
   echo "toolchain   :"
   sed 's/^/              /' /opt/p2mr/toolchain.txt 2>/dev/null || true
   echo
