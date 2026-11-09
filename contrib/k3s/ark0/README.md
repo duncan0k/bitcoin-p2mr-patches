@@ -282,7 +282,9 @@ against a local node of the M4-B build and checks that and every gate.
    accepted changes and stale anchor spends are removed. Monitoring routes
    these log alerts separately.
 5. `/producer/state/landing-allowlist` (`ARK0_LANDING_ALLOWLIST`), mode 0600,
-   contains one approved `getblockkeyinfo.pending.record_sha256` per line;
+   contains one approved `getblockkeyinfo.pending.record_sha256` per line (the
+   SHA256 of the record's 2743-byte payload, so it can be worked out from the signed
+   key change before the change is mined);
    blank lines and `#` comments are allowed. Replace it atomically. Until the
    node's record fingerprint is approved and N is present and trial-signs,
    neither intent nor landing is authorized. Keep queue and approvals on the
