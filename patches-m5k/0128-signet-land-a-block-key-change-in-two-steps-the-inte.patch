@@ -1,7 +1,7 @@
-From fda223d9abb9a370ac41fc6a9634dabc52f3066e Mon Sep 17 00:00:00 2001
+From 1027b5ebe63a21afd20400f6adac5dc30ae390d6 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 06:38:42 -0700
-Subject: [PATCH 128/133] signet: land a block key change in two steps: the
+Subject: [PATCH 128/137] signet: land a block key change in two steps: the
  intent and landing bits, PQN1, keys from the headers
 
 A key change lands in two steps, each signed by the block producer
@@ -37,7 +37,7 @@ in this series puts to use:
  2 files changed, 167 insertions(+)
 
 diff --git a/src/signet_keys.cpp b/src/signet_keys.cpp
-index 7cda653..4a75993 100644
+index 276b2a6..56ca303 100644
 --- a/src/signet_keys.cpp
 +++ b/src/signet_keys.cpp
 @@ -4,6 +4,8 @@

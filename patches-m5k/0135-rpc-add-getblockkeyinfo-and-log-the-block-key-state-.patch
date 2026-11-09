@@ -1,0 +1,281 @@
+From 85c9c66b2a2619800d5a4b25fd8cb90c1f1ce2fb Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 09:53:39 -0700
+Subject: [PATCH 135/137] rpc: add getblockkeyinfo, and log the block key state
+ at startup
+
+getblockkeyinfo reports the parameters of the block key rules as the consensus code has them, the key anchor, the keys for the next block and what the next block may or must do about a key change, the pending change, whether the chain state was built under these rules, and the intent block the next downloads wait for. It uses the functions the consensus checks use. A node with these rules logs the same state at startup.
+---
+ src/CMakeLists.txt     |   1 +
+ src/init.cpp           |   3 +
+ src/rpc/blockchain.cpp |   2 +
+ src/rpc/blockkeys.cpp  | 175 +++++++++++++++++++++++++++++++++++++++++
+ src/rpc/blockkeys.h    |  15 ++++
+ src/rpc/client.cpp     |   1 +
+ 6 files changed, 197 insertions(+)
+ create mode 100644 src/rpc/blockkeys.cpp
+ create mode 100644 src/rpc/blockkeys.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index c77a725..31f87e2 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -254,6 +254,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
+   private_broadcast.cpp
+   rest.cpp
+   rpc/blockchain.cpp
++  rpc/blockkeys.cpp
+   rpc/external_signer.cpp
+   rpc/fees.cpp
+   rpc/mempool.cpp
+diff --git a/src/init.cpp b/src/init.cpp
+index ad9fe6c..a9c3887 100644
+--- a/src/init.cpp
++++ b/src/init.cpp
+@@ -2122,6 +2122,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
+             LogInfo("P2MR standing tripwire state at height %d: %s", tip.nHeight,
+                     DescribeP2MRStandingState(&tip, chainman.ActiveChainstate().CoinsTip(), chainman));
+         }
++        if (chainman.GetConsensus().signet_block_keys) {
++            LogInfo("Signet block key state at height %d: %s", tip.nHeight, chainman.ActiveChainstate().DescribeSignetKeyState());
++        }
+         chain_active_height = tip.nHeight;
+         best_block_time = tip.GetBlockTime();
+         if (tip_info) {
+diff --git a/src/rpc/blockchain.cpp b/src/rpc/blockchain.cpp
+index 38d9b9e..d28c0e7 100644
+--- a/src/rpc/blockchain.cpp
++++ b/src/rpc/blockchain.cpp
+@@ -4,6 +4,7 @@
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+ #include <rpc/blockchain.h>
++#include <rpc/blockkeys.h>
+ 
+ #include <blockfilter.h>
+ #include <chain.h>
+@@ -3702,6 +3703,7 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
+         {"blockchain", &getdifficulty},
+         {"blockchain", &getdeploymentinfo},
+         {"blockchain", &gettripwireinfo},
++        {"blockchain", &getblockkeyinfo},
+         {"blockchain", &gettxout},
+         {"blockchain", &gettxoutsetinfo},
+         {"blockchain", &pruneblockchain},
+diff --git a/src/rpc/blockkeys.cpp b/src/rpc/blockkeys.cpp
+new file mode 100644
+index 0000000..5115def
+--- /dev/null
++++ b/src/rpc/blockkeys.cpp
+@@ -0,0 +1,175 @@
++// Copyright (c) 2026 The Bitcoin Core developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <rpc/blockkeys.h>
++
++#include <consensus/params.h>
++#include <crypto/sha256.h>
++#include <node/blockstorage.h>
++#include <rpc/protocol.h>
++#include <rpc/server_util.h>
++#include <rpc/util.h>
++#include <signet_keys.h>
++#include <sync.h>
++#include <tinyformat.h>
++#include <txdb.h>
++#include <util/check.h>
++#include <util/strencodings.h>
++#include <validation.h>
++
++#include <univalue.h>
++
++#include <cstdint>
++#include <span>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace {
++std::string Fingerprint(std::span<const unsigned char> bytes)
++{
++    uint256 hash;
++    CSHA256().Write(bytes.data(), bytes.size()).Finalize(hash.data());
++    return HexStr(hash);
++}
++
++std::string Outpoint(const COutPoint& point) { return strprintf("%s:%u", point.hash.GetHex(), point.n); }
++
++UniValue Algorithm(const std::vector<unsigned char>& key, bool verbose)
++{
++    UniValue entry{UniValue::VOBJ}, keys{UniValue::VARR}, result{UniValue::VOBJ};
++    entry.pushKV("sha256", Fingerprint(key));
++    if (verbose) entry.pushKV("pubkey", HexStr(key));
++    keys.push_back(std::move(entry));
++    result.pushKV("k", 1);
++    result.pushKV("n", 1);
++    result.pushKV("keys", std::move(keys));
++    return result;
++}
++
++UniValue KeySet(const SignetKeySet& keys, bool verbose)
++{
++    UniValue result{UniValue::VOBJ};
++    result.pushKV("mldsa44", Algorithm(keys.mldsa44, verbose));
++    result.pushKV("slhdsa128s", Algorithm(keys.slhdsa128s, verbose));
++    return result;
++}
++} // namespace
++
++UniValue SignetBlockKeyParameters(const Consensus::Params& params)
++{
++    const auto& rule{*Assert(params.signet_block_keys)};
++    UniValue result{UniValue::VOBJ};
++    result.pushKV("height", rule.height);
++    result.pushKV("cold_key_sha256", Fingerprint(rule.cold_pubkey));
++    result.pushKV("anchor_script", HexStr(SignetKeyAnchorScript(rule.cold_pubkey)));
++    result.pushKV("initial_anchor", Outpoint(rule.anchor0));
++    result.pushKV("min_delay", rule.min_delay);
++    result.pushKV("max_delay", rule.max_delay);
++    result.pushKV("intent_bit", Consensus::SIGNET_KEY_INTENT_BIT);
++    result.pushKV("land_bit", Consensus::SIGNET_KEY_LAND_BIT);
++    return result;
++}
++
++RPCHelpMan getblockkeyinfo()
++{
++    return RPCHelpMan{
++        "getblockkeyinfo", "Returns the signet block key rules and the state for the next block.\n",
++        {{"verbose", RPCArg::Type::BOOL, RPCArg::Default{false}, "Include public keys"}},
++        RPCResult{RPCResult::Type::OBJ, "", "Block key state", {
++            {RPCResult::Type::NUM, "height", "The height from which the block key rules apply"},
++            {RPCResult::Type::STR_HEX, "cold_key_sha256", "SHA256 of the cold public key"},
++            {RPCResult::Type::STR_HEX, "anchor_script", "The key anchor script"},
++            {RPCResult::Type::STR, "initial_anchor", "The initial key anchor, as txid:vout"},
++            {RPCResult::Type::NUM, "min_delay", "Minimum key change delay in blocks"},
++            {RPCResult::Type::NUM, "max_delay", "Maximum key change delay in blocks"},
++            {RPCResult::Type::NUM, "intent_bit", "The version bit announcing a key change"},
++            {RPCResult::Type::NUM, "land_bit", "The version bit landing a key change"},
++            {RPCResult::Type::STR_HEX, "tip_hash", "The active chain tip at which the state is read"},
++            {RPCResult::Type::NUM, "tip_height", "The height of that tip"},
++            {RPCResult::Type::OBJ, "anchor", "The key anchor in the tip UTXO view", {
++                {RPCResult::Type::STR, "outpoint", "The key anchor, as txid:vout"},
++                {RPCResult::Type::STR, "state", "unspent or missing"},
++                {RPCResult::Type::ELISION, "created_height", "created_height: creation height, or null if missing"},
++                {RPCResult::Type::STR, "error", /*optional=*/true, "Explanation when the anchor or record is missing or invalid"},
++            }},
++            {RPCResult::Type::ELISION, "next_block", "next_block: null if the anchor is missing; otherwise {height, step, mldsa44, slhdsa128s}. "
++                "Each algorithm has {k, n, keys: [{sha256, pubkey (verbose only)}]}. step is null, intent (with announce), or land (with landing and fallback key sets)"},
++            {RPCResult::Type::ELISION, "pending", "pending: null, or {effective_height, intent, mldsa44, slhdsa128s, record_sha256}; intent is null until the announcement height, then true or false"},
++            {RPCResult::Type::OBJ, "migration", "Validation of the chainstate under the block key rules", {
++                {RPCResult::Type::BOOL, "validated", "Whether the chainstate has been validated from genesis"},
++            }},
++            {RPCResult::Type::ELISION, "blocked_on_intent", "blocked_on_intent: null, or {hash, height} of an unavailable intent on the best header branch"},
++        }},
++        RPCExamples{HelpExampleCli("getblockkeyinfo", "true") + HelpExampleRpc("getblockkeyinfo", "true")},
++        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
++            ChainstateManager& chainman{EnsureAnyChainman(request.context)};
++            const auto& params{chainman.GetConsensus()};
++            if (!params.signet_block_keys) throw JSONRPCError(RPC_MISC_ERROR, "The signet block key rules are not enabled on this network");
++            const bool verbose{self.Arg<bool>("verbose")};
++            LOCK(cs_main);
++            Chainstate& chainstate{chainman.ActiveChainstate()};
++            const CBlockIndex& tip{*CHECK_NONFATAL(chainstate.m_chain.Tip())};
++            UniValue result{SignetBlockKeyParameters(params)};
++            result.pushKV("tip_hash", tip.GetBlockHash().GetHex());
++            result.pushKV("tip_height", tip.nHeight);
++            COutPoint point;
++            const auto state{chainstate.SignetKeyStateAtTip(point)};
++            UniValue anchor{UniValue::VOBJ};
++            anchor.pushKV("outpoint", Outpoint(point));
++            anchor.pushKV("state", state ? "unspent" : "missing");
++            anchor.pushKV("created_height", state ? UniValue{state->height} : NullUniValue);
++            if (!state) anchor.pushKV("error", "Key anchor or its record is missing or invalid in the tip UTXO view");
++            result.pushKV("anchor", std::move(anchor));
++            UniValue next, pending;
++            if (state) {
++                next = KeySet(SignetKeysInForce(*state, tip.nHeight + 1, 0, &tip, params), verbose);
++                next.pushKV("height", tip.nHeight + 1);
++                next.pushKV("step", NullUniValue);
++                const auto& r{state->record};
++                if (r && r->current != r->next) {
++                    const int64_t e{r->effective_height};
++                    const CBlockIndex* intent{e - 1 <= tip.nHeight ? tip.GetAncestor(e - 1) : nullptr};
++                    if (tip.nHeight < e) {
++                        pending = KeySet(r->next, verbose);
++                        pending.pushKV("effective_height", r->effective_height);
++                        pending.pushKV("intent", intent ? UniValue{SignetKeyIntentBit(intent->nVersion)} : NullUniValue);
++                        pending.pushKV("record_sha256", Fingerprint(SignetKeyRecordScript(*r)));
++                    }
++                    if (tip.nHeight + 2 == e) {
++                        next.pushKV("step", "intent");
++                        next.pushKV("announce", KeySet(r->next, verbose));
++                    } else if (tip.nHeight + 1 == e && intent && SignetKeyIntentBit(intent->nVersion)) {
++                        next.pushKV("step", "land");
++                        next.pushKV("landing", KeySet(SignetKeysInForce(*state, tip.nHeight + 1,
++                            1 << Consensus::SIGNET_KEY_LAND_BIT, &tip, params), verbose));
++                        next.pushKV("fallback", KeySet(r->current, verbose));
++                    }
++                }
++            }
++            result.pushKV("next_block", std::move(next));
++            result.pushKV("pending", std::move(pending));
++            UniValue migration{UniValue::VOBJ};
++            migration.pushKV("validated", chainstate.CoinsDB().SignetKeysValidated().has_value());
++            result.pushKV("migration", std::move(migration));
++            UniValue blocked;
++            if (chainman.m_best_header && chainman.m_best_header->nHeight >= params.signet_block_keys->height) {
++                // The earliest unavailable dependency on the best header branch, without a wait set.
++                const CBlockIndex* candidate{chainman.m_best_header};
++                while (candidate && !chainstate.m_chain.Contains(candidate) &&
++                       !(candidate->nStatus & BLOCK_HAVE_DATA)) {
++                    const auto source{chainman.m_blockman.SignetKeySource(*candidate)};
++                    if (source.kind != SignetKeysSource::Kind::ANNOUNCED ||
++                        chainman.m_blockman.HaveSignetKeyIntent(source.intent->GetBlockHash()) ||
++                        (source.intent->nStatus & BLOCK_HAVE_DATA)) break;
++                    blocked = UniValue{UniValue::VOBJ};
++                    blocked.pushKV("hash", source.intent->GetBlockHash().GetHex());
++                    blocked.pushKV("height", source.intent->nHeight);
++                    candidate = source.intent;
++                }
++            }
++            result.pushKV("blocked_on_intent", std::move(blocked));
++            return result;
++        }};
++}
+diff --git a/src/rpc/blockkeys.h b/src/rpc/blockkeys.h
+new file mode 100644
+index 0000000..6c5111c
+--- /dev/null
++++ b/src/rpc/blockkeys.h
+@@ -0,0 +1,15 @@
++// Copyright (c) 2026 The Bitcoin Core developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#ifndef BITCOIN_RPC_BLOCKKEYS_H
++#define BITCOIN_RPC_BLOCKKEYS_H
++
++class RPCHelpMan;
++class UniValue;
++namespace Consensus { struct Params; }
++
++UniValue SignetBlockKeyParameters(const Consensus::Params& params);
++RPCHelpMan getblockkeyinfo();
++
++#endif // BITCOIN_RPC_BLOCKKEYS_H
+diff --git a/src/rpc/client.cpp b/src/rpc/client.cpp
+index 8422af1..789bada 100644
+--- a/src/rpc/client.cpp
++++ b/src/rpc/client.cpp
+@@ -60,6 +60,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
+     { "mockscheduler", 0, "delta_time" },
+     { "utxoupdatepsbt", 0, "psbt", ParamFormat::STRING },
+     { "utxoupdatepsbt", 1, "descriptors" },
++    { "getblockkeyinfo", 0, "verbose" },
+     { "generatetoaddress", 0, "nblocks" },
+     { "generatetoaddress", 2, "maxtries" },
+     { "generatetodescriptor", 0, "num_blocks" },
+-- 
+2.49.0.windows.1
+

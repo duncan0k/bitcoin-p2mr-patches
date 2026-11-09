@@ -1,0 +1,958 @@
+From 26d4b0fc2de338da9115cda979181834c3664469 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 09:53:39 -0700
+Subject: [PATCH 134/137] validation: check the block keys of a signet, and
+ rebuild a chain state not built under them
+
+From the height of the block key rules (doc/signet-blockkeys.md), a
+signet block is checked against the keys in force rather than against the
+fixed block keys:
+
+- CheckBlock keeps only the form of the two block signatures, of the
+  reference to the key anchor and of PQN1.
+- Before a block is stored, its keys follow from its ancestors: the
+  initial keys, or the set the intent block before the nearest landing
+  block announced. Both signatures are checked against them. A block
+  whose intent block has not arrived is dropped, not stored, until it
+  has; an intent block already on disk but not in the table is checked
+  and recorded first. A block that builds on the tip gets the full check
+  of TestBlockValidity.
+- ConnectBlock resolves the reference in the UTXO view it is given, checks
+  the intent and landing bits and the content of PQN1, the signatures
+  against the keys in force, and the key change rules for every
+  transaction. TestBlockValidity checks the signatures only when it
+  checks the proof of work, so that a block template without them can
+  be checked.
+- The intents are kept in a table on disk that does not change once
+  written, with a cache of the nearest landing block per header.
+- ConnectTip logs the key changes, their announcement, landing or lapse,
+  and the height the rules start at; -debug=validation logs the
+  reference of each block in the 1920 blocks before it.
+- Block templates never set the intent or landing bit.
+- The limit on repeated block requests starts at the height of these
+  rules when the chain has them.
+
+A chain state not built under these rules from the genesis block is not
+trusted: on the first start with them a node decides, before replaying
+blocks, whether to rebuild the chain state from the blocks on disk or,
+if pruned, to stop and ask for -reindex, and certifies the chain state
+only once it is built and the initial block download is over.
+---
+ src/net_processing.cpp    |   8 +-
+ src/node/blockstorage.cpp |  49 +++++++-
+ src/node/blockstorage.h   |  12 +-
+ src/node/chainstate.cpp   |  23 ++++
+ src/node/miner.cpp        |   3 +
+ src/signet.cpp            |  34 ++++-
+ src/signet.h              |   8 ++
+ src/signet_keys.cpp       |  25 ++++
+ src/signet_keys.h         |   3 +
+ src/txdb.cpp              |  40 ++++++
+ src/txdb.h                |  13 ++
+ src/validation.cpp        | 259 +++++++++++++++++++++++++++++++++++++-
+ src/validation.h          |  10 +-
+ 13 files changed, 470 insertions(+), 17 deletions(-)
+
+diff --git a/src/net_processing.cpp b/src/net_processing.cpp
+index d2d0643..3789636 100644
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -2356,11 +2356,9 @@ static_assert(node::RepeatBlockLimiter::SENT_BLOCKS_REMEMBERED == 2 * BLOCK_DOWN
+ 
+ int PeerManagerImpl::RepeatBlockLimitHeight() const
+ {
+-    // H5. Until the block key rules of M5-K, which this limit is for, bring their own activation
+-    // height, use that of leaf version 0xe4: H5 on the Ark-0 signet as well (ARK0_STANDING_HEIGHT),
+-    // given by -signetstanding on other signets and by -testactivationheight=p2mr_standing@<height>
+-    // on regtest (0 by default), and never reached on the other chains. Once those rules are in,
+-    // return their H5 here instead.
++    // Use the block key rules' height where configured. Other chains retain the standing rules'
++    // height, including regtest's -testactivationheight=p2mr_standing@<height>.
++    if (m_chainparams.GetConsensus().signet_block_keys) return m_chainparams.GetConsensus().signet_block_keys->height;
+     return m_chainparams.GetConsensus().DeploymentHeight(Consensus::DEPLOYMENT_P2MR_STANDING);
+ }
+ 
+diff --git a/src/node/blockstorage.cpp b/src/node/blockstorage.cpp
+index ab6d23e..d3e6670 100644
+--- a/src/node/blockstorage.cpp
++++ b/src/node/blockstorage.cpp
+@@ -60,6 +60,7 @@ static constexpr uint8_t DB_BLOCK_INDEX{'b'};
+ static constexpr uint8_t DB_FLAG{'F'};
+ static constexpr uint8_t DB_REINDEX_FLAG{'R'};
+ static constexpr uint8_t DB_LAST_BLOCK{'l'};
++static constexpr uint8_t DB_SIGNET_KEY_INTENT{'K'};
+ // Keys used in previous version that might still be found in the DB:
+ // BlockTreeDB::DB_TXINDEX_BLOCK{'T'};
+ // BlockTreeDB::DB_TXINDEX{'t'}
+@@ -89,7 +90,8 @@ bool BlockTreeDB::ReadLastBlockFile(int& nFile)
+     return Read(DB_LAST_BLOCK, nFile);
+ }
+ 
+-void BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo)
++void BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo,
++                                 const std::map<uint256, std::vector<unsigned char>>& intents)
+ {
+     CDBBatch batch(*this);
+     for (const auto& [file, info] : fileInfo) {
+@@ -99,9 +101,28 @@ void BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFi
+     for (const CBlockIndex* bi : blockinfo) {
+         batch.Write(std::make_pair(DB_BLOCK_INDEX, bi->GetBlockHash()), CDiskBlockIndex{bi});
+     }
++    for (const auto& [hash, keys] : intents) batch.Write(std::make_pair(DB_SIGNET_KEY_INTENT, hash), keys);
+     WriteBatch(batch, true);
+ }
+ 
++bool BlockTreeDB::ReadSignetKeyIntents(std::map<uint256, SignetKeySet>& intents)
++{
++    std::unique_ptr<CDBIterator> cursor{NewIterator()};
++    for (cursor->Seek(std::make_pair(DB_SIGNET_KEY_INTENT, uint256{})); cursor->Valid(); cursor->Next()) {
++        uint8_t prefix;
++        if (!cursor->GetKey(prefix)) return false;
++        if (prefix != DB_SIGNET_KEY_INTENT) break;
++        std::pair<uint8_t, uint256> key;
++        if (!cursor->GetKey(key)) return false;
++        std::vector<unsigned char> bytes;
++        if (!cursor->GetValue(bytes)) return false;
++        const auto keys{ParseSignetKeySet(bytes)};
++        if (!keys) return false;
++        intents.emplace(key.second, *keys);
++    }
++    return true;
++}
++
+ void BlockTreeDB::WriteFlag(const std::string& name, bool fValue)
+ {
+     Write(std::make_pair(DB_FLAG, name), fValue ? uint8_t{'1'} : uint8_t{'0'});
+@@ -422,6 +443,9 @@ CBlockIndex* BlockManager::InsertBlockIndex(const uint256& hash)
+ 
+ bool BlockManager::LoadBlockIndex(const std::optional<uint256>& snapshot_blockhash)
+ {
++    m_signet_landing_cache.clear();
++    m_signet_key_intents.clear();
++    if (!m_block_tree_db->ReadSignetKeyIntents(m_signet_key_intents)) return false;
+     if (!m_block_tree_db->LoadBlockIndexGuts(
+             GetConsensus(), [this](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main) { return this->InsertBlockIndex(hash); }, m_interrupt)) {
+         return false;
+@@ -523,7 +547,28 @@ void BlockManager::WriteBlockIndexDB()
+         m_dirty_blockindex.erase(it++);
+     }
+     int max_blockfile = WITH_LOCK(cs_LastBlockFile, return this->MaxBlockfileNum());
+-    m_block_tree_db->WriteBatchSync(vFiles, max_blockfile, vBlocks);
++    m_block_tree_db->WriteBatchSync(vFiles, max_blockfile, vBlocks, m_dirty_signet_key_intents);
++    m_dirty_signet_key_intents.clear();
++}
++
++void BlockManager::RecordSignetKeyIntent(const CBlockIndex& index, const SignetKeySet& keys)
++{
++    AssertLockHeld(::cs_main);
++    const auto [it, inserted]{m_signet_key_intents.emplace(index.GetBlockHash(), keys)};
++    assert(it->second == keys);
++    if (inserted) m_dirty_signet_key_intents.emplace(index.GetBlockHash(), SerializeSignetKeySet(keys));
++}
++
++SignetKeysSource BlockManager::SignetKeySource(const CBlockIndex& index)
++{
++    AssertLockHeld(::cs_main);
++    return GetSignetKeysSource(index, Assert(GetConsensus().signet_block_keys)->height, &m_signet_landing_cache);
++}
++
++bool BlockManager::HaveSignetKeyIntent(const uint256& hash) const
++{
++    AssertLockHeld(::cs_main);
++    return m_signet_key_intents.contains(hash);
+ }
+ 
+ bool BlockManager::LoadBlockIndexDB(const std::optional<uint256>& snapshot_blockhash)
+diff --git a/src/node/blockstorage.h b/src/node/blockstorage.h
+index 4fefa86..39ecec5 100644
+--- a/src/node/blockstorage.h
++++ b/src/node/blockstorage.h
+@@ -15,6 +15,7 @@
+ #include <kernel/messagestartchars.h>
+ #include <primitives/block.h>
+ #include <serialize.h>
++#include <signet_keys.h>
+ #include <streams.h>
+ #include <sync.h>
+ #include <uint256.h>
+@@ -99,7 +100,9 @@ class BlockTreeDB : public CDBWrapper
+ {
+ public:
+     using CDBWrapper::CDBWrapper;
+-    void WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo);
++    void WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo,
++                        const std::map<uint256, std::vector<unsigned char>>& intents = {});
++    bool ReadSignetKeyIntents(std::map<uint256, SignetKeySet>& intents);
+     bool ReadBlockFileInfo(int nFile, CBlockFileInfo& info);
+     bool ReadLastBlockFile(int& nFile);
+     void WriteReindexing(bool fReindexing);
+@@ -308,12 +311,19 @@ protected:
+ 
+     /** Dirty block index entries. */
+     std::set<CBlockIndex*> m_dirty_blockindex;
++    //! Immutable announcements, persisted with the block index before pruning block files.
++    std::map<uint256, SignetKeySet> m_signet_key_intents GUARDED_BY(::cs_main);
++    std::map<uint256, std::vector<unsigned char>> m_dirty_signet_key_intents GUARDED_BY(::cs_main);
++    SignetLandingCache m_signet_landing_cache GUARDED_BY(::cs_main);
++    void RecordSignetKeyIntent(const CBlockIndex& index, const SignetKeySet& keys) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+ 
+     /** Dirty block file entries. */
+     std::set<int> m_dirty_fileinfo;
+ 
+ public:
+     using Options = kernel::BlockManagerOpts;
++    SignetKeysSource SignetKeySource(const CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
++    bool HaveSignetKeyIntent(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+     using ReadRawBlockResult = util::Expected<std::vector<std::byte>, ReadRawError>;
+ 
+     explicit BlockManager(const util::SignalInterrupt& interrupt, Options opts);
+diff --git a/src/node/chainstate.cpp b/src/node/chainstate.cpp
+index 69b7115..a551aaa 100644
+--- a/src/node/chainstate.cpp
++++ b/src/node/chainstate.cpp
+@@ -108,6 +108,8 @@ static ChainstateLoadResult CompleteChainstateInitialization(
+     for (const auto& chainstate : chainman.m_chainstates) {
+         LogInfo("Initializing chainstate %s", chainstate->ToString());
+ 
++        const bool fresh{options.wipe_chainstate_db || options.coins_db_in_memory || !fs::exists(chainstate->StoragePath())};
++
+         try {
+             chainstate->InitCoinsDB(
+                 /*cache_size_bytes=*/chainman.m_total_coinsdb_cache * init_cache_fraction,
+@@ -130,6 +132,27 @@ static ChainstateLoadResult CompleteChainstateInitialization(
+                                                                      "rebuild the chainstate database.")};
+         }
+ 
++        if (chainman.GetConsensus().signet_block_keys) {
++            const auto migration{chainstate->CoinsDB().SignetKeyMigrationState(fresh, chainman.m_blockman.m_have_pruned)};
++            if (migration == SignetKeyMigration::REINDEX) {
++                LogInfo("Signet block keys: this chain state was not built under the M5-K rules from the genesis block, and this pruned node no longer has all the blocks; restart with -reindex");
++                return {ChainstateLoadStatus::FAILURE, Untranslated("Signet block key validation requires all blocks; restart with -reindex")};
++            }
++            if (migration == SignetKeyMigration::REBUILD) {
++                LogInfo("Signet block keys: this chain state was not built under the M5-K rules from the genesis block; rebuilding it from the blocks on disk, as -reindex-chainstate does");
++                try {
++                    chainstate->InitCoinsDB(chainman.m_total_coinsdb_cache * init_cache_fraction,
++                                            options.coins_db_in_memory, /*should_wipe=*/true);
++                } catch (dbwrapper_error& err) {
++                    LogError("%s\n", err.what());
++                    return {ChainstateLoadStatus::FAILURE, _("Error opening coins database")};
++                }
++                if (options.coins_error_cb) chainstate->CoinsErrorCatcher().AddReadErrCallback(options.coins_error_cb);
++            }
++            chainstate->m_signet_keys_from_genesis = migration != SignetKeyMigration::TRUSTED;
++            chainstate->CoinsDB().EnableSignetKeyWrites();
++        }
++
+         // ReplayBlocks is a no-op if we cleared the coinsviewdb with -reindex or -reindex-chainstate
+         if (!chainstate->ReplayBlocks()) {
+             return {ChainstateLoadStatus::FAILURE, _("Unable to replay blocks. You will need to rebuild the database using -reindex-chainstate.")};
+diff --git a/src/node/miner.cpp b/src/node/miner.cpp
+index 7ea8d10..cad57dd 100644
+--- a/src/node/miner.cpp
++++ b/src/node/miner.cpp
+@@ -138,6 +138,9 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock()
+     nHeight = pindexPrev->nHeight + 1;
+ 
+     pblock->nVersion = m_chainstate.m_chainman.m_versionbitscache.ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
++    if (chainparams.GetConsensus().signet_block_keys) {
++        pblock->nVersion &= ~((1 << Consensus::SIGNET_KEY_INTENT_BIT) | (1 << Consensus::SIGNET_KEY_LAND_BIT));
++    }
+     // -regtest only: allow overriding block.nVersion with
+     // -blockversion=N to test forking scenarios
+     if (chainparams.MineBlocksOnDemand()) {
+diff --git a/src/signet.cpp b/src/signet.cpp
+index c445a58..9c8f85a 100644
+--- a/src/signet.cpp
++++ b/src/signet.cpp
+@@ -3,6 +3,7 @@
+ // file COPYING or http://www.opensource.org/licenses/mit-license.php.
+ 
+ #include <signet.h>
++#include <signet_keys.h>
+ 
+ #include <consensus/merkle.h>
+ #include <consensus/params.h>
+@@ -198,7 +199,7 @@ std::optional<uint256> SignetPQBlockMessage(const CBlock& block, std::span<const
+  * The height a block's coinbase starts with (BIP34), if it starts with it in exactly the form
+  * BIP34 requires: the bytes of CScript() << height.
+  */
+-static std::optional<int> CoinbaseHeight(const CBlock& block)
++std::optional<int> SignetCoinbaseHeight(const CBlock& block)
+ {
+     if (block.vtx.empty() || block.vtx[0]->vin.empty()) return std::nullopt;
+     const CScript& script_sig{block.vtx[0]->vin[0].scriptSig};
+@@ -259,7 +260,7 @@ bool CheckSignetPQBlock(const CBlock& block, const Consensus::Params& consensusP
+ 
+     // A height that cannot be read counts as reached: such a block also breaks BIP34, which
+     // ContextualCheckBlock enforces, so this can only reject blocks that are invalid anyway.
+-    const std::optional<int> height{CoinbaseHeight(block)};
++    const std::optional<int> height{SignetCoinbaseHeight(block)};
+     const bool enforced{!height || *height >= rule->height};
+     // Below the height nothing is rejected, and the block is only looked at to log whether it
+     // would pass, so that the signatures can be checked before they are enforced.
+@@ -389,7 +390,7 @@ bool CheckSignetSLHBlock(const CBlock& block, const Consensus::Params& consensus
+ 
+     // As for the ML-DSA-44 block signature: the height the coinbase commits to (BIP34), and a
+     // height that cannot be read counts as reached.
+-    const std::optional<int> height{CoinbaseHeight(block)};
++    const std::optional<int> height{SignetCoinbaseHeight(block)};
+     const bool enforced{!height || *height >= rule->height};
+     // Below the height nothing is rejected, and the block is only looked at to log whether it
+     // would pass, so that the signatures can be checked before they are enforced.
+@@ -420,3 +421,30 @@ bool CheckSignetSLHBlock(const CBlock& block, const Consensus::Params& consensus
+     }
+     return true;
+ }
++
++std::optional<std::vector<unsigned char>> SignetPQBlockSignature(const CBlock& block)
++{
++    const int c{GetWitnessCommitmentIndex(block)};
++    return c == NO_WITNESS_COMMITMENT ? std::nullopt : PQBlockSignature(block.vtx[0]->vout[c].scriptPubKey);
++}
++
++bool CheckSignetBlockKeySignatures(const CBlock& block, const Consensus::Params& params,
++                                   const SignetKeySet& keys, std::string& reason)
++{
++    const auto pq{SignetPQBlockSignature(block)};
++    const auto pq_msg{SignetPQBlockMessage(block, params.signet_challenge)};
++    if (!pq || !pq_msg || keys.mldsa44.size() != MLDSA44_PUBKEY_SIZE ||
++        !MLDSA44Verify(std::span<const unsigned char, MLDSA44_PUBKEY_SIZE>{keys.mldsa44.data(), MLDSA44_PUBKEY_SIZE},
++                       MakeUCharSpan(*pq_msg), MakeUCharSpan(SIGNET_PQ_CONTEXT),
++                       std::span<const unsigned char, MLDSA44_SIGNATURE_SIZE>{pq->data(), MLDSA44_SIGNATURE_SIZE})) {
++        reason = "bad-signet-pqblk";
++        return false;
++    }
++    const auto slh{SignetSLHBlockSignature(block)};
++    const auto slh_msg{SignetSLHBlockMessage(block, params.signet_challenge)};
++    if (!slh || !slh_msg || !SLHDSA128SVerify(keys.slhdsa128s, MakeUCharSpan(*slh_msg), MakeUCharSpan(SIGNET_SLH_CONTEXT), *slh)) {
++        reason = "bad-signet-slhblk";
++        return false;
++    }
++    return true;
++}
+diff --git a/src/signet.h b/src/signet.h
+index 042d294..d83db33 100644
+--- a/src/signet.h
++++ b/src/signet.h
+@@ -14,8 +14,11 @@
+ #include <cstdint>
+ #include <optional>
+ #include <span>
++#include <string>
++#include <vector>
+ 
+ class CScript;
++struct SignetKeySet;
+ namespace Consensus {
+ struct Params;
+ } // namespace Consensus
+@@ -24,6 +27,11 @@ struct Params;
+  * Extract signature and check whether a block has a valid solution
+  */
+ bool CheckSignetBlockSolution(const CBlock& block, const Consensus::Params& consensusParams);
++std::optional<int> SignetCoinbaseHeight(const CBlock& block);
++std::optional<std::vector<unsigned char>> SignetPQBlockSignature(const CBlock& block);
++/** Verify both signatures with the supplied keys, ML-DSA first. */
++bool CheckSignetBlockKeySignatures(const CBlock& block, const Consensus::Params& params,
++                                   const SignetKeySet& keys, std::string& reason);
+ 
+ /** Header of the witness commitment push that carries a signet's ML-DSA-44 block signature
+  *  (doc/signet-pqblock.md): "PQB1". */
+diff --git a/src/signet_keys.cpp b/src/signet_keys.cpp
+index dac6a5d..9b676b1 100644
+--- a/src/signet_keys.cpp
++++ b/src/signet_keys.cpp
+@@ -319,6 +319,31 @@ SignetKeySet SignetKeysInForce(const SignetKeyAnchorState& state, int height, in
+     return SignetKeysLanded(*state.record, height, version, pindexPrev) ? state.record->next : state.record->current;
+ }
+ 
++bool CheckSignetKeyBits(const CBlock& block, const CBlockIndex& index, const SignetKeyAnchorState& anchor,
++                        const Consensus::Params& params, std::string& reason, std::string& debug)
++{
++    if (!params.signet_block_keys || index.nHeight < params.signet_block_keys->height) return true;
++    const bool intent{SignetKeyIntentBit(block.nVersion)}, land{SignetKeyLandBit(block.nVersion)};
++    const auto& record{anchor.record};
++    const bool can_land{record && record->current != record->next};
++    const bool change{intent && std::ranges::any_of(block.vtx, [&](const CTransactionRef& tx) {
++        return !tx->IsCoinBase() && std::ranges::any_of(tx->vin, [&](const CTxIn& in) { return in.prevout == anchor.anchor; });
++    })};
++    if ((intent && (!can_land || int64_t{index.nHeight} + 1 != record->effective_height || change)) ||
++        (land && (!can_land || index.nHeight != int64_t{record->effective_height} ||
++                  !index.pprev || !SignetKeyIntentBit(index.pprev->nVersion)))) {
++        reason = "bad-signet-keyland";
++        debug = "key intent or landing bit outside its allowed block";
++        return false;
++    }
++    if (!CheckSignetKeyNextForm(block) || (intent && SignetKeyNext(block) != std::optional<SignetKeySet>{record->next})) {
++        reason = "bad-signet-keynext";
++        debug = "key announcement does not match the anchor record";
++        return false;
++    }
++    return true;
++}
++
+ //! The number of witness elements of a spend of the cold key leaf: sixteen signature chunks, the leaf
+ //! and the control block; and the size of the last chunk with SIGHASH_DEFAULT, which adds no byte.
+ static constexpr size_t KEY_CHANGE_WITNESS_SIZE{18};
+diff --git a/src/signet_keys.h b/src/signet_keys.h
+index a84cb50..53456c0 100644
+--- a/src/signet_keys.h
++++ b/src/signet_keys.h
+@@ -222,6 +222,9 @@ std::optional<SignetKeyAnchorState> GetSignetKeyAnchorState(const CCoinsView& vi
+  *  reference resolved to `state` (InForce): the initial key set for the initial key anchor; else N once
+  *  the record's change has landed for this block (SignetKeysLanded), P before. */
+ SignetKeySet SignetKeysInForce(const SignetKeyAnchorState& state, int height, int32_t version, const CBlockIndex* pindexPrev, const Consensus::Params& params);
++/** Rules L-1, L-2 and L-1N, independent of signature checking. */
++bool CheckSignetKeyBits(const CBlock& block, const CBlockIndex& index, const SignetKeyAnchorState& anchor,
++                        const Consensus::Params& params, std::string& reason, std::string& debug);
+ 
+ /**
+  * Rules K-1 to K-7 for `tx`, a transaction of a block at `height`, at or above the rules height, before
+diff --git a/src/txdb.cpp b/src/txdb.cpp
+index 9f522fb..2aff8a0 100644
+--- a/src/txdb.cpp
++++ b/src/txdb.cpp
+@@ -27,12 +27,43 @@
+ static constexpr uint8_t DB_COIN{'C'};
+ static constexpr uint8_t DB_BEST_BLOCK{'B'};
+ static constexpr uint8_t DB_HEAD_BLOCKS{'H'};
++static const std::string M5K_VALIDATED{"M5K_VALIDATED"};
++static const std::string M5K_LAST{"M5K_LAST"};
++static const std::string M5K_FLUSHING{"M5K_FLUSHING"};
+ // Keys used in previous version that might still be found in the DB:
+ static constexpr uint8_t DB_COINS{'c'};
+ 
+ // Threshold for warning when writing this many dirty cache entries to disk.
+ static constexpr size_t WARN_FLUSH_COINS_COUNT{10'000'000};
+ 
++SignetKeyMigration GetSignetKeyMigration(bool fresh, bool validated, const uint256& best,
++                                       const std::vector<uint256>& heads, const uint256& last,
++                                       const uint256& flushing, bool pruned)
++{
++    if (fresh && heads.empty()) return SignetKeyMigration::EMPTY;
++    if (fresh) return pruned ? SignetKeyMigration::REINDEX : SignetKeyMigration::REBUILD;
++    if (validated && ((heads.empty() && !best.IsNull() && best == last) ||
++                      (heads.size() == 2 && !flushing.IsNull() && flushing == heads[0]))) {
++        return SignetKeyMigration::TRUSTED;
++    }
++    return pruned ? SignetKeyMigration::REINDEX : SignetKeyMigration::REBUILD;
++}
++
++std::optional<uint256> CCoinsViewDB::SignetKeysValidated() const
++{
++    uint256 since;
++    if (!m_db->Read(M5K_VALIDATED, since)) return std::nullopt;
++    return since;
++}
++
++SignetKeyMigration CCoinsViewDB::SignetKeyMigrationState(bool fresh, bool pruned) const
++{
++    uint256 last, flushing;
++    m_db->Read(M5K_LAST, last);
++    m_db->Read(M5K_FLUSHING, flushing);
++    return GetSignetKeyMigration(fresh, SignetKeysValidated().has_value(), GetBestBlock(), GetHeadBlocks(), last, flushing, pruned);
++}
++
+ bool CCoinsViewDB::NeedsUpgrade()
+ {
+     std::unique_ptr<CDBIterator> cursor{m_db->NewIterator()};
+@@ -142,6 +173,7 @@ void CCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& hashB
+     // interrupting after partial writes from multiple independent reorgs.
+     batch.Erase(DB_BEST_BLOCK);
+     batch.Write(DB_HEAD_BLOCKS, Vector(hashBlock, old_tip));
++    if (m_signet_key_writes) batch.Write(M5K_FLUSHING, hashBlock);
+ 
+     for (auto it{cursor.Begin()}; it != cursor.End();) {
+         if (it->second.IsDirty()) {
+@@ -172,9 +204,17 @@ void CCoinsViewDB::BatchWrite(CoinsViewCacheCursor& cursor, const uint256& hashB
+     // In the last batch, mark the database as consistent with hashBlock again.
+     batch.Erase(DB_HEAD_BLOCKS);
+     batch.Write(DB_BEST_BLOCK, hashBlock);
++    const bool certify{m_signet_key_writes && m_certify_signet_keys && !SignetKeysValidated()};
++    if (m_signet_key_writes) {
++        batch.Write(M5K_LAST, hashBlock);
++        batch.Erase(M5K_FLUSHING);
++        if (certify) batch.Write(M5K_VALIDATED, hashBlock);
++    }
+ 
+     LogDebug(BCLog::COINDB, "Writing final batch of %.2f MiB\n", batch.ApproximateSize() * (1.0 / 1048576.0));
+     m_db->WriteBatch(batch);
++    if (certify) LogInfo("Signet block keys: the chain state is now built under the M5-K rules from the genesis block");
++    m_certify_signet_keys = false;
+     LogDebug(BCLog::COINDB, "Committed %u changed transaction outputs (out of %u) to coin database...", (unsigned int)dirty_count, (unsigned int)count);
+ }
+ 
+diff --git a/src/txdb.h b/src/txdb.h
+index 4164590..1c6c42d 100644
+--- a/src/txdb.h
++++ b/src/txdb.h
+@@ -24,6 +24,13 @@
+ class COutPoint;
+ class uint256;
+ 
++enum class SignetKeyMigration { EMPTY, TRUSTED, REBUILD, REINDEX };
++
++/** Decide before replay or any write, including the interrupted-flush case with no best block. */
++SignetKeyMigration GetSignetKeyMigration(bool fresh, bool validated, const uint256& best,
++                                       const std::vector<uint256>& heads, const uint256& last,
++                                       const uint256& flushing, bool pruned);
++
+ //! User-controlled performance and debug options.
+ struct CoinsViewOptions {
+     //! Maximum database write batch size in bytes.
+@@ -42,6 +49,8 @@ protected:
+     Mutex m_db_mutex;
+     std::unique_ptr<CDBWrapper> m_db;
+     std::shared_future<void> m_compaction;
++    bool m_signet_key_writes{false};
++    bool m_certify_signet_keys{false};
+ public:
+     explicit CCoinsViewDB(DBParams db_params, CoinsViewOptions options);
+     ~CCoinsViewDB() override;
+@@ -55,6 +64,10 @@ public:
+ 
+     //! Whether an unsupported database format is used.
+     bool NeedsUpgrade();
++    SignetKeyMigration SignetKeyMigrationState(bool fresh, bool pruned) const;
++    std::optional<uint256> SignetKeysValidated() const;
++    void EnableSignetKeyWrites() { m_signet_key_writes = true; }
++    void CertifySignetKeysOnFlush() { m_certify_signet_keys = true; }
+     size_t EstimateSize() const override;
+ 
+     //! Dynamically alter the underlying leveldb cache size.
+diff --git a/src/validation.cpp b/src/validation.cpp
+index 8148723..015d4da 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -18,6 +18,7 @@
+ #include <consensus/tx_verify.h>
+ #include <consensus/validation.h>
+ #include <cuckoocache.h>
++#include <crypto/sha256.h>
+ #include <flatfile.h>
+ #include <hash.h>
+ #include <kernel/chainparams.h>
+@@ -44,6 +45,7 @@
+ #include <script/script.h>
+ #include <script/sigcache.h>
+ #include <signet.h>
++#include <signet_keys.h>
+ #include <tinyformat.h>
+ #include <txdb.h>
+ #include <txmempool.h>
+@@ -2191,6 +2193,7 @@ void Chainstate::InitCoinsDB(
+     bool in_memory,
+     bool should_wipe)
+ {
++    m_coins_views.reset();
+     m_coins_views = std::make_unique<CoinsViews>(
+         DBParams{
+             .path = StoragePath(),
+@@ -2212,6 +2215,47 @@ void Chainstate::InitCoinsCache(size_t cache_size_bytes)
+     m_coins_views->InitCache();
+ }
+ 
++std::optional<SignetKeyAnchorState> Chainstate::SignetKeyStateAtTip(COutPoint& anchor)
++{
++    AssertLockHeld(cs_main);
++    const auto& params{m_chainman.GetConsensus()};
++    anchor = Assert(params.signet_block_keys)->anchor0;
++    if (m_chain.Height() >= params.signet_block_keys->height) {
++        CBlock block;
++        if (!m_blockman.ReadBlock(block, *Assert(m_chain.Tip()))) return std::nullopt;
++        const auto ref{SignetKeyRef(block)};
++        if (!ref) return std::nullopt;
++        anchor = *ref;
++        for (const auto& tx : block.vtx) {
++            if (!tx->IsCoinBase() && tx->vin.size() == 1 && tx->vin[0].prevout == *ref) {
++                anchor = COutPoint{tx->GetHash(), 0};
++                break;
++            }
++        }
++    }
++    return GetSignetKeyAnchorState(CoinsTip(), anchor, params);
++}
++
++std::string Chainstate::DescribeSignetKeyState()
++{
++    AssertLockHeld(cs_main);
++    COutPoint anchor;
++    const auto state{SignetKeyStateAtTip(anchor)};
++    if (!state) return strprintf("anchor %s:%u missing or invalid", anchor.hash.ToString(), anchor.n);
++    const auto digest{[](const auto& key) {
++        uint256 hash;
++        CSHA256().Write(key.data(), key.size()).Finalize(hash.data());
++        return HexStr(hash);
++    }};
++    const auto keys{SignetKeysInForce(*state, m_chain.Height() + 1, 0, m_chain.Tip(), m_chainman.GetConsensus())};
++    const auto pending{state->record && state->record->current != state->record->next &&
++                       int64_t{m_chain.Height()} < state->record->effective_height
++        ? strprintf("landing at height %u, ML-DSA-44 key SHA256 %s, SLH-DSA key SHA256 %s", state->record->effective_height,
++                    digest(state->record->next.mldsa44), digest(state->record->next.slhdsa128s)) : std::string{"none"}};
++    return strprintf("anchor %s:%u unspent; for the next block ML-DSA-44 key SHA256 %s, SLH-DSA key SHA256 %s; pending: %s",
++                     anchor.hash.ToString(), anchor.n, digest(keys.mldsa44), digest(keys.slhdsa128s), pending);
++}
++
+ // Lock-free: depends on `m_cached_is_ibd`, which is latched by `UpdateIBDStatus()`.
+ bool ChainstateManager::IsInitialBlockDownload() const noexcept
+ {
+@@ -2730,7 +2774,7 @@ std::string DescribeP2MRStandingState(const CBlockIndex* pindex, const CCoinsVie
+  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
+  *  can fail if those validity checks fail (among other reasons). */
+ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
+-                               CCoinsViewCache& view, bool fJustCheck)
++                               CCoinsViewCache& view, bool fJustCheck, bool check_block_keys)
+ {
+     AssertLockHeld(cs_main);
+     assert(pindex);
+@@ -2943,6 +2987,32 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state,
+     }
+ 
+     const auto time_2{SteadyClock::now()};
++    const auto& key_params{params.GetConsensus()};
++    const bool key_rules{key_params.signet_block_keys && pindex->nHeight >= key_params.signet_block_keys->height};
++    std::optional<SignetKeyAnchorState> key_anchor;
++    SignetKeySet keys_in_force;
++    bool key_change_seen{false};
++    if (key_rules) {
++        const auto ref{SignetKeyRef(block)};
++        if (ref) {
++            key_anchor = GetSignetKeyAnchorState(view, *ref, key_params);
++            if (!key_anchor) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyref");
++            std::string reason, debug;
++            if (!CheckSignetKeyBits(block, *pindex, *key_anchor, key_params, reason, debug)) {
++                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reason, debug);
++            }
++            keys_in_force = SignetKeysInForce(*key_anchor, pindex->nHeight, block.nVersion, pindex->pprev, key_params);
++            if (check_block_keys && !CheckSignetBlockKeySignatures(block, key_params, keys_in_force, reason)) {
++                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reason);
++            }
++        } else {
++            if (!fJustCheck || check_block_keys) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyref");
++            if (SignetKeyIntentBit(block.nVersion) || SignetKeyLandBit(block.nVersion)) {
++                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyland");
++            }
++            if (!CheckSignetKeyNextForm(block)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keynext");
++        }
++    }
+     m_chainman.time_forks += time_2 - time_1;
+     LogDebug(BCLog::BENCH, "    - Fork checks: %.2fms [%.2fs (%.2fms/blk)]\n",
+              Ticks<MillisecondsDouble>(time_2 - time_1),
+@@ -3018,6 +3088,19 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state,
+             }
+         }
+ 
++        if (key_rules) {
++            std::string reason, debug;
++            if (!CheckSignetKeyChange(tx, view, pindex->nHeight, key_anchor ? &*key_anchor : nullptr,
++                                      keys_in_force, key_params, key_change_seen, reason, debug)) {
++                state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reason, debug);
++                break;
++            }
++            if (key_change_seen && SignetKeyIntentBit(block.nVersion)) {
++                state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyland", "key change in an intent block");
++                break;
++            }
++        }
++
+         // GetTransactionSigOpCost counts 3 types of sigops:
+         // * legacy (always)
+         // * p2sh (when P2SH enabled in flags and excludes coinbase)
+@@ -3108,6 +3191,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state,
+     }
+ 
+     // add this block to the view's block chain
++    if (key_rules && SignetKeyIntentBit(block.nVersion)) {
++        m_blockman.RecordSignetKeyIntent(*pindex, *Assert(SignetKeyNext(block)));
++    }
+     view.SetBestBlock(pindex->GetBlockHash());
+ 
+     const auto time_6{SteadyClock::now()};
+@@ -3269,6 +3355,10 @@ bool Chainstate::FlushStateToDisk(
+                     return FatalError(m_chainman.GetNotifications(), state, _("Disk space is too low!"));
+                 }
+                 // Flush the chainstate (which may refer to block index entries).
++                if (m_signet_keys_from_genesis && !m_from_snapshot_blockhash && !m_target_blockhash &&
++                    !m_chainman.IsInitialBlockDownload() && !m_chainman.m_interrupt) {
++                    CoinsDB().CertifySignetKeysOnFlush();
++                }
+                 empty_cache ? CoinsTip().Flush() : CoinsTip().Sync();
+                 full_flush_completed = true;
+                 TRACEPOINT(utxocache, flush,
+@@ -3537,6 +3627,20 @@ bool Chainstate::ConnectTip(
+     } else {
+         LogDebug(BCLog::BENCH, "  - Using cached block\n");
+     }
++    std::optional<SignetKeyAnchorState> key_state_before;
++    std::string key_ref_status;
++    const auto& key_params{m_chainman.GetConsensus()};
++    if (this == &m_chainman.ActiveChainstate() && key_params.signet_block_keys &&
++        pindexNew->nHeight >= key_params.signet_block_keys->height) {
++        if (const auto ref{SignetKeyRef(*block_to_connect)}) key_state_before = GetSignetKeyAnchorState(CoinsTip(), *ref, key_params);
++    }
++    if (this == &m_chainman.ActiveChainstate() && key_params.signet_block_keys &&
++        pindexNew->nHeight >= key_params.signet_block_keys->height - 1920 &&
++        pindexNew->nHeight < key_params.signet_block_keys->height) {
++        const auto ref{SignetKeyRef(*block_to_connect)};
++        key_ref_status = !ref ? "absent or not in the required form" :
++            GetSignetKeyAnchorState(CoinsTip(), *ref, key_params) ? "valid" : "invalid";
++    }
+     // Apply the block atomically to the chain state.
+     const auto time_2{SteadyClock::now()};
+     SteadyClock::time_point time_3;
+@@ -3632,6 +3736,64 @@ bool Chainstate::ConnectTip(
+     m_chainman.UpdateIBDStatus();
+     UpdateTip(pindexNew);
+ 
++    if (!key_ref_status.empty()) {
++        LogDebug(BCLog::VALIDATION, "CheckSignetBlockKeys: block %s below height %d, key anchor reference %s\n",
++                 pindexNew->GetBlockHash().ToString(), key_params.signet_block_keys->height, key_ref_status);
++    }
++
++    if (key_state_before) {
++        const auto digest{[](const auto& key) {
++            uint256 hash;
++            CSHA256().Write(key.data(), key.size()).Finalize(hash.data());
++            return HexStr(hash);
++        }};
++        const auto transition{[&](const auto& before, const auto& after) {
++            return before == after ? strprintf("SHA256 %s unchanged", digest(before)) :
++                strprintf("SHA256 %s -> %s", digest(before), digest(after));
++        }};
++        const auto& old_record{key_state_before->record};
++        const int h{pindexNew->nHeight};
++        if (old_record && old_record->current != old_record->next) {
++            const auto& r{*old_record};
++            if (int64_t{h} + 1 == r.effective_height) {
++                if (SignetKeyIntentBit(block_to_connect->nVersion)) {
++                    LogInfo("Signet block key change for height %u: announced by block %s (height %d), new ML-DSA-44 key SHA256 %s, SLH-DSA key SHA256 %s",
++                            r.effective_height, pindexNew->GetBlockHash().ToString(), h, digest(r.next.mldsa44), digest(r.next.slhdsa128s));
++                } else {
++                    LogInfo("Signet block key change for height %u: not announced by block %s (height %d); the change lapses",
++                            r.effective_height, pindexNew->GetBlockHash().ToString(), h);
++                }
++            }
++            if (int64_t{h} == r.effective_height) {
++                if (SignetKeyLandBit(block_to_connect->nVersion)) {
++                    LogInfo("Signet block keys landed at height %d by block %s: ML-DSA-44 key SHA256 %s, SLH-DSA key SHA256 %s",
++                            h, pindexNew->GetBlockHash().ToString(), digest(r.next.mldsa44), digest(r.next.slhdsa128s));
++                } else {
++                    LogInfo("Signet block key change lapsed at height %d in block %s: keys unchanged", h, pindexNew->GetBlockHash().ToString());
++                }
++            }
++        }
++        for (const auto& tx : block_to_connect->vtx) {
++            if (tx->IsCoinBase() || tx->vin.size() != 1 || tx->vin[0].prevout != key_state_before->anchor) continue;
++            const auto r{Assert(ParseSignetKeyRecord(tx->vout[1].scriptPubKey, SignetKeysNetwork(key_params.signet_challenge)))};
++            const auto prefix{strprintf("Signet block key change %s in block %s (height %d): anchor %s:%u -> %s:0; ",
++                tx->GetHash().ToString(), pindexNew->GetBlockHash().ToString(), h,
++                key_state_before->anchor.hash.ToString(), key_state_before->anchor.n, tx->GetHash().ToString())};
++            if (r->current == r->next) {
++                LogInfo("%sthe pending change for height %u is cancelled, keys unchanged", prefix,
++                        old_record ? old_record->effective_height : r->effective_height);
++            } else {
++                LogInfo("%slanding at height %u: ML-DSA-44 key %s, SLH-DSA key %s", prefix,
++                        r->effective_height, transition(r->current.mldsa44, r->next.mldsa44),
++                        transition(r->current.slhdsa128s, r->next.slhdsa128s));
++            }
++        }
++        if (h == key_params.signet_block_keys->height) {
++            LogInfo("Signet block key rules active from height %d, reached by block %s: %s", h,
++                    pindexNew->GetBlockHash().ToString(), DescribeSignetKeyState());
++        }
++    }
++
+     // When this block makes elliptic curve checks in P2MR leaves of version 0xe0 and 0xe2 fail for the
+     // next one, or ML-DSA-44 checks in leaf version 0xe2 (doc/p2mr-lattice-tripwire.md), check the
+     // spends through such leaves in the mempool again, once, with both states, now that the coins and
+@@ -4647,17 +4809,26 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
+     // connects; and last, after the cheaper checks and the merkle root, so that a block whose
+     // transactions do not match its header is reported as mutated rather than as invalid. The
+     // height is the one the coinbase commits to (BIP34).
+-    if (consensusParams.signet_blocks && fCheckPOW && !CheckSignetPQBlock(block, consensusParams)) {
++    const auto key_height{consensusParams.signet_block_keys ? SignetCoinbaseHeight(block) : std::nullopt};
++    const bool defer_keys{consensusParams.signet_block_keys && key_height && *key_height >= consensusParams.signet_block_keys->height};
++    if (consensusParams.signet_blocks && fCheckPOW &&
++        !(defer_keys ? SignetPQBlockSignature(block).has_value() : CheckSignetPQBlock(block, consensusParams))) {
+         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-pqblk", "signet ML-DSA-44 block signature validation failure");
+     }
+ 
+     // Signet only: the SLH-DSA-SHA2-128s block signature some signets require from a height on, next
+     // to the ML-DSA-44 one (doc/signet-slhblock.md). On the same condition and for the same reasons
+     // as the check above, after it, so that a block that fails both is reported for the older rule.
+-    // It does not depend on the UTXO set, so it stays in CheckBlock.
+-    if (consensusParams.signet_blocks && fCheckPOW && !CheckSignetSLHBlock(block, consensusParams)) {
++    // From the block key rules' height only the form stays here; ancestors and the parent UTXO
++    // view supply the keys to the pre-store check and ConnectBlock respectively.
++    if (consensusParams.signet_blocks && fCheckPOW &&
++        !(defer_keys ? SignetSLHBlockSignature(block).has_value() : CheckSignetSLHBlock(block, consensusParams))) {
+         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-slhblk", "signet SLH-DSA block signature validation failure");
+     }
++    if (consensusParams.signet_blocks && fCheckPOW && defer_keys) {
++        if (!SignetKeyRef(block)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyref");
++        if (!CheckSignetKeyNextForm(block)) return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keynext");
++    }
+ 
+     if (fCheckPOW && fCheckMerkleRoot)
+         block.fChecked = true;
+@@ -4977,6 +5148,69 @@ void ChainstateManager::ReportHeadersPresync(int64_t height, int64_t timestamp)
+     }
+ }
+ 
++bool ChainstateManager::CheckSignetKeysBeforeStore(const CBlock& block, CBlockIndex& index,
++                                                 BlockValidationState& state, const CBlockIndex*& missing)
++{
++    AssertLockHeld(cs_main);
++    missing = nullptr;
++    const auto& params{GetConsensus()};
++    if (!params.signet_block_keys || index.nHeight < params.signet_block_keys->height) return true;
++    struct Work {
++        CBlockIndex* index;
++        const CBlock* block;
++        std::unique_ptr<CBlock> loaded;
++    };
++    std::vector<Work> work;
++    work.push_back({&index, &block, nullptr});
++    const auto invalid{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
++        if (state.IsInvalid()) {
++            for (const auto& item : work) ActiveChainstate().InvalidBlockFound(item.index, state);
++        }
++        return false;
++    }};
++    while (!work.empty()) {
++        Work& item{work.back()};
++        const auto source{GetSignetKeysSource(*item.index, params.signet_block_keys->height, &m_blockman.m_signet_landing_cache)};
++        if (source.kind == SignetKeysSource::Kind::INVALID ||
++            (source.intent && (source.intent->nStatus & BLOCK_FAILED_MASK))) {
++            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyland");
++            return invalid();
++        }
++        SignetKeySet keys{InitialSignetKeySet(params)};
++        if (source.kind == SignetKeysSource::Kind::ANNOUNCED) {
++            const auto it{m_blockman.m_signet_key_intents.find(source.intent->GetBlockHash())};
++            if (it == m_blockman.m_signet_key_intents.end()) {
++                if (!(source.intent->nStatus & BLOCK_HAVE_DATA)) {
++                    missing = source.intent;
++                    LogDebug(BCLog::VALIDATION, "CheckSignetBlockKeys: block %s dropped until block %s, which announced its keys, is stored\n",
++                             index.GetBlockHash().ToString(), missing->GetBlockHash().ToString());
++                    return true;
++                }
++                auto loaded{std::make_unique<CBlock>()};
++                if (!m_blockman.ReadBlock(*loaded, *source.intent)) return state.Error("Cannot read signet key intent block");
++                CBlockIndex* intent{m_blockman.LookupBlockIndex(source.intent->GetBlockHash())};
++                work.push_back({intent, loaded.get(), std::move(loaded)});
++                continue;
++            }
++            keys = it->second;
++        }
++        // Old software may have stored this intent without checking the new forms or signatures.
++        if (!CheckBlock(*item.block, state, params) || !ContextualCheckBlock(*item.block, state, *this, item.index->pprev)) return invalid();
++        std::string reason;
++        if (!CheckSignetBlockKeySignatures(*item.block, params, keys, reason)) {
++            state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reason);
++            return invalid();
++        }
++        if (item.index->pprev == ActiveTip()) {
++            state = TestBlockValidity(ActiveChainstate(), *item.block, /*check_pow=*/true, /*check_merkle_root=*/true);
++            if (!state.IsValid()) return invalid();
++        }
++        if (SignetKeyIntentBit(item.block->nVersion)) m_blockman.RecordSignetKeyIntent(*item.index, *Assert(SignetKeyNext(*item.block)));
++        work.pop_back();
++    }
++    return true;
++}
++
+ /** Store block on disk. If dbp is non-nullptr, the file is known to already reside on disk */
+ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked)
+ {
+@@ -5039,6 +5273,10 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
+         return false;
+     }
+ 
++    const CBlockIndex* missing_intent{nullptr};
++    if (!CheckSignetKeysBeforeStore(block, *pindex, state, missing_intent)) return false;
++    if (missing_intent) return true;
++
+     // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
+     // (but if it does not build on our best tip, let the SendMessages loop relay it)
+     if (!IsInitialBlockDownload() && ActiveTip() == pindex->pprev && m_options.signals) {
+@@ -5205,7 +5443,7 @@ BlockValidationState TestBlockValidity(
+     CCoinsViewCache view_dummy(&chainstate.CoinsTip());
+ 
+     // Set fJustCheck to true in order to update, and not clear, validation caches.
+-    if(!chainstate.ConnectBlock(block, state, &index_dummy, view_dummy, /*fJustCheck=*/true)) {
++    if(!chainstate.ConnectBlock(block, state, &index_dummy, view_dummy, /*fJustCheck=*/true, /*check_block_keys=*/check_pow)) {
+         if (state.IsValid()) NONFATAL_UNREACHABLE();
+         return state;
+     }
+@@ -6589,6 +6827,12 @@ util::Result<void> ChainstateManager::PopulateAndValidateSnapshot(
+     // The remainder of this function requires modifying data protected by cs_main.
+     LOCK(::cs_main);
+ 
++    if (GetConsensus().signet_block_keys) {
++        snapshot_coinsdb->EnableSignetKeyWrites();
++        snapshot_coinsdb->CertifySignetKeysOnFlush();
++        coins_cache.Sync();
++    }
++
+     // Fake various pieces of CBlockIndex state:
+     CBlockIndex* index = nullptr;
+ 
+@@ -6739,6 +6983,11 @@ SnapshotCompletionResult ChainstateManager::MaybeValidateSnapshot(Chainstate& va
+     LogInfo("[snapshot] snapshot beginning at %s has been fully validated",
+         unvalidated_cs.m_from_snapshot_blockhash->ToString());
+ 
++    if (GetConsensus().signet_block_keys && validated_cs.m_signet_keys_from_genesis) {
++        validated_coins_db.CertifySignetKeysOnFlush();
++        validated_cs.ForceFlushStateToDisk();
++    }
++
+     unvalidated_cs.m_assumeutxo = Assumeutxo::VALIDATED;
+     validated_cs.m_target_utxohash = AssumeutxoHash{validated_cs_stats->hashSerialized};
+     this->MaybeRebalanceCaches();
+diff --git a/src/validation.h b/src/validation.h
+index f563184..c6ba198 100644
+--- a/src/validation.h
++++ b/src/validation.h
+@@ -25,6 +25,7 @@
+ #include <script/script_error.h>
+ #include <script/sigcache.h>
+ #include <script/verify_flags.h>
++#include <signet_keys.h>
+ #include <sync.h>
+ #include <txdb.h>
+ #include <txmempool.h>
+@@ -594,6 +595,10 @@ public:
+ 
+     //! Return path to chainstate leveldb directory.
+     fs::path StoragePath() const;
++    //! This process opened an empty chainstate, before replay; only it may certify full validation.
++    bool m_signet_keys_from_genesis GUARDED_BY(::cs_main){false};
++    std::optional<SignetKeyAnchorState> SignetKeyStateAtTip(COutPoint& anchor) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
++    std::string DescribeSignetKeyState() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+ 
+     //! Return the current role of the chainstate. See `ChainstateManager`
+     //! documentation for a description of the different types of chainstates.
+@@ -783,7 +788,7 @@ public:
+     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view)
+         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+     bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
+-                      CCoinsViewCache& view, bool fJustCheck = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
++                      CCoinsViewCache& view, bool fJustCheck = false, bool check_block_keys = true) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+ 
+     // Apply the effects of a block disconnection on the UTXO set.
+     bool DisconnectTip(BlockValidationState& state, DisconnectedBlockTransactions* disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+@@ -1293,6 +1298,9 @@ public:
+      * @returns   False if the block or header is invalid, or if saving to disk fails (likely a fatal error); true otherwise.
+      */
+     bool AcceptBlock(const std::shared_ptr<const CBlock>& pblock, BlockValidationState& state, CBlockIndex** ppindex, bool fRequested, const FlatFilePos* dbp, bool* fNewBlock, bool min_pow_checked) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
++    /** Ancestor-based pre-store verification. A missing intent is returned without invalidating. */
++    bool CheckSignetKeysBeforeStore(const CBlock& block, CBlockIndex& index, BlockValidationState& state,
++                                    const CBlockIndex*& missing) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+ 
+     void ReceivedBlockTransactions(const CBlock& block, CBlockIndex* pindexNew, const FlatFilePos& pos) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+ 
+-- 
+2.49.0.windows.1
+

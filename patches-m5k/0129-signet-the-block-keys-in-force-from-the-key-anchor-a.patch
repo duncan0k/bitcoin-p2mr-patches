@@ -1,7 +1,7 @@
-From 32680cdb5b1bf1922ac4d961a8170c1ecd9232fa Mon Sep 17 00:00:00 2001
+From c707771bdb18ab3cfc05bfd1c8a65b7acf230186 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 06:40:10 -0700
-Subject: [PATCH 129/133] signet: the block keys in force from the key anchor,
+Subject: [PATCH 129/137] signet: the block keys in force from the key anchor,
  and the rules of a key change
 
 What a block is checked against from the height of the block key rules
@@ -50,7 +50,7 @@ are given only, never the active chain state.
  2 files changed, 166 insertions(+)
 
 diff --git a/src/signet_keys.cpp b/src/signet_keys.cpp
-index 4a75993..1104ab6 100644
+index 56ca303..dac6a5d 100644
 --- a/src/signet_keys.cpp
 +++ b/src/signet_keys.cpp
 @@ -5,6 +5,7 @@
