@@ -1,0 +1,319 @@
+From f78b38f04c4d674e94c915bcd95b6dc1ec6d2cb1 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 04:10:45 -0700
+Subject: [PATCH 115/124] script: add P2MR leaf version 0xe4, whose elliptic
+ curve and ML-DSA-44 checks can be disabled
+
+Leaf version 0xe4 (P2MR_LEAF_STANDING, control byte 0xe5) executes in a
+P2MR leaf of depth one or more as leaf version 0xc0 does, when the new
+SCRIPT_VERIFY_P2MR_STANDING flag is set: the same tapscript rules,
+validation weight budget, OP_SUCCESSx pre-scan and signature message,
+with the leaf version in the tapleaf hash, and OP_CHECKMLDSA44 and
+OP_CHECKSLHDSA128S where their flags are set too. Without the flag it
+stays an unknown leaf version, and in P2TR it is one whatever the flags.
+No deployment sets the flag yet.
+
+Such a leaf sets the new m_standing_leaf, false unless set, which only the
+P2MR branch sets, and neither m_tripwired_leaf nor m_lattice_tripwired_leaf:
+the tripwires of leaf versions 0xe0 and 0xe2, SCRIPT_VERIFY_P2MR_EC_DISABLED
+and SCRIPT_VERIFY_P2MR_MLDSA_DISABLED, and the rescue lane do not reach it.
+A rescue token in its place is a signature like any other. Two flags of
+its own disable its checks instead:
+
+- SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED makes OP_CHECKSIG,
+  OP_CHECKSIGVERIFY and OP_CHECKSIGADD with a 32-byte public key and a
+  non-empty signature fail the script in such a leaf, with
+  SCRIPT_ERR_P2MR_EC_DISABLED, after the validation weight is charged and
+  the key size is looked at, before the signature is.
+- SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED makes OP_CHECKMLDSA44 with any
+  non-empty signature chunk fail the script in such a leaf, with
+  SCRIPT_ERR_P2MR_MLDSA_DISABLED, at the place the lattice tripwire of
+  leaf version 0xe2 fails it: after the validation weight is charged and
+  the public key chunks are checked, before the signature chunks, the hash
+  type, the signature cache and the verifier are looked at.
+
+Both are failures rather than a false on the stack, so OP_NOT cannot turn
+them around; an empty signature still pushes false. OP_CHECKSLHDSA128S is
+never disabled. The errors are those of leaf versions 0xe0 and 0xe2: the
+meaning is the same. Leaf versions 0xc0, 0xe0 and 0xe2 do not read the
+new flags, and leaf version 0xe4 does not read the old ones.
+
+The flags take bits 29 to 31, after M4-T's 27 and 28; their names are
+P2MR_STANDING, P2MR_STANDING_EC_DISABLED and P2MR_STANDING_MLDSA_DISABLED.
+formatscriptflags used bit 31 as an unknown bit, and now uses bit 40.
+
+The script_flags fuzz targets and the upgrade hooks of p2mr_rescue_tests
+no longer add or remove SCRIPT_VERIFY_P2MR_STANDING: like the other P2MR
+execution flags it turns a script that DISCOURAGE_UPGRADABLE_TAPROOT_VERSION
+refuses into one that executes. The two disabling flags only make more
+scripts fail, and are fuzzed.
+
+See doc/p2mr-standing.md, added later in this series.
+---
+ src/script/interpreter.cpp               | 34 ++++++++++++++-----
+ src/script/interpreter.h                 | 43 +++++++++++++++++++++---
+ src/test/fuzz/p2mr_rescue.cpp            |  2 +-
+ src/test/fuzz/script_flags.cpp           | 11 +++---
+ src/test/p2mr_lattice_tripwire_tests.cpp |  3 +-
+ src/test/p2mr_rescue_tests.cpp           |  2 +-
+ src/test/script_tests.cpp                |  4 +--
+ 7 files changed, 77 insertions(+), 22 deletions(-)
+
+diff --git a/src/script/interpreter.cpp b/src/script/interpreter.cpp
+index 6e5b890..6e01d4b 100644
+--- a/src/script/interpreter.cpp
++++ b/src/script/interpreter.cpp
+@@ -382,7 +382,9 @@ static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, Scr
+      *    a non-empty signature with a 32-byte public key is a rescue check, whether elliptic curve
+      *    checks are disabled or not;
+      *    in a tripwired P2MR leaf with SCRIPT_VERIFY_P2MR_EC_DISABLED, the script execution
+-     *    fails when using any other non-empty signature with a 32-byte public key.
++     *    fails when using any other non-empty signature with a 32-byte public key;
++     *    in a standing P2MR leaf with SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED, the script execution
++     *    fails when using any non-empty signature with a 32-byte public key.
+      */
+     success = !sig.empty();
+     if (success) {
+@@ -406,7 +408,10 @@ static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, Scr
+         }
+         // Once a tripwire output is missing, elliptic curve checks in leaf versions 0xe0 and 0xe2 fail
+         // rather than push false, whatever the signature, before it is looked at (doc/p2mr-tripwire.md).
+-        if (success && execdata.m_tripwired_leaf && (flags & SCRIPT_VERIFY_P2MR_EC_DISABLED)) {
++        // Leaf version 0xe4 has a tripwire output of its own, with the same effect and error
++        // (doc/p2mr-standing.md); it sets no m_tripwired_leaf, so no rescue token is looked for there.
++        if (success && ((execdata.m_tripwired_leaf && (flags & SCRIPT_VERIFY_P2MR_EC_DISABLED)) ||
++                        (execdata.m_standing_leaf && (flags & SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED)))) {
+             return set_error(serror, SCRIPT_ERR_P2MR_EC_DISABLED);
+         }
+         if (success && !checker.CheckSchnorrSignature(sig, pubkey, sigversion, execdata, serror)) {
+@@ -511,8 +516,9 @@ static bool EvalCheckMLDSA44(std::span<const valtype> items, ScriptExecutionData
+      *    a signature is charged validation weight before anything else is looked at;
+      *    the script execution fails on a public key of the wrong size, even with an empty signature;
+      *    five empty signature chunks are an empty signature, which pushes false;
+-     *    in a lattice tripwired P2MR leaf with SCRIPT_VERIFY_P2MR_MLDSA_DISABLED, the script
+-     *    execution fails when using any non-empty signature, before its chunks are looked at;
++     *    in a lattice tripwired P2MR leaf with SCRIPT_VERIFY_P2MR_MLDSA_DISABLED, or a standing one
++     *    with SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED, the script execution fails when using any
++     *    non-empty signature, before its chunks are looked at;
+      *    the script execution fails when using a non-empty invalid signature.
+      */
+     success = std::ranges::any_of(sig_chunks, [](const valtype& chunk) { return !chunk.empty(); });
+@@ -530,8 +536,10 @@ static bool EvalCheckMLDSA44(std::span<const valtype> items, ScriptExecutionData
+     // Once a lattice tripwire output is missing, ML-DSA-44 checks in leaf version 0xe2 fail rather
+     // than push false, whatever the signature: its chunk sizes, hash type and the signature cache are
+     // not looked at, and OP_NOT cannot turn the outcome around (doc/p2mr-lattice-tripwire.md). Not a
+-    // rescuable check: no rescue token is looked for here.
+-    if (execdata.m_lattice_tripwired_leaf && (flags & SCRIPT_VERIFY_P2MR_MLDSA_DISABLED)) {
++    // rescuable check: no rescue token is looked for here. Leaf version 0xe4 has an ML-DSA-44 tripwire
++    // output of its own, with the same effect and error (doc/p2mr-standing.md).
++    if ((execdata.m_lattice_tripwired_leaf && (flags & SCRIPT_VERIFY_P2MR_MLDSA_DISABLED)) ||
++        (execdata.m_standing_leaf && (flags & SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED))) {
+         return set_error(serror, SCRIPT_ERR_P2MR_MLDSA_DISABLED);
+     }
+     for (size_t i = 0; i < sig_chunks.size(); ++i) {
+@@ -2402,8 +2410,10 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion,
+         // Leaf version 0xe2 does too once SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE is set
+         // (doc/p2mr-lattice-tripwire.md).
+         const bool lattice_tripwired{leaf_version == P2MR_LEAF_LATTICE_TRIPWIRED && (flags & SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE)};
+-        if (leaf_version == TAPROOT_LEAF_TAPSCRIPT || tripwired || lattice_tripwired) {
+-            // Tapscript (leaf version 0xc0, 0xe0 or 0xe2)
++        // And leaf version 0xe4 once SCRIPT_VERIFY_P2MR_STANDING is set (doc/p2mr-standing.md).
++        const bool standing{leaf_version == P2MR_LEAF_STANDING && (flags & SCRIPT_VERIFY_P2MR_STANDING)};
++        if (leaf_version == TAPROOT_LEAF_TAPSCRIPT || tripwired || lattice_tripwired || standing) {
++            // Tapscript (leaf version 0xc0, 0xe0, 0xe2 or 0xe4)
+             exec_script = CScript(script.begin(), script.end());
+             execdata.m_validation_weight_left = ::GetSerializeSize(witness.stack) + VALIDATION_WEIGHT_OFFSET;
+             execdata.m_validation_weight_left_init = true;
+@@ -2415,6 +2425,11 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion,
+             execdata.m_tripwired_leaf = tripwired || lattice_tripwired;
+             // Where OP_CHECKMLDSA44 fails with SCRIPT_VERIFY_P2MR_MLDSA_DISABLED (doc/p2mr-lattice-tripwire.md).
+             execdata.m_lattice_tripwired_leaf = lattice_tripwired;
++            // Where elliptic curve checks fail with SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED and
++            // OP_CHECKMLDSA44 with SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED (doc/p2mr-standing.md).
++            // Leaf version 0xe4 sets neither flag above: the tripwires of 0xe0 and 0xe2, and the
++            // rescue lane, leave it alone.
++            execdata.m_standing_leaf = standing;
+             return ExecuteWitnessScript(stack, exec_script, flags, SigVersion::TAPSCRIPT, checker, execdata, serror);
+         }
+         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION) {
+@@ -2629,6 +2644,9 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
+         FLAG_NAME(P2MR_NO_RESCUE),
+         FLAG_NAME(P2MR_LATTICE_TRIPWIRE),
+         FLAG_NAME(P2MR_MLDSA_DISABLED),
++        FLAG_NAME(P2MR_STANDING),
++        FLAG_NAME(P2MR_STANDING_EC_DISABLED),
++        FLAG_NAME(P2MR_STANDING_MLDSA_DISABLED),
+         FLAG_NAME(DISCOURAGE_UPGRADABLE_PUBKEYTYPE),
+         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
+         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
+diff --git a/src/script/interpreter.h b/src/script/interpreter.h
+index b01a87b..0502da6 100644
+--- a/src/script/interpreter.h
++++ b/src/script/interpreter.h
+@@ -160,7 +160,8 @@ enum class script_verify_flag_name : uint8_t {
+     // Experimental ML-DSA-44 signature checks in P2MR tapscript leaves: byte 0xf0
+     // (OP_SUCCESS240) executes as OP_CHECKMLDSA44 in a leaf of depth one or more
+     // with leaf version 0xc0, or 0xe0 with SCRIPT_VERIFY_P2MR_TRIPWIRE, or 0xe2 with
+-    // SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE. See doc/p2mr-mldsa44.md.
++    // SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE, or 0xe4 with SCRIPT_VERIFY_P2MR_STANDING. See
++    // doc/p2mr-mldsa44.md.
+     //
+     SCRIPT_VERIFY_P2MR_MLDSA44,
+ 
+@@ -180,7 +181,8 @@ enum class script_verify_flag_name : uint8_t {
+     // Experimental SLH-DSA-SHA2-128s signature checks in P2MR tapscript leaves: byte
+     // 0xf1 (OP_SUCCESS241) executes as OP_CHECKSLHDSA128S in a leaf that executes as
+     // tapscript, of leaf version 0xc0, or 0xe0 with SCRIPT_VERIFY_P2MR_TRIPWIRE, or 0xe2 with
+-    // SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE. See doc/p2mr-slhdsa128s.md.
++    // SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE, or 0xe4 with SCRIPT_VERIFY_P2MR_STANDING. See
++    // doc/p2mr-slhdsa128s.md.
+     //
+     SCRIPT_VERIFY_P2MR_SLHDSA128S,
+ 
+@@ -204,6 +206,27 @@ enum class script_verify_flag_name : uint8_t {
+     //
+     SCRIPT_VERIFY_P2MR_MLDSA_DISABLED,
+ 
++    // Experimental P2MR leaf version 0xe4 (P2MR_LEAF_STANDING): a leaf of depth one or more with
++    // this leaf version executes as tapscript, as leaf version 0xc0 does. Its checks follow neither
++    // the tripwire of leaf version 0xe0 nor the lattice tripwire of 0xe2, but the two flags below.
++    // Without the flag it stays an unknown leaf version. See doc/p2mr-standing.md.
++    //
++    SCRIPT_VERIFY_P2MR_STANDING,
++
++    // In P2MR leaves of leaf version 0xe4 that execute, a signature check with a 32-byte public key
++    // and a non-empty signature fails the script. Not a deployment: validation sets it for a block
++    // once the elliptic curve tripwire output of the standing rules is missing from the UTXO set the
++    // block builds on. See doc/p2mr-standing.md.
++    //
++    SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED,
++
++    // In P2MR leaves of leaf version 0xe4 that execute, OP_CHECKMLDSA44 with a non-empty signature
++    // fails the script. Not a deployment: validation sets it for a block once the ML-DSA-44 tripwire
++    // output of the standing rules is missing from the UTXO set the block builds on. See
++    // doc/p2mr-standing.md.
++    //
++    SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED,
++
+     // Constants to point to the highest flag in use. Add new flags above this line.
+     //
+     SCRIPT_VERIFY_END_MARKER
+@@ -296,8 +319,8 @@ struct ScriptExecutionData
+     std::optional<uint256> m_output_hash;
+ 
+     //! Whether the script is a P2MR leaf that is executed: leaf version 0xc0 at depth one or more,
+-    //! 0xe0 with SCRIPT_VERIFY_P2MR_TRIPWIRE, or 0xe2 with SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE. Where
+-    //! OP_CHECKMLDSA44 and OP_CHECKSLHDSA128S can execute.
++    //! 0xe0 with SCRIPT_VERIFY_P2MR_TRIPWIRE, 0xe2 with SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE, or 0xe4
++    //! with SCRIPT_VERIFY_P2MR_STANDING. Where OP_CHECKMLDSA44 and OP_CHECKSLHDSA128S can execute.
+     bool m_p2mr_leaf = false;
+ 
+     //! Whether the script is a P2MR leaf of leaf version 0xe0 or 0xe2 that is executed, whose
+@@ -310,6 +333,12 @@ struct ScriptExecutionData
+     //! (doc/p2mr-lattice-tripwire.md). False unless the P2MR branch sets it, like m_tripwired_leaf.
+     bool m_lattice_tripwired_leaf{false};
+ 
++    //! Whether the script is a P2MR leaf of leaf version 0xe4 that is executed, whose elliptic curve
++    //! signature checks fail with SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED and whose OP_CHECKMLDSA44
++    //! checks fail with SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED (doc/p2mr-standing.md). False
++    //! unless the P2MR branch sets it, like m_tripwired_leaf.
++    bool m_standing_leaf{false};
++
+     //! Whether a rescue check (doc/p2mr-rescue.md) has been made in this input, which allows one.
+     //! Set before the signature cache is looked at.
+     bool m_rescue_done{false};
+@@ -349,6 +378,12 @@ static constexpr uint8_t P2MR_LEAF_TRIPWIRED{0xe0};
+  *  with SCRIPT_VERIFY_P2MR_EC_DISABLED, as in leaf version 0xe0, and its OP_CHECKMLDSA44 checks
+  *  with SCRIPT_VERIFY_P2MR_MLDSA_DISABLED. In P2TR it stays an unknown leaf version. */
+ static constexpr uint8_t P2MR_LEAF_LATTICE_TRIPWIRED{0xe2};
++/** Experimental P2MR leaf version (doc/p2mr-standing.md), control byte 0xe5: executed as tapscript
++ *  with SCRIPT_VERIFY_P2MR_STANDING; its elliptic curve signature checks fail with
++ *  SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED and its OP_CHECKMLDSA44 checks with
++ *  SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED, independently of the tripwires of leaf versions 0xe0
++ *  and 0xe2. In P2TR it stays an unknown leaf version. */
++static constexpr uint8_t P2MR_LEAF_STANDING{0xe4};
+ 
+ /** OP_CHECKMLDSA44 (doc/p2mr-mldsa44.md) takes the ML-DSA-44 public key as three stack
+  *  elements of these sizes, and the signature as five: the last one may carry one more
+diff --git a/src/test/fuzz/p2mr_rescue.cpp b/src/test/fuzz/p2mr_rescue.cpp
+index 687ee92..267bc20 100644
+--- a/src/test/fuzz/p2mr_rescue.cpp
++++ b/src/test/fuzz/p2mr_rescue.cpp
+@@ -299,7 +299,7 @@ FUZZ_TARGET(p2mr_rescue_script_flags)
+         if (!IsValidFlagCombination(verify_flags)) return;
+         // The upgrade hooks stay as they are (see script_flags).
+         fuzzed_flags &= ~(SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_P2MR_MLDSA44 | SCRIPT_VERIFY_P2MR_TRIPWIRE | SCRIPT_VERIFY_P2MR_SLHDSA128S |
+-                          SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE);
++                          SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE | SCRIPT_VERIFY_P2MR_STANDING);
+ 
+         std::vector<CTxOut> spent_outputs;
+         for (unsigned i = 0; i < tx.vin.size(); ++i) {
+diff --git a/src/test/fuzz/script_flags.cpp b/src/test/fuzz/script_flags.cpp
+index ca03579..91daa48 100644
+--- a/src/test/fuzz/script_flags.cpp
++++ b/src/test/fuzz/script_flags.cpp
+@@ -46,12 +46,13 @@ FUZZ_TARGET(script_flags)
+         // (DISCOURAGE_OP_SUCCESS), a P2MR leaf of version 0xe0 has an unknown leaf version
+         // (DISCOURAGE_UPGRADABLE_TAPROOT_VERSION), OP_CHECKSLHDSA128S is OP_SUCCESS241
+         // (DISCOURAGE_OP_SUCCESS), and so has a P2MR leaf of version 0xe2 (also
+-        // DISCOURAGE_UPGRADABLE_TAPROOT_VERSION). Removing one can turn a pass into a failure and
+-        // adding one a failure into a pass, so the check below leaves them alone.
+-        // SCRIPT_VERIFY_P2MR_EC_DISABLED and SCRIPT_VERIFY_P2MR_MLDSA_DISABLED only make more
+-        // scripts fail, and are fuzzed.
++        // DISCOURAGE_UPGRADABLE_TAPROOT_VERSION), and one of version 0xe4 (likewise). Removing one
++        // can turn a pass into a failure and adding one a failure into a pass, so the check below
++        // leaves them alone. SCRIPT_VERIFY_P2MR_EC_DISABLED, SCRIPT_VERIFY_P2MR_MLDSA_DISABLED,
++        // SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED and SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED only
++        // make more scripts fail, and are fuzzed.
+         fuzzed_flags &= ~(SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_P2MR_MLDSA44 | SCRIPT_VERIFY_P2MR_TRIPWIRE | SCRIPT_VERIFY_P2MR_SLHDSA128S |
+-                          SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE);
++                          SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE | SCRIPT_VERIFY_P2MR_STANDING);
+ 
+         std::vector<CTxOut> spent_outputs;
+         for (unsigned i = 0; i < tx.vin.size(); ++i) {
+diff --git a/src/test/p2mr_lattice_tripwire_tests.cpp b/src/test/p2mr_lattice_tripwire_tests.cpp
+index 9461477..e8d19f2 100644
+--- a/src/test/p2mr_lattice_tripwire_tests.cpp
++++ b/src/test/p2mr_lattice_tripwire_tests.cpp
+@@ -753,7 +753,8 @@ BOOST_AUTO_TEST_CASE(flag_bits)
+     static_assert(static_cast<int>(script_verify_flag_name::SCRIPT_VERIFY_P2MR_NO_RESCUE) == 26);
+     static_assert(static_cast<int>(script_verify_flag_name::SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE) == 27);
+     static_assert(static_cast<int>(script_verify_flag_name::SCRIPT_VERIFY_P2MR_MLDSA_DISABLED) == 28);
+-    static_assert(MAX_SCRIPT_VERIFY_FLAGS_BITS == 29);
++    // Leaf version 0xe4 took the next three, 29 to 31 (doc/p2mr-standing.md).
++    static_assert(MAX_SCRIPT_VERIFY_FLAGS_BITS == 32);
+     BOOST_CHECK_EQUAL(script_verify_flags{SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE}.as_int(), uint64_t{1} << 27);
+     BOOST_CHECK_EQUAL(script_verify_flags{SCRIPT_VERIFY_P2MR_MLDSA_DISABLED}.as_int(), uint64_t{1} << 28);
+ }
+diff --git a/src/test/p2mr_rescue_tests.cpp b/src/test/p2mr_rescue_tests.cpp
+index fd03cbf..407d207 100644
+--- a/src/test/p2mr_rescue_tests.cpp
++++ b/src/test/p2mr_rescue_tests.cpp
+@@ -71,7 +71,7 @@ constexpr script_verify_flags ACTIVE{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS
+ //! The flags that make a script execute that meets an upgrade hook without them: they stay set in
+ //! the monotonicity checks (doc/p2mr-rescue.md, as the fuzz target script_flags does).
+ constexpr script_verify_flags UPGRADE_HOOKS{SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_P2MR_MLDSA44 | SCRIPT_VERIFY_P2MR_TRIPWIRE | SCRIPT_VERIFY_P2MR_SLHDSA128S |
+-                                            SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE};
++                                            SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE | SCRIPT_VERIFY_P2MR_STANDING};
+ 
+ valtype Hex(const UniValue& field)
+ {
+diff --git a/src/test/script_tests.cpp b/src/test/script_tests.cpp
+index 90af366..a1035a0 100644
+--- a/src/test/script_tests.cpp
++++ b/src/test/script_tests.cpp
+@@ -1758,9 +1758,9 @@ BOOST_AUTO_TEST_CASE(formatscriptflags)
+     // quick check that FormatScriptFlags reports any unknown/unexpected bits
+     BOOST_CHECK_EQUAL(FormatScriptFlags(SCRIPT_VERIFY_P2SH), "P2SH");
+     BOOST_CHECK_EQUAL(FormatScriptFlags(SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_TAPROOT), "P2SH,TAPROOT");
+-    BOOST_CHECK_EQUAL(FormatScriptFlags(SCRIPT_VERIFY_P2SH | script_verify_flags::from_int(1u<<31)), "P2SH,0x80000000");
++    BOOST_CHECK_EQUAL(FormatScriptFlags(SCRIPT_VERIFY_P2SH | script_verify_flags::from_int(uint64_t{1} << 40)), "P2SH,0x10000000000");
+     // Bits far above the flags in use, which stay unknown as flags are added (the P2MR series
+-    // took 21 to 28).
++    // took 21 to 31).
+     BOOST_CHECK_EQUAL(FormatScriptFlags(SCRIPT_VERIFY_TAPROOT | script_verify_flags::from_int(1ull<<45)), "TAPROOT,0x200000000000");
+     BOOST_CHECK_EQUAL(FormatScriptFlags(SCRIPT_VERIFY_TAPROOT | script_verify_flags::from_int((1ull<<46) | (1ull<<58))), "TAPROOT,0x400400000000000");
+     BOOST_CHECK_EQUAL(FormatScriptFlags(script_verify_flags::from_int(1ull<<44)), "0x100000000000");
+-- 
+2.49.0.windows.1
+

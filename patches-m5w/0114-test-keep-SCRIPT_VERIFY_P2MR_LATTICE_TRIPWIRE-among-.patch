@@ -1,0 +1,35 @@
+From e45471cfbad738d8ba8e5e0465455a5d22169ca4 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 04:09:06 -0700
+Subject: [PATCH 114/124] test: keep SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE among
+ the upgrade hooks of p2mr_rescue_tests
+
+flag_monotonicity takes restricting flags away from valid rescue spends,
+one at a time and in random sets, and leaves the upgrade hooks set: the
+flags that make a script execute which meets an upgrade hook without
+them. SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE, which makes leaf version 0xe2
+execute, is one of them, as the script_flags fuzz targets already treat
+it, but UPGRADE_HOOKS did not list it, so the test counted it among the
+restricting flags. The rescue vectors spend leaf version 0xe0 only, so
+the outcome did not change; the set now says what it means.
+---
+ src/test/p2mr_rescue_tests.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/test/p2mr_rescue_tests.cpp b/src/test/p2mr_rescue_tests.cpp
+index d060d51..fd03cbf 100644
+--- a/src/test/p2mr_rescue_tests.cpp
++++ b/src/test/p2mr_rescue_tests.cpp
+@@ -70,7 +70,8 @@ constexpr script_verify_flags ACTIVE{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS
+                                      SCRIPT_VERIFY_P2MR_MLDSA44 | SCRIPT_VERIFY_P2MR_TRIPWIRE | SCRIPT_VERIFY_P2MR_SLHDSA128S};
+ //! The flags that make a script execute that meets an upgrade hook without them: they stay set in
+ //! the monotonicity checks (doc/p2mr-rescue.md, as the fuzz target script_flags does).
+-constexpr script_verify_flags UPGRADE_HOOKS{SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_P2MR_MLDSA44 | SCRIPT_VERIFY_P2MR_TRIPWIRE | SCRIPT_VERIFY_P2MR_SLHDSA128S};
++constexpr script_verify_flags UPGRADE_HOOKS{SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_P2MR_MLDSA44 | SCRIPT_VERIFY_P2MR_TRIPWIRE | SCRIPT_VERIFY_P2MR_SLHDSA128S |
++                                            SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE};
+ 
+ valtype Hex(const UniValue& field)
+ {
+-- 
+2.49.0.windows.1
+

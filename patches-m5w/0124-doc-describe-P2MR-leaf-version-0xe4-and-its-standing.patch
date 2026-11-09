@@ -1,0 +1,480 @@
+From 2631169338b8cb395b8e835e0fc7c348f3476d11 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 04:50:11 -0700
+Subject: [PATCH 124/124] doc: describe P2MR leaf version 0xe4 and its standing
+ tripwire outputs
+
+doc/p2mr-standing.md describes the rules: where leaf version 0xe4
+executes, the order of its two disabled checks, why OP_CHECKSLHDSA128S is
+never disabled and there is no rescue lane in it, the two groups of
+tripwire outputs and why on Ark-0 each holds exactly one output already
+on the chain, which nobody can sign for, and what the reuse of those
+outputs means for the logs; the activation at H5, the soft fork argument,
+why leaf versions 0xc0, 0xe0 and 0xe2 are unaffected, the policy and the
+mempool, -signetstanding, the RPC and the logs, the witness sizes of a
+three-leaf tree as an example, and the limits of a tripwire. doc/p2mr.md
+points to it.
+---
+ doc/p2mr-standing.md | 422 +++++++++++++++++++++++++++++++++++++++++++
+ doc/p2mr.md          |   9 +-
+ 2 files changed, 428 insertions(+), 3 deletions(-)
+ create mode 100644 doc/p2mr-standing.md
+
+diff --git a/doc/p2mr-standing.md b/doc/p2mr-standing.md
+new file mode 100644
+index 0000000..6a55b9d
+--- /dev/null
++++ b/doc/p2mr-standing.md
+@@ -0,0 +1,422 @@
++# P2MR leaf version 0xe4 and its standing tripwire outputs
++
++This build adds a P2MR leaf version, `0xe4`, the *standing* leaf version, meant for everyday use. A
++leaf of version `0xe4` executes like one of version `0xc0`, `OP_CHECKMLDSA44`
++([p2mr-mldsa44.md](p2mr-mldsa44.md)) and `OP_CHECKSLHDSA128S` ([p2mr-slhdsa128s.md](p2mr-slhdsa128s.md))
++included, with two differences: its elliptic curve checks stop working once one designated output is
++missing from the UTXO set, and its `OP_CHECKMLDSA44` checks once another is. These are the *standing
++tripwire outputs*. `OP_CHECKSLHDSA128S` is never disabled. In an output whose leaves are of version
++`0xe4`, elliptic curve signatures can be used day to day, with ML-DSA-44 and SLH-DSA leaves beside
++them, under rules that switch off either kind of check if someone forges a signature for a key nobody
++holds. It is part of the M5 rules of the Ark-0 test signet. See [p2mr.md](p2mr.md) for P2MR.
++
++What it shows is narrow: a node with these rules refuses, at the block level, any elliptic curve
++check with a 32-byte key and a non-empty signature in a leaf of version `0xe4` from the block after
++the one that spends an elliptic curve tripwire output, and any `OP_CHECKMLDSA44` check with a
++non-empty signature there from the block after the one that spends an ML-DSA-44 tripwire output, or
++from the height of the rules if that comes later. It does not show that elliptic curve keys or
++ML-DSA-44 are broken, and it cannot warn of it: a secret attacker would not spend these outputs, and
++on a signet with one block signer the operator can keep such a spend out of the chain. This build is
++not part of BIP 360 or BIP 361, and it is not proposed for Bitcoin.
++
++**On the Ark-0 signet these rules apply from height 73000** (`H5`, `ARK0_STANDING_HEIGHT`). Their two
++outputs already guard other rules there: the `BIP-341 NUMS` tripwire output of leaf version `0xe0`
++([p2mr-tripwire.md](p2mr-tripwire.md)), created at height 15748, for elliptic curve checks, and
++the lattice tripwire output L1 of leaf version `0xe2`
++([p2mr-lattice-tripwire.md](p2mr-lattice-tripwire.md)), created at height 39971, for ML-DSA-44
++checks. Nobody holds a key that can spend either output, and these rules have no drill. Below 73000,
++leaf version `0xe4` is an unknown leaf version on Ark-0.
++
++## Leaf version 0xe4
++
++BIP 341 allows any even leaf version but `0x50`, and recommends those that cannot be taken for the
++leading byte of a P2WPKH public key or of a P2WSH script, so that some static analysis can tell script
++spends apart without the spent output: the 32 even values from `0xc0` to `0xfe`, and nine others.
++`0xe4` is one of them. Among the leaf versions known to be in use or proposed when it was chosen,
++BIP 342 has `0xc0`, BIP 441 (a draft) `0xc2`, Elements `0xc4` and `0xbe`, and this build `0xe0` and
++`0xe2`; none is `0xe4`. It comes after `0xe0` and `0xe2`, the other experimental leaf versions of
++Ark-0. The constant is `P2MR_LEAF_STANDING`. P2MR requires the low bit of the control byte to be set
++whatever the leaf version, so the control block of a leaf of version `0xe4` starts with `0xe5`.
++
++Leaf version `0xe4` is a number Ark-0 uses for itself. It is not an allocation for any other network,
++and it says nothing about which leaf versions Bitcoin may use.
++
++## Where leaf version 0xe4 executes
++
++A spend through a leaf of version `0xe4`:
++
++- at depth zero (a control block of one byte) succeeds without executing the leaf, at every height,
++  like a P2MR leaf of any version. Wallets must never create such an output;
++- at depth one or more, below the height of the rules, succeeds without executing the leaf, as a leaf
++  of an unknown version. Policy refuses such spends, and no coins should be sent to such leaves before
++  the height: until then anyone can spend them;
++- at depth one or more, from the height on (`SCRIPT_VERIFY_P2MR_STANDING`), executes the leaf exactly
++  as a leaf of version `0xc0`: BIP 342 rules, the validation weight budget (the size of the witness
++  plus 50), the `OP_SUCCESSx` scan, the signature message, `OP_CHECKMLDSA44` (`0xf0`) and
++  `OP_CHECKSLHDSA128S` (`0xf1`), with the two differences below.
++
++In P2TR, `0xe4` stays an unknown leaf version, whatever the flags.
++
++## Execution
++
++In a leaf of version `0xe4` that executes:
++
++1. **Elliptic curve checks** (`OP_CHECKSIG`, `OP_CHECKSIGVERIFY` and `OP_CHECKSIGADD` with a 32-byte
++   key and a non-empty signature) fail the script under `SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED`,
++   with `SCRIPT_ERR_P2MR_EC_DISABLED` ("Elliptic curve signature checks are disabled in this leaf"),
++   the error of leaf version `0xe0`. This is a failure, not a false result, so `OP_NOT` cannot turn it
++   around. The checks come in the order of `0xe0`, which decides the error reported:
++   `OP_CHECKSIGADD` parses its number (`SCRIPTNUM`); a non-empty signature uses up 50 units of the
++   validation weight budget (`TAPSCRIPT_VALIDATION_WEIGHT` when it goes below zero); an empty public
++   key fails (`TAPSCRIPT_EMPTY_PUBKEY`); then a 32-byte key with a non-empty signature fails as
++   disabled, whatever the signature: valid, invalid, of a wrong size or with a wrong hash type. The
++   signature is never checked, so no signature cache entry can make it pass. An empty signature is not
++   affected (`OP_CHECKSIG` pushes false, `OP_CHECKSIGVERIFY` fails, `OP_CHECKSIGADD` adds nothing),
++   nor are public keys of other sizes, which succeed as upgradable key types that policy refuses.
++2. **`OP_CHECKMLDSA44`** with any non-empty signature chunk fails the script under
++   `SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED`, with `SCRIPT_ERR_P2MR_MLDSA_DISABLED` ("ML-DSA-44
++   signature checks are disabled in this leaf"), the error of leaf version `0xe2`; `OP_NOT` cannot turn
++   it around either. The check comes after the validation weight is charged (250) and the public key
++   chunks are checked, and before the signature chunks, their hash type, the signature cache and the
++   verifier are looked at. So: a stack too short, a budget too small and a public key chunk of the
++   wrong size fail as before; any non-empty signature fails as disabled, valid or not, whatever its
++   chunk sizes and hash type; a chunk of 521 bytes in the initial stack still fails as `PUSH_SIZE`
++   before the script runs; five empty chunks still push false.
++3. **`OP_CHECKSLHDSA128S`** is never disabled: it works in a leaf of version `0xe4` exactly as in
++   `0xc0`, whatever the state of the tripwire outputs.
++
++Any other `OP_SUCCESSx` in the leaf still makes the whole script succeed, as in `0xc0`, with either
++check disabled or not. No script error is new.
++
++Both flags are decided once per block, in `ConnectBlock`, next to those of leaf versions `0xe0` and
++`0xe2` and from the same view, the UTXO set the block builds on, before any of its transactions is
++applied: so a block that spends a standing tripwire output keeps the check working for all its inputs,
++before and after that spend. `TestBlockValidity`, `VerifyDB` at level 4 and the background chainstate
++of an assumeutxo snapshot each read their own view. The script cache is keyed on the flags, and both
++checks come before the signature cache, so neither cache can let a disabled check pass.
++
++What can no longer be spent: once elliptic curve checks are disabled, a leaf of version `0xe4` that
++needs an elliptic curve signature, such as `<x-only key> OP_CHECKSIG`; once ML-DSA-44 checks are
++disabled, one that needs an ML-DSA-44 signature, such as template S1 or an "ML-DSA-44 AND SLH-DSA"
++leaf; and a leaf that needs both, such as template S2, as soon as either is. A leaf of template SLH1
++can always be spent.
++
++### No rescue lane
++
++The rescue lane of M4-R ([p2mr-rescue.md](p2mr-rescue.md)) applies where `m_tripwired_leaf` is set. A
++leaf of version `0xe4` that executes sets `m_p2mr_leaf` and `m_standing_leaf`, and neither
++`m_tripwired_leaf` nor `m_lattice_tripwired_leaf`. So in such a leaf a rescue token is a signature like
++any other: it fails as a Schnorr signature of the wrong size (`SCHNORR_SIG_SIZE`), or as disabled once
++elliptic curve checks are, with `SCRIPT_VERIFY_P2MR_NO_RESCUE` or without. Nothing in this build lets a
++leaf of version `0xe4` out once its checks are disabled (see [Limits](#limits)).
++
++### Signature message
++
++The signature message is that of a leaf of version `0xc0`, with the tapleaf hash of the leaf, which
++commits to the leaf version. Each algorithm keeps its own `key_version`, 0 for Schnorr, 1 for
++ML-DSA-44 and 2 for SLH-DSA, and the last two keep their context strings (`P2MR/MLDSA44/EXP0` and
++`P2MR/SLHDSA128S/EXP0`): leaf version `0xe4` adds no `key_version` shared by several algorithms. So a
++signature made for a leaf of version `0xc0`, `0xe0` or `0xe2` does not verify in a leaf of version
++`0xe4` with the same script, nor the other way round, and the signature cache, whose entries are
++computed from the signature message, cannot carry a result from one to the other.
++
++## Standing tripwire outputs
++
++The rules name two groups of outputs by outpoint: the elliptic curve group
++(`p2mr_standing_ec_tripwires`) and the ML-DSA-44 group (`p2mr_standing_mldsa_tripwires`). An output is
++**present** while it is in the UTXO set and was created below the height of these rules
++(`P2MRStandingHeight`): the test of the tripwire outputs of `0xe0` and `0xe2`, with the cutoff at this
++height (`IsP2MRTripwirePresent` takes it as a parameter). So:
++
++- an output that is spent is missing from the block after the one that spends it; the block that
++  spends it is checked as before;
++- an outpoint that was never created is missing from the height of the rules on: the rules fail
++  closed;
++- an output that a deep reorganization moves to the height of the rules or above is still missing;
++- nothing but a reorganization that undoes the spend brings the output back, and with it the check,
++  unless another output of its group is missing.
++
++For a block at or above the height, elliptic curve checks in leaves of version `0xe4` are disabled
++when an output of the elliptic curve group is missing from the UTXO set its parent leaves, and
++`OP_CHECKMLDSA44` checks when an output of the ML-DSA-44 group is. The two states are independent of
++each other, and of the states of leaf versions `0xe0` and `0xe2`: either can be disabled, and a
++reorganization can bring back one and not the other. The state is the UTXO set itself: there is
++nothing else to restore after a restart, `-reindex`, `-reindex-chainstate` or pruning.
++
++Whether a check is disabled is decided with the same test of presence that the tripwire outputs of
++`0xe0` and `0xe2` use; the code that applies it to leaf version `0xe4` is new: the two states, the two
++flags, the conditions in the interpreter and the mempool's handling of them.
++
++### On Ark-0
++
++Each group holds exactly one output, and neither output is new:
++
++| Group | Outpoint | Created at | Key | Label |
++|---|---|---|---|---|
++| elliptic curve | `4319a38c…7c1bc3a0:1`, the `BIP-341 NUMS` output of `0xe0` | 15748 | the NUMS point `H` of BIP 341 (`XOnlyPubKey::NUMS_H`), `50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0` | `BIP-341 NUMS` |
++| ML-DSA-44 | `aac5a1fe…eba8827c:0`, L1 of `0xe2` | 39971 | the NUMS ML-DSA-44 key of [p2mr-lattice-tripwire.md](p2mr-lattice-tripwire.md), SHA-256 `591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805` | `NUMS ML-DSA-44` |
++
++The full outpoints are `4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1` and
++`aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0`. Each is a P2MR output of two
++leaves of version `0xc0` at depth one: `<H> OP_CHECKSIG` and `OP_RETURN`, with the scriptPubKey
++`52202883f815a950fc2eb0d9d39f293f95e20d100a893c92d9122d958490b7a0d117`; and template S1 of the NUMS
++key and `OP_RETURN`, with the scriptPubKey
++`52208fda4317667005f0a85352aeae313b38d0c4d9476a43b80b9ef64dba29c8dd56`. No rule disables elliptic
++curve or ML-DSA-44 checks in leaves of version `0xc0`, so whoever can forge a Schnorr signature for
++`H`, or an ML-DSA-44 signature for the NUMS key, can spend the output, and nobody else can. Nobody
++knows the discrete logarithm of `H`, whose X coordinate BIP 341 takes from a hash of the generator of
++secp256k1, and nobody can compute a signing key for the NUMS ML-DSA-44 key under the MLWE and
++SelfTargetMSIS assumptions; that is not a proof. Spending either output takes a forged signature or a
++bug in the signature check, so these rules have no drill on Ark-0: the tests of this build trigger
++them.
++
++**Why exactly one.** The groups of leaf versions `0xe0` and `0xe2` hold more outputs: the `drill`
++output of `0xe0`, and L2 (`destroyed key`) and L3 (`drill key`) of `0xe2`. The operator holds the
++drill keys and spends the drill outputs at announced times; that the secret of L2's key was destroyed
++is the operator's word, which nobody can check. A group disables its check as soon as any of its
++outputs is missing, so a standing group with a drill output in it would disable that check in `0xe4`
++at the drill, or from `H5` on for a drill held before. The standing groups take the NUMS outputs
++alone, one by one, never a whole group of `0xe0` or `0xe2`. A `static_assert` holds the ML-DSA-44
++group, `ARK0_STANDING_MLDSA_TRIPWIRES`, to exactly one entry, L1 with the NUMS key; a unit test holds
++the elliptic curve group to exactly the `BIP-341 NUMS` output, with the key `XOnlyPubKey::NUMS_H`.
++
++**What the reuse means.** A spend of the elliptic curve output disables elliptic curve checks in leaf
++versions `0xe0` and `0xe2` (which follows the tripwire of `0xe0`) and in `0xe4`; a spend of L1
++disables `OP_CHECKMLDSA44` checks in `0xe2` and `0xe4`. So one forged signature can turn off checks
++under up to three sets of rules, and a node logs it once for each group it belongs to: the line of
++the tripwire rules of `0xe0` or of the lattice tripwire rules, which ends in `already disabled` if a
++drill has disabled those checks before, and the standing line. All of them say the same thing:
++someone has signed for a key that nobody holds. L1 guards leaf versions `0xe2` and `0xe4` alike.
++
++## Activation
++
++A buried deployment, `p2mr_standing` (`DEPLOYMENT_P2MR_STANDING`, the last of the buried
++deployments), sets `SCRIPT_VERIFY_P2MR_STANDING` on blocks at or above its height
++(`P2MRStandingHeight`) where P2MR is active.
++
++- **Ark-0**: from `H5`, **73000** (`ARK0_STANDING_HEIGHT`, which is `ARK0_H5`, the height of the M5
++  rules of Ark-0). `H5` was chosen at the release of the build that carries these rules: the height
++  of the chain then, plus 7 x 960 = 6,720 blocks (seven days at 960 blocks a day, the fastest rate of
++  the block producer), rounded up to a multiple of 1,000, so that it comes at least seven days after
++  the release. The build asserts that `H5` is above `H4T` (55000), and so above the heights of
++  `OP_CHECKMLDSA44` (8600) and `OP_CHECKSLHDSA128S` (32000), which leaves of version `0xe4` run, and
++  of the tripwire rules of `0xe0` (30000); that both outputs were created below it (15748 and
++  39971); and that the ML-DSA-44 group is L1 alone (see above). Once a build carrying them has been
++  published, neither the height nor the outputs change.
++- **Another custom signet**: `-signetstanding`, described below.
++- **Regtest**: from the highest of the heights of `p2mr_mldsa44`, `p2mr_tripwire` and
++  `p2mr_slhdsa128s` (genesis by default), whatever the height of `p2mr_lattice_tripwire`, without
++  tripwire outputs, so that neither check is ever disabled; unless
++  `-testactivationheight=p2mr_standing@N` moves it, or `-signetstanding`, in the same form as on a
++  signet, sets the height and the outputs. The two cannot be combined. A node refuses to start when
++  the final height is below that of `p2mr_mldsa44`, `p2mr_tripwire` or `p2mr_slhdsa128s`: the
++  mempool's removals below the heights of the two opcodes look at leaf versions `0xc0` and `0xe0`,
++  and leave `0xe4` to the removal below its own height.
++- **Mainnet, testnet3, testnet4, the default signet**: never. `-signetstanding` is refused there.
++
++`SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED` and `SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED` are not
++deployments: validation adds each for a block, from the height on, when an output of its group is
++missing from the UTXO set the block builds on.
++
++The script flags take bits 29 (`SCRIPT_VERIFY_P2MR_STANDING`, test name `P2MR_STANDING`, an execution
++flag like `SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE` and one of the mandatory flags), 30
++(`SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED`, `P2MR_STANDING_EC_DISABLED`) and 31
++(`SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED`, `P2MR_STANDING_MLDSA_DISABLED`), the last two
++restricting flags like `SCRIPT_VERIFY_P2MR_EC_DISABLED` and `SCRIPT_VERIFY_P2MR_MLDSA_DISABLED`.
++`SCRIPT_VERIFY_END_MARKER` is 32.
++
++### -signetstanding
++
++```
++-signetstanding=<height>@<txid:vout>[,<txid:vout>...]@<txid:vout>[,<txid:vout>...]
++```
++
++applies these rules to a custom signet from `<height>`, with the outpoints before the second `@` as
++the elliptic curve group and those after it as the ML-DSA-44 group; each list needs at least one
++outpoint. It requires `-signetchallenge`, `-signetmldsa44`, `-signettripwire` and `-signetslhdsa128s`,
++with the heights of the last two at or below its own; `-signetlatticetripwire` is not needed.
++`-signettripwire` is required because `gettripwireinfo`, which reports the state, fails where the
++tripwire rules of `0xe0` are not enabled. The height must be at least 1 and below 2147483647. A node
++refuses to start when an outpoint appears twice in one list, or has a null txid: no output has it, and
++every coinbase input names it. An outpoint may appear in `-signettripwire` or `-signetlatticetripwire`
++as well, as the two Ark-0 outputs belong to the groups of `0xe0` and `0xe2`, and it may appear in
++both lists. The Ark-0 signet and the default signet refuse the option, their rules being fixed in the
++code, and so do mainnet and the testnets. Every node of such a network must use the same value: nodes
++with different ones follow different chains.
++
++## A soft fork
++
++These rules can turn a valid block invalid, never the other way round: for given parameters and the
++same parent view, the blocks a node with them accepts are a subset of those a node without them
++accepts, to which a leaf of version `0xe4` is an unknown one. Below the height, and at depth zero at
++every height, a spend through a leaf of version `0xe4` succeeds without executing the leaf, as
++before. From the height on, such a spend at depth one or more, which succeeded whatever its witness,
++is valid when the leaf's script succeeds and invalid otherwise; the two disabling flags add failures
++in such leaves and nowhere else. Nothing else changes for blocks. A node without these rules keeps
++following the chain, but it does not check spends through leaves of version `0xe4` at depth one or
++more, and it does not relay them.
++
++A node that upgrades after the height has not checked the blocks it already has under these rules: it
++must run `-reindex-chainstate` (a pruned node `-reindex`), without `-assumevalid`.
++
++## Other leaf versions
++
++Leaves of version `0xc0`, `0xe0` and `0xe2`, P2TR, witness v0 and legacy scripts are not affected:
++
++- Whether a leaf of version `0xc0`, `0xe0` or `0xe2` executes is decided as before; leaf version
++  `0xe4` is one more case of the same test, under its own flag.
++- A leaf of version `0xe4` that executes sets `m_p2mr_leaf`, which enables the two post-quantum
++  opcodes, and `m_standing_leaf`, and neither `m_tripwired_leaf` nor `m_lattice_tripwired_leaf`. So
++  `SCRIPT_VERIFY_P2MR_EC_DISABLED`, `SCRIPT_VERIFY_P2MR_MLDSA_DISABLED`,
++  `SCRIPT_VERIFY_P2MR_NO_RESCUE` and the rescue lane have no effect on it, and the two new disabling
++  flags, read where `m_standing_leaf` is set, have none on any other leaf version. `m_standing_leaf` is
++  false unless that branch sets it.
++- Signatures and signature cache entries do not cross leaf versions (see
++  [Signature message](#signature-message)).
++- Policy adds `0xe4` to the leaf versions it limits; the exemptions of S1 and SLH1, and the rescue
++  template R1, are as before.
++- The mempool's check after a state turns covers spends through leaves of version `0xe4` too; the new
++  flags do not change the result for any other spend. The removal below `H5` looks at leaf version
++  `0xe4` and at nothing else.
++- The block signatures of the signet ([signet-pqblock.md](signet-pqblock.md) and
++  [signet-slhblock.md](signet-slhblock.md)) do not read script flags, and these rules do not touch
++  them.
++
++## Policy
++
++- While the next block is below the height, the mempool's script flags leave out
++  `SCRIPT_VERIFY_P2MR_STANDING`, so a spend through a leaf of version `0xe4` at depth one or more is
++  refused as one of an unknown leaf version (`Taproot version reserved for soft-fork upgrades`), with
++  `-acceptnonstdtxn=1` too. With the tip at `H5 - 2` such a spend is refused; with the tip at
++  `H5 - 1` a valid one is accepted: the policy checks run the rules of the next block, and the
++  consensus checks of the mempool, with the flags of the tip, pass the leaf as one of an unknown
++  version.
++- From the height, the mempool adds `SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED` and
++  `SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED` as they will apply to the next block, from the
++  confirmed UTXO set, in its policy and its consensus script checks: a tripwire spend that is in the
++  mempool and not in a block changes nothing. The reject reasons are
++  `mempool-script-verify-flag-failed (Elliptic curve signature checks are disabled in this leaf)` and
++  `mempool-script-verify-flag-failed (ML-DSA-44 signature checks are disabled in this leaf)`.
++- `IsWitnessStandard` treats `0xe4` as `0xc0`, `0xe0` and `0xe2`, at every height and at depth zero
++  too: witness elements of at most 80 bytes, except the signature chunks of templates S1 and SLH1 at
++  depth one or more, at their exact sizes. A leaf of version `0xe4` at depth one or more that uses
++  `OP_CHECKMLDSA44` or `OP_CHECKSLHDSA128S` is standard when it is S1 or SLH1, byte for byte, and not
++  otherwise; `<x-only key> OP_CHECKSIG` is ordinary tapscript. Template S2 is not standard in `0xe4`,
++  as in `0xe2`: it needs an elliptic curve and an ML-DSA-44 signature together, and cannot be spent
++  once either check is disabled. Annexes are not standard; the rescue template R1 is of leaf version
++  `0xe0` and of no other.
++- This is a policy change that holds before the rules activate, on every network, Ark-0 included: a
++  spend of a lone leaf of version `0xe4` (depth zero) with a witness element over 80 bytes, which a
++  node without these rules relays, is not standard here. As for `0xe0` and `0xe2`, the limit does not
++  depend on the height: a limit that started at the height would leave transactions in the mempool
++  that the next block's policy refuses, which the mempool would have to check again at that boundary.
++- When a block makes any of the four states turn from enabled to disabled (elliptic curve checks of
++  `0xe0` and `0xe2`, ML-DSA-44 checks of `0xe2`, and the two of `0xe4`), the mempool checks every
++  spend through a leaf of version `0xe0`, `0xe2` or `0xe4` at depth one or more again, once, with the
++  flags of the next block, its inputs read through the mempool, and removes those that fail, with
++  their descendants. During a reorganization it does so after the transactions of the disconnected
++  blocks are back, whenever any of the final states is disabled.
++- A reorganization that takes the next block below `H5` removes the spends through leaves of version
++  `0xe4` at depth one or more, with their descendants, whatever the leaf holds, `-acceptnonstdtxn=1`
++  or not. Spends at depth zero stay: they succeed at every height.
++
++## RPC and logs
++
++`getdeploymentinfo` lists `p2mr_standing`, a buried deployment with the height `H5`, and from that
++height `P2MR_STANDING` among the `script_flags` of a block. The two flags that depend on the UTXO set
++are not listed there.
++
++`gettripwireinfo` has a `standing` object where these rules are enabled, from the same snapshot as the
++rest: `height`, `leaf_version` (`"e4"`), `ec_tripwires` and `mldsa_tripwires`, each entry with
++`outpoint` and `state` (`unspent` while present; `missing` otherwise: spent, never created, or created
++at or above the height, which the UTXO set does not tell apart), then `ec_disabled_next_block` and
++`mldsa_disabled_next_block`. For the outputs the code fixes on Ark-0, an entry also has `label`, and
++`key` (the x-only key of the leaf) or `key_sha256` (the SHA256 of the ML-DSA-44 key). On Ark-0, while
++both outputs are present:
++
++```
++"standing": {
++  "height": 73000,
++  "leaf_version": "e4",
++  "ec_tripwires": [
++    {"outpoint": "4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1", "state": "unspent",
++     "key": "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0", "label": "BIP-341 NUMS"}
++  ],
++  "mldsa_tripwires": [
++    {"outpoint": "aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0", "state": "unspent",
++     "key_sha256": "591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805", "label": "NUMS ML-DSA-44"}
++  ],
++  "ec_disabled_next_block": false,
++  "mldsa_disabled_next_block": false
++}
++```
++
++The top-level `ec_disabled_next_block` belongs to leaf versions `0xe0` and `0xe2` and says nothing
++about `0xe4`.
++
++A node logs the rules at startup, with the outputs and their labels, for operators to compare. On
++Ark-0:
++
++```
++Signet P2MR standing tripwire rules from height 73000 in leaf version 0xe4; elliptic curve tripwire 4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1 (BIP-341 NUMS); ML-DSA-44 tripwire aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0 (NUMS ML-DSA-44, pk SHA256 591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805)
++P2MR SLH-DSA-SHA2-128s rules active from height 32000 (leaf versions 0xc0, 0xe0, 0xe2, 0xe4)
++```
++
++On another custom signet the line of the rules lists the outpoints given, without labels
++(`tripwires` where a list has more than one); on regtest it is logged, without the `Signet` prefix,
++when `-signetstanding` is given. The SLH-DSA line names `0xe4` wherever these rules are enabled. Where
++there are standing tripwire outputs, the node logs their state at startup, and again when the active
++chain reaches the height:
++
++```
++P2MR standing tripwire state at height <tip>: elliptic curve tripwire outputs <txid:vout> unspent; ML-DSA-44 tripwire outputs <txid:vout> unspent; in leaf version 0xe4, elliptic curve checks are enabled and ML-DSA-44 checks are enabled for the next block
++P2MR standing tripwire rules active from height <H5>, reached by block <hash>: elliptic curve tripwire outputs ...
++```
++
++with `missing` and `disabled` where they apply. It logs each spend of a standing tripwire output once
++the block that spends it is the tip of the active chain:
++
++```
++P2MR standing tripwire <txid:vout> (<label>) spent by <txid> in block <hash> (height N): elliptic curve checks in leaf version 0xe4 are disabled from height max(H5, N+1)
++P2MR standing tripwire <txid:vout> (<label>) spent by <txid> in block <hash> (height N): OP_CHECKMLDSA44 in leaf version 0xe4 is disabled from height max(H5, N+1)
++```
++
++or `are already disabled` and `is already disabled` when the check was disabled before the block. The
++label is there for the outputs the code fixes. Block proposals, blocks that fail, `VerifyDB`, the
++background chainstate of an assumeutxo snapshot and coinbase inputs log nothing.
++
++## Witness sizes of a three-leaf tree
++
++An example, which these rules do not require: a tree of three leaves of version `0xe4`, `<x-only key>
++OP_CHECKSIG` (34 bytes) at depth one, and templates S1 (1,322 bytes) and SLH1 (34 bytes) at depth two,
++so that no leaf sits at depth zero. Its control blocks start with `0xe5`: 33 bytes for the Schnorr leaf
++and 65 for the other two. With `SIGHASH_DEFAULT` signatures (one byte more with an explicit hash
++type), the witness of each path, counted as the validation weight budget counts it (the number of
++elements, and each element with its length prefix), is:
++
++| Path | Witness elements | Witness | Budget (witness + 50) | Used by the check |
++|---|---|---|---|---|
++| Schnorr, depth one | signature 64, leaf 34, control block 33 | 135 bytes (136) | 185 | 50 |
++| S1, depth two | signature chunks 520 x 4 and 340, leaf 1,322, control block 65 | 3,827 bytes (3,828) | 3,877 | 250 |
++| SLH1, depth two | signature chunks 520 x 15 and 56, leaf 34, control block 65 | 8,004 bytes (8,005) | 8,054 | 5,000 |
++
++Each path fits its budget with its one check. Which paths still work depends on the two states; the
++SLH1 path always does.
++
++## Limits
++
++- **The tripwires bound; they do not detect.** A check stops from the block after a tripwire output
++  is spent, which takes a forged signature for a key nobody holds, or a bug in the signature check. A
++  party that can forge in secret need not spend either output, and nothing here tells when, or
++  whether, either kind of key is broken.
++- **One block producer.** On a signet with one block signer, the operator can keep a tripwire spend
++  out of the chain. The tripwires do not make the operator trustworthy.
++- **An elliptic curve spend shows its key.** A spend through an elliptic curve leaf of version `0xe4`
++  shows the key in the mempool before it confirms, as on any network that uses such keys. A party that
++  could compute the secret key from it could replace the spend with a conflicting one at a higher fee
++  rate; no tripwire would see that, as no tripwire output need be spent.
++- **No way out for elliptic curve leaves.** There is no rescue lane in leaf version `0xe4`. An output
++  whose leaves of version `0xe4` all need an elliptic curve signature, such as one whose leaves are all
++  `<x-only key> OP_CHECKSIG`, is frozen once elliptic curve checks are disabled, for good unless a
++  reorganization undoes the tripwire spend. Freeing it would take rules that make invalid spends
++  valid: a hard fork.
+diff --git a/doc/p2mr.md b/doc/p2mr.md
+index ead665b..5a8b5b9 100644
+--- a/doc/p2mr.md
++++ b/doc/p2mr.md
+@@ -14,7 +14,9 @@ signatures in P2MR leaves. [p2mr-rescue.md](p2mr-rescue.md) describes the rescue
+ elliptic curve check of leaf version `0xe0` can pass with a proof of knowledge of the seed behind its
+ key instead of a signature. [p2mr-lattice-tripwire.md](p2mr-lattice-tripwire.md) describes leaf version
+ `0xe2`, whose elliptic curve checks follow those of `0xe0` and whose `OP_CHECKMLDSA44` checks stop
+-working once a lattice tripwire output is spent.
++working once a lattice tripwire output is spent. [p2mr-standing.md](p2mr-standing.md) describes leaf
++version `0xe4`, whose elliptic curve checks stop working once its elliptic curve tripwire output is
++spent, and its `OP_CHECKMLDSA44` checks once its ML-DSA-44 tripwire output is.
+ 
+ ## Output format
+ 
+@@ -62,8 +64,9 @@ Let `q` be the 32-byte witness program.
+ 10. For any other leaf version the spend succeeds without executing the script.
+     `SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION` makes this non-standard, so such spends
+     are rejected by the mempool but accepted in blocks. Leaf version `0xe0` is executed like `0xc0`
+-    once the P2MR tripwire rules apply ([p2mr-tripwire.md](p2mr-tripwire.md)), and leaf version
+-    `0xe2` once the P2MR lattice tripwire rules do ([p2mr-lattice-tripwire.md](p2mr-lattice-tripwire.md)).
++    once the P2MR tripwire rules apply ([p2mr-tripwire.md](p2mr-tripwire.md)), leaf version
++    `0xe2` once the P2MR lattice tripwire rules do ([p2mr-lattice-tripwire.md](p2mr-lattice-tripwire.md)),
++    and leaf version `0xe4` once the P2MR standing tripwire rules do ([p2mr-standing.md](p2mr-standing.md)).
+ 11. The signature message is the BIP 342 common signature message, unchanged. It commits to the
+     actual `OP_2 <root>` scriptPubKey through the spent scripts hash.
+ 
+-- 
+2.49.0.windows.1
+

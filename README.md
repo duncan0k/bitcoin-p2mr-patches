@@ -58,6 +58,7 @@ patches-m4r/        16 further patches, the experimental M4-R1 rescue lane, a ha
 patches-m4r-killswitch/ 1 patch on top of patches-m4r/: the rescue lane's kill switch, not part of the series
 patches-m4t/        10 further patches on top of patches-m4r/, the experimental M4-T series (leaf version 0xe2), on Ark-0 from height 55000 (see below)
 patches-m4b/        8 further patches on top of patches-m4t/, the experimental M4-B series (an SLH-DSA block signature) and the Ark-0 values of both, on Ark-0 from height 55000 (see below)
+patches-m5w/        11 further patches on top of patches-m4b/, the experimental standing leaf version 0xe4 (see below)
 SHA256SUMS          checksums of the patches
 SHA256SUMS-m05      checksums of the M0.5 patches
 SHA256SUMS-spacing  checksum of the retarget spacing patch
@@ -68,6 +69,7 @@ SHA256SUMS-m4       checksums of the M4-S patches
 SHA256SUMS-m4r      checksums of the M4-R patches; SHA256SUMS-m4r-killswitch for the kill switch
 SHA256SUMS-m4t      checksums of the M4-T patches
 SHA256SUMS-m4b      checksums of the M4-B patches
+SHA256SUMS-m5w      checksums of the patches of leaf version 0xe4
 apply.sh            clone v31.1, verify, apply the consensus series (or the sets SERIES names, in order), build, run the core tests
 ark0/               evidence pack and joining guide for the experimental custom signet (see below)
 contrib/k3s/        build, test and run the series inside a k3s cluster
@@ -1060,6 +1062,17 @@ holds them unchanged; that the signatures are valid is checked on a Mac with `co
 the same bytes, and joining the macOS builds twice gave the same universal file. As for Windows, a later
 build matches only with the same package versions and under `/work/src`: `contrib/cross/packages-*.txt`
 list the packages of the published builds.
+
+## Experimental leaf version 0xe4 (`patches-m5w/`)
+
+Eleven patches, 0114 to 0124, applied right after `patches-m4b/` (`apply.sh` refuses any other order). They
+add P2MR leaf version `0xe4` (`p2mr_standing`, a soft fork): from a height `H5` its leaves at depth one or
+more execute as `0xc0` does, and their elliptic curve checks, and separately their `OP_CHECKMLDSA44` checks,
+fail in every block whose parent leaves its own tripwire output missing. On Ark-0 these are the BIP-341 NUMS
+output of M3 and the NUMS output of M4-T, already on the chain, one in each group; the drill outputs are in
+neither. `H5` is 73000 in these patches and not final: the release fixes it. `doc/p2mr-standing.md` in the
+patched tree describes the rules; another custom signet gets them with `-signetstanding`. Exported with
+`git format-patch --start-number 114` and checked with `(cd patches-m5w && sha256sum -b *.patch) > SHA256SUMS-m5w`.
 
 ## Witness program (`witness/`)
 

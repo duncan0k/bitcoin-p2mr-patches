@@ -1,0 +1,858 @@
+From 80bbf7d470028eb5d07b827f1112e60579488657 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 04:15:48 -0700
+Subject: [PATCH 116/124] consensus: deploy P2MR leaf version 0xe4 with its
+ standing tripwire outputs, from H5 on Ark-0
+
+A buried deployment, p2mr_standing, the last of the buried deployments,
+sets SCRIPT_VERIFY_P2MR_STANDING on blocks at or above its height where
+P2MR is active too, so that P2MR leaves of leaf version 0xe4 execute
+there. Next to its height, P2MRStandingHeight, the consensus parameters
+gain two groups of tripwire outputs, p2mr_standing_ec_tripwires and
+p2mr_standing_mldsa_tripwires: from that height on, validation is to fail
+the elliptic curve checks in those leaves in every block whose parent
+leaves an output of the first group missing, and their OP_CHECKMLDSA44
+checks in every block whose parent leaves one of the second missing,
+which a later commit in this series implements. An output is present
+while it is unspent and was created below that height. The two groups are
+independent of each other and of the tripwires of leaf versions 0xe0 and
+0xe2, though an output may belong to several of them.
+
+- On the Ark-0 signet the height is ARK0_STANDING_HEIGHT, taken from the
+  new ARK0_H5, 73000, the activation height of the M5 rules on that
+  network. Each group holds exactly one output, an output nobody can
+  sign for that is already on the chain: the elliptic curve group the
+  BIP-341 NUMS output of leaf version 0xe0,
+  4319a38c...c3a0:1, created at 15748, with its key and label; the
+  ML-DSA-44 group the NUMS output of leaf version 0xe2, aac5a1fe...827c:0,
+  created at 39971, with the SHA256 of its key and its label. They are
+  taken one by one, not as the lists they come from: those also hold
+  drill outputs, whose spends must not disable the checks of leaf
+  version 0xe4. Static asserts keep the height above that of leaf version
+  0xe2, and so above those of OP_CHECKMLDSA44, of the tripwire of leaf
+  version 0xe0 and of OP_CHECKSLHDSA128S, and above the heights that
+  created both outputs; the ML-DSA-44 output is a constant array of one,
+  ARK0_STANDING_MLDSA_TRIPWIRES, asserted equal to the first lattice
+  tripwire output and its NUMS key. The node asserts at startup that each
+  group has one output.
+- Another custom signet gets the rules only from
+  -signetstanding=<height>@<txid:vout>[,...]@<txid:vout>[,...], the
+  elliptic curve outputs first, which needs -signetchallenge,
+  -signetmldsa44, -signettripwire and -signetslhdsa128s, with the heights
+  of the tripwire rules and of OP_CHECKSLHDSA128S at or below its own. It
+  does not need -signetlatticetripwire. The Ark-0 and the default signet
+  refuse it, and so does every other chain but regtest. An outpoint with
+  a null txid is refused, an outpoint named twice in one list too; an
+  outpoint may be named in both lists, and by -signettripwire and
+  -signetlatticetripwire as well, as Ark-0's are. The outpoint list
+  parser of -signettripwire and the null txid check of
+  -signetlatticetripwire are shared for that, unchanged.
+- Regtest activates leaf version 0xe4 where OP_CHECKMLDSA44, leaf version
+  0xe0 and OP_CHECKSLHDSA128S are all active, without tripwire outputs,
+  unless -testactivationheight=p2mr_standing@N or -signetstanding sets
+  it; a node refuses to start when the final height is below the final
+  height of p2mr_mldsa44, p2mr_tripwire or p2mr_slhdsa128s, for the
+  reason given for leaf version 0xe2. It does not follow leaf version
+  0xe2.
+- Mainnet, testnet3, testnet4 and the default signet never activate it.
+
+ValidDeployment now names DEPLOYMENT_P2MR_STANDING as the last buried
+deployment. getdeploymentinfo reports the deployment, and a signet node
+with the rules, or a regtest node given -signetstanding, logs the height
+and both groups at startup:
+
+  Signet P2MR standing tripwire rules from height 73000 in leaf version
+  0xe4; elliptic curve tripwire 4319a38c...c3a0:1 (BIP-341 NUMS);
+  ML-DSA-44 tripwire aac5a1fe...827c:0 (NUMS ML-DSA-44, pk SHA256
+  591dae31...2805)
+
+The startup line of OP_CHECKSLHDSA128S names leaf version 0xe4 among the
+leaf versions it executes in where the deployment is enabled; the
+functional tests that expect that line on regtest and on Ark-0, and the
+regtest deployment info of rpc_blockchain.py, follow.
+---
+ src/chainparams.cpp                           | 140 +++++++++++++++---
+ src/chainparamsbase.cpp                       |   3 +-
+ src/consensus/params.h                        |  24 ++-
+ src/deploymentinfo.cpp                        |   4 +
+ src/init.cpp                                  |  10 +-
+ src/kernel/chainparams.cpp                    | 132 ++++++++++++++---
+ src/kernel/chainparams.h                      |  71 +++++++++
+ src/rpc/blockchain.cpp                        |   1 +
+ src/validation.cpp                            |   7 +
+ .../feature_p2mr_lattice_tripwire.py          |   2 +-
+ .../feature_p2mr_lattice_tripwire_signet.py   |   2 +-
+ test/functional/feature_p2mr_slhdsa128s.py    |   5 +-
+ test/functional/rpc_blockchain.py             |   3 +-
+ 13 files changed, 355 insertions(+), 49 deletions(-)
+
+diff --git a/src/chainparams.cpp b/src/chainparams.cpp
+index cc360e1..54d8f75 100644
+--- a/src/chainparams.cpp
++++ b/src/chainparams.cpp
+@@ -22,6 +22,7 @@
+ #include <cstdint>
+ #include <limits>
+ #include <optional>
++#include <span>
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
+@@ -29,6 +30,25 @@
+ 
+ using util::SplitString;
+ 
++/** The outpoints of a tripwire option, <txid:vout>[,<txid:vout>...]: at least one, none of them twice. */
++static std::vector<COutPoint> ReadTripwireOutpoints(const std::string& name, const std::string& list, const std::string& malformed)
++{
++    std::vector<COutPoint> outpoints;
++    for (const std::string& item : SplitString(list, ',')) {
++        const auto colon{item.find(':')};
++        if (colon == std::string::npos) throw std::runtime_error(malformed);
++        const auto txid{Txid::FromHex(item.substr(0, colon))};
++        const auto vout{ToIntegral<uint32_t>(item.substr(colon + 1))};
++        if (!txid || !vout) throw std::runtime_error(malformed);
++        const COutPoint outpoint{*txid, *vout};
++        if (std::ranges::find(outpoints, outpoint) != outpoints.end()) {
++            throw std::runtime_error(strprintf("%s names %s more than once.", name, item));
++        }
++        outpoints.push_back(outpoint);
++    }
++    return outpoints;
++}
++
+ /**
+  * -signettripwire=<height>@<txid:vout>[,<txid:vout>...] (doc/p2mr-tripwire.md): the height from
+  * which P2MR leaves of leaf version 0xe0 execute, and the tripwire outputs; or, with
+@@ -51,20 +71,18 @@ static std::optional<CChainParams::TripwireOptions> ReadTripwireArg(const ArgsMa
+     if (*height < 1 || *height == std::numeric_limits<int>::max()) {
+         throw std::runtime_error(strprintf("%s height must be at least 1 and below %d, not %d.", name, std::numeric_limits<int>::max(), *height));
+     }
+-    CChainParams::TripwireOptions tripwire{.height = *height, .outpoints = {}};
+-    for (const std::string& item : SplitString(value.substr(at + 1), ',')) {
+-        const auto colon{item.find(':')};
+-        if (colon == std::string::npos) throw std::runtime_error(malformed);
+-        const auto txid{Txid::FromHex(item.substr(0, colon))};
+-        const auto vout{ToIntegral<uint32_t>(item.substr(colon + 1))};
+-        if (!txid || !vout) throw std::runtime_error(malformed);
+-        const COutPoint outpoint{*txid, *vout};
+-        if (std::ranges::find(tripwire.outpoints, outpoint) != tripwire.outpoints.end()) {
+-            throw std::runtime_error(strprintf("%s names %s more than once.", name, item));
++    return CChainParams::TripwireOptions{.height = *height, .outpoints = ReadTripwireOutpoints(name, value.substr(at + 1), malformed)};
++}
++
++/** Refuses an outpoint with a null txid: no output has it, and it is the prevout of every coinbase input. */
++static void RefuseNullTxid(const std::string& name, std::span<const COutPoint> outpoints)
++{
++    for (const COutPoint& outpoint : outpoints) {
++        if (outpoint.hash.IsNull()) {
++            throw std::runtime_error(strprintf("%s names %s:%u, whose txid is null: no output has it.",
++                                               name, outpoint.hash.ToString(), outpoint.n));
+         }
+-        tripwire.outpoints.push_back(outpoint);
+     }
+-    return tripwire;
+ }
+ 
+ /**
+@@ -75,15 +93,46 @@ static std::optional<CChainParams::TripwireOptions> ReadLatticeTripwireArg(const
+ {
+     auto lattice{ReadTripwireArg(args, "-signetlatticetripwire")};
+     if (!lattice) return std::nullopt;
+-    for (const COutPoint& outpoint : lattice->outpoints) {
+-        if (outpoint.hash.IsNull()) {
+-            throw std::runtime_error(strprintf("-signetlatticetripwire names %s:%u, whose txid is null: no output has it.",
+-                                               outpoint.hash.ToString(), outpoint.n));
+-        }
+-    }
++    RefuseNullTxid("-signetlatticetripwire", lattice->outpoints);
+     return lattice;
+ }
+ 
++/**
++ * -signetstanding=<height>@<txid:vout>[,<txid:vout>...]@<txid:vout>[,<txid:vout>...] (doc/p2mr-standing.md):
++ * the height from which P2MR leaves of leaf version 0xe4 execute, their elliptic curve tripwire outputs
++ * and their ML-DSA-44 tripwire outputs, each list in the syntax of -signettripwire. nullopt without it.
++ * An outpoint with a null txid is refused, as by -signetlatticetripwire. An outpoint may appear in both
++ * lists, and in -signettripwire and -signetlatticetripwire too.
++ */
++static std::optional<CChainParams::StandingOptions> ReadStandingArg(const ArgsManager& args)
++{
++    const std::string name{"-signetstanding"};
++    const auto values{args.GetArgs(name)};
++    if (values.empty()) return std::nullopt;
++    if (values.size() != 1) {
++        throw std::runtime_error(strprintf("%s cannot be multiple values.", name));
++    }
++    const auto& value{values[0]};
++    const std::string malformed{strprintf("%s must be <height>@<txid:vout>[,<txid:vout>...]@<txid:vout>[,<txid:vout>...], not '%s'.", name, value)};
++    const auto first{value.find('@')};
++    if (first == std::string::npos) throw std::runtime_error(malformed);
++    const auto second{value.find('@', first + 1)};
++    if (second == std::string::npos) throw std::runtime_error(malformed);
++    const auto height{ToIntegral<int32_t>(value.substr(0, first))};
++    if (!height) throw std::runtime_error(malformed);
++    if (*height < 1 || *height == std::numeric_limits<int>::max()) {
++        throw std::runtime_error(strprintf("%s height must be at least 1 and below %d, not %d.", name, std::numeric_limits<int>::max(), *height));
++    }
++    CChainParams::StandingOptions standing{
++        .height = *height,
++        .ec_outpoints = ReadTripwireOutpoints(name, value.substr(first + 1, second - first - 1), malformed),
++        .mldsa_outpoints = ReadTripwireOutpoints(name, value.substr(second + 1), malformed),
++    };
++    RefuseNullTxid(name, standing.ec_outpoints);
++    RefuseNullTxid(name, standing.mldsa_outpoints);
++    return standing;
++}
++
+ void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& options)
+ {
+     if (!args.GetArgs("-signetseednode").empty()) {
+@@ -104,7 +153,8 @@ void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& option
+     // genesis block and message start): none of the options that change the rules of a custom signet
+     // may change its rules.
+     if (options.challenge && IsDefaultSignetChallenge(*options.challenge)) {
+-        for (const char* arg : {"-signetpowtargetspacing", "-signetpqblock", "-signetslhblock", "-signetmldsa44", "-signetslhdsa128s", "-signettripwire", "-signetrescue", "-signetlatticetripwire"}) {
++        for (const char* arg : {"-signetpowtargetspacing", "-signetpqblock", "-signetslhblock", "-signetmldsa44", "-signetslhdsa128s", "-signettripwire", "-signetrescue", "-signetlatticetripwire",
++                                "-signetstanding"}) {
+             if (!args.GetArgs(arg).empty()) {
+                 throw std::runtime_error(strprintf("%s cannot be used on the default signet, whose rules are fixed in the code.", arg));
+             }
+@@ -317,6 +367,33 @@ void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& option
+         }
+         options.lattice_tripwire = std::move(*lattice);
+     }
++    // Leaf version 0xe4 (doc/p2mr-standing.md) runs OP_CHECKMLDSA44 and OP_CHECKSLHDSA128S, and
++    // gettripwireinfo reports its state next to that of the tripwire rules of leaf version 0xe0, which
++    // it therefore needs: all three come at or before it. It does not need leaf version 0xe2.
++    if (auto standing{ReadStandingArg(args)}) {
++        if (!options.challenge) {
++            throw std::runtime_error("-signetstanding requires -signetchallenge.");
++        }
++        if (IsArk0SignetChallenge(*options.challenge)) {
++            throw std::runtime_error("-signetstanding cannot be used on the Ark-0 signet, whose rules are fixed in the code.");
++        }
++        if (!options.mldsa44_height) {
++            throw std::runtime_error("-signetstanding requires -signetmldsa44.");
++        }
++        if (!options.tripwire) {
++            throw std::runtime_error("-signetstanding requires -signettripwire.");
++        }
++        if (!options.slhdsa128s_height) {
++            throw std::runtime_error("-signetstanding requires -signetslhdsa128s.");
++        }
++        if (standing->height < options.tripwire->height) {
++            throw std::runtime_error(strprintf("-signetstanding height must be at or above the -signettripwire height %d, not %d.", options.tripwire->height, standing->height));
++        }
++        if (standing->height < *options.slhdsa128s_height) {
++            throw std::runtime_error(strprintf("-signetstanding height must be at or above the -signetslhdsa128s height %d, not %d.", *options.slhdsa128s_height, standing->height));
++        }
++        options.standing = std::move(*standing);
++    }
+ }
+ 
+ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
+@@ -369,6 +446,17 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
+         }
+         options.lattice_tripwire = std::move(*lattice);
+     }
++    // -signetstanding (doc/p2mr-standing.md) sets the height of p2mr_standing. Leaf version 0xe4 runs
++    // OP_CHECKMLDSA44 and OP_CHECKSLHDSA128S, and the mempool's removals below the heights of the two
++    // opcodes leave its spends to the removal below its own height: its final height, given by either
++    // option or by default the highest of the three below (kernel/chainparams.cpp), must be at or above
++    // the final heights of p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s.
++    if (auto standing{ReadStandingArg(args)}) {
++        if (options.activation_heights.contains(Consensus::DEPLOYMENT_P2MR_STANDING)) {
++            throw std::runtime_error("-signetstanding sets the height of p2mr_standing, which -testactivationheight cannot set too.");
++        }
++        options.standing = std::move(*standing);
++    }
+     {
+         const auto height_of{[&](Consensus::BuriedDeployment dep) {
+             const auto it{options.activation_heights.find(dep)};
+@@ -388,6 +476,17 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
+                 throw std::runtime_error(strprintf("The p2mr_lattice_tripwire height must be at or above the %s height %d, not %d.", name, height, lattice_height));
+             }
+         }
++        const auto explicit_standing{options.activation_heights.find(Consensus::DEPLOYMENT_P2MR_STANDING)};
++        const int standing_height{options.standing ? options.standing->height :
++                                  explicit_standing != options.activation_heights.end() ? explicit_standing->second :
++                                                                                          std::max({mldsa44_height, tripwire_height, slhdsa128s_height})};
++        for (const auto& [name, height] : {std::pair{"p2mr_mldsa44", mldsa44_height},
++                                           std::pair{"p2mr_tripwire", tripwire_height},
++                                           std::pair{"p2mr_slhdsa128s", slhdsa128s_height}}) {
++            if (standing_height < height) {
++                throw std::runtime_error(strprintf("The p2mr_standing height must be at or above the %s height %d, not %d.", name, height, standing_height));
++            }
++        }
+     }
+     // The P2MR rescue lane (doc/p2mr-rescue.md) follows the final height of p2mr_tripwire, once both
+     // -testactivationheight and -signettripwire are read; an explicit height must not be below it.
+@@ -469,6 +568,9 @@ std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, c
+     if (chain != ChainType::SIGNET && chain != ChainType::REGTEST && args.IsArgSet("-signetlatticetripwire")) {
+         throw std::runtime_error("-signetlatticetripwire can only be used with signet or regtest.");
+     }
++    if (chain != ChainType::SIGNET && chain != ChainType::REGTEST && args.IsArgSet("-signetstanding")) {
++        throw std::runtime_error("-signetstanding can only be used with signet or regtest.");
++    }
+     switch (chain) {
+     case ChainType::MAIN:
+         return CChainParams::Main();
+diff --git a/src/chainparamsbase.cpp b/src/chainparamsbase.cpp
+index a095664..67fa061 100644
+--- a/src/chainparamsbase.cpp
++++ b/src/chainparamsbase.cpp
+@@ -16,7 +16,7 @@ void SetupChainParamsBaseOptions(ArgsManager& argsman)
+     argsman.AddArg("-chain=<chain>", "Use the chain <chain> (default: main). Allowed values: " LIST_CHAIN_NAMES, ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-regtest", "Enter regression test mode, which uses a special chain in which blocks can be solved instantly. "
+                  "This is intended for regression testing tools and app development. Equivalent to -chain=regtest.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+-    argsman.AddArg("-testactivationheight=name@height.", "Set the activation height of 'name' (segwit, bip34, dersig, cltv, csv, p2mr, p2mr_mldsa44, p2mr_tripwire, p2mr_slhdsa128s, p2mr_rescue, p2mr_lattice_tripwire). (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
++    argsman.AddArg("-testactivationheight=name@height.", "Set the activation height of 'name' (segwit, bip34, dersig, cltv, csv, p2mr, p2mr_mldsa44, p2mr_tripwire, p2mr_slhdsa128s, p2mr_rescue, p2mr_lattice_tripwire, p2mr_standing). (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-testnet", "Use the testnet3 chain. Equivalent to -chain=test. Support for testnet3 is deprecated and will be removed in an upcoming release. Consider moving to testnet4 now by using -testnet4.", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-testnet4", "Use the testnet4 chain. Equivalent to -chain=testnet4.", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-vbparams=deployment:start:end[:min_activation_height]", "Use given start/end times and min_activation_height for specified version bits deployment (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+@@ -30,6 +30,7 @@ void SetupChainParamsBaseOptions(ArgsManager& argsman)
+     argsman.AddArg("-signetslhblock=<pubkey>@<height>", "Require every block at or above <height> (at least 1, and at or above the -signetpqblock height) to also carry an SLH-DSA-SHA2-128s signature by <pubkey> (32 bytes, hex) in the coinbase output right before its witness commitment output; see doc/signet-slhblock.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. Requires -signetchallenge and -signetpqblock, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetrescue=<height>", "Open the P2MR rescue lane from <height> (at least 1, and at or above the -signettripwire height) on: in executed P2MR leaves of leaf version 0xe0, an elliptic curve signature check whose signature is a rescue token is checked with the rescue proof in the input's annex; see doc/p2mr-rescue.md. This relaxes the rules (a hard fork): every node must use the same value before the chain reaches <height>. Requires -signetchallenge and -signettripwire, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetlatticetripwire=<height>@<txid:vout>[,<txid:vout>...]", "Execute P2MR leaves of leaf version 0xe2 from <height> (at least 1) on, their elliptic curve signature checks following the tripwire of leaf version 0xe0, and from there fail their OP_CHECKMLDSA44 checks with a non-empty signature in every block whose parent leaves one of these lattice tripwire outputs missing: spent, never created, or created at or above <height>; see doc/p2mr-lattice-tripwire.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. On a signet it requires -signetchallenge, -signetmldsa44, -signettripwire and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code; on regtest it sets the height of p2mr_lattice_tripwire, which must be at or above those of p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s (only for signet and regtest networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
++    argsman.AddArg("-signetstanding=<height>@<txid:vout>[,<txid:vout>...]@<txid:vout>[,<txid:vout>...]", "Execute P2MR leaves of leaf version 0xe4 from <height> (at least 1) on, and from there fail their elliptic curve signature checks in every block whose parent leaves one of the first list of tripwire outputs missing, and their OP_CHECKMLDSA44 checks with a non-empty signature in every block whose parent leaves one of the second list missing: spent, never created, or created at or above <height>; see doc/p2mr-standing.md. The outputs may also be tripwire outputs of -signettripwire or -signetlatticetripwire. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. On a signet it requires -signetchallenge, -signetmldsa44, -signettripwire and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code; on regtest it sets the height of p2mr_standing, which must be at or above those of p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s (only for signet and regtest networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetslhdsa128s=<height>", "Execute OP_CHECKSLHDSA128S in P2MR leaves from <height> (at least 1) on; see doc/p2mr-slhdsa128s.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. Requires -signetchallenge, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+ }
+ 
+diff --git a/src/consensus/params.h b/src/consensus/params.h
+index ce35091..6beeb61 100644
+--- a/src/consensus/params.h
++++ b/src/consensus/params.h
+@@ -37,8 +37,9 @@ enum BuriedDeployment : int16_t {
+     DEPLOYMENT_P2MR_SLHDSA128S,
+     DEPLOYMENT_P2MR_RESCUE,
+     DEPLOYMENT_P2MR_LATTICE_TRIPWIRE,
++    DEPLOYMENT_P2MR_STANDING,
+ };
+-constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_P2MR_LATTICE_TRIPWIRE; }
++constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_P2MR_STANDING; }
+ 
+ enum DeploymentPos : uint16_t {
+     DEPLOYMENT_TESTDUMMY,
+@@ -196,6 +197,14 @@ struct Params {
+      * -signetlatticetripwire, and regtest. Never below P2MRTripwireHeight or
+      * P2MRSLHDSA128SHeight. */
+     int P2MRLatticeTripwireHeight;
++    /** Block height at which P2MR leaves of leaf version 0xe4 execute, and from which their
++     * elliptic curve signature checks fail in every block whose parent leaves one of the standing
++     * elliptic curve tripwire outputs missing, and their OP_CHECKMLDSA44 checks in every block whose
++     * parent leaves one of the standing ML-DSA-44 tripwire outputs missing (doc/p2mr-standing.md).
++     * std::numeric_limits<int>::max() on every chain but the Ark-0 signet (from
++     * ARK0_STANDING_HEIGHT, H5), a custom signet given -signetstanding, and regtest. Never below
++     * P2MRMLDSA44Height, P2MRTripwireHeight or P2MRSLHDSA128SHeight. */
++    int P2MRStandingHeight;
+     /** The network id rescue proofs are bound to: SHA256 of the signet challenge on a signet,
+      * SHA256("regtest") on regtest, unset elsewhere (doc/p2mr-rescue.md). */
+     std::optional<uint256> p2mr_rescue_network_id;
+@@ -257,6 +266,17 @@ struct Params {
+      * non-empty signature in P2MR leaves of leaf version 0xe2.
+      */
+     std::vector<P2MRLatticeTripwire> p2mr_lattice_tripwires{};
++    /**
++     * The two groups of tripwire outputs of the standing rules (doc/p2mr-standing.md), each
++     * independent of the other and of the groups above, though an output may belong to several.
++     * One is present while it is an unspent output created below P2MRStandingHeight; from that
++     * height on, a block whose parent leaves any output of the first group missing fails elliptic
++     * curve signature checks in P2MR leaves of leaf version 0xe4, and one whose parent leaves any
++     * output of the second group missing fails their OP_CHECKMLDSA44 checks with a non-empty
++     * signature. On the Ark-0 signet each group has exactly one output.
++     */
++    std::vector<P2MRTripwire> p2mr_standing_ec_tripwires{};
++    std::vector<P2MRLatticeTripwire> p2mr_standing_mldsa_tripwires{};
+     /** The timespan the retarget for the block at `height` measures against. */
+     int64_t PowTargetTimespan(int64_t height) const
+     {
+@@ -302,6 +322,8 @@ struct Params {
+             return P2MRRescueHeight;
+         case DEPLOYMENT_P2MR_LATTICE_TRIPWIRE:
+             return P2MRLatticeTripwireHeight;
++        case DEPLOYMENT_P2MR_STANDING:
++            return P2MRStandingHeight;
+         } // no default case, so the compiler can warn about missing cases
+         return std::numeric_limits<int>::max();
+     }
+diff --git a/src/deploymentinfo.cpp b/src/deploymentinfo.cpp
+index 14ce398..84a4752 100644
+--- a/src/deploymentinfo.cpp
++++ b/src/deploymentinfo.cpp
+@@ -45,6 +45,8 @@ std::string DeploymentName(Consensus::BuriedDeployment dep)
+         return "p2mr_rescue";
+     case Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE:
+         return "p2mr_lattice_tripwire";
++    case Consensus::DEPLOYMENT_P2MR_STANDING:
++        return "p2mr_standing";
+     } // no default case, so the compiler can warn about missing cases
+     return "";
+ }
+@@ -73,6 +75,8 @@ std::optional<Consensus::BuriedDeployment> GetBuriedDeployment(const std::string
+         return Consensus::BuriedDeployment::DEPLOYMENT_P2MR_RESCUE;
+     } else if (name == "p2mr_lattice_tripwire") {
+         return Consensus::BuriedDeployment::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE;
++    } else if (name == "p2mr_standing") {
++        return Consensus::BuriedDeployment::DEPLOYMENT_P2MR_STANDING;
+     }
+     return std::nullopt;
+ }
+diff --git a/src/init.cpp b/src/init.cpp
+index 09bf332..71b4d28 100644
+--- a/src/init.cpp
++++ b/src/init.cpp
+@@ -965,11 +965,13 @@ bool AppInitParameterInteraction(const ArgsManager& args)
+     }
+     // OP_CHECKSLHDSA128S in P2MR leaves (doc/p2mr-slhdsa128s.md) is only enabled on a signet given
+     // -signetslhdsa128s, on regtest, and on the Ark-0 signet from ARK0_SLHDSA128S_HEIGHT. It executes
+-    // in the leaf versions that execute as tapscript: 0xc0, 0xe0 from the P2MR tripwire height, and 0xe2
+-    // from the P2MR lattice tripwire height where that has one.
++    // in the leaf versions that execute as tapscript: 0xc0, 0xe0 from the P2MR tripwire height, 0xe2 from
++    // the P2MR lattice tripwire height where that has one, and 0xe4 from the height of the standing rules
++    // (doc/p2mr-standing.md) where that has one.
+     if (DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_P2MR_SLHDSA128S)) {
+-        LogInfo("P2MR SLH-DSA-SHA2-128s rules active from height %d (leaf versions 0xc0, 0xe0%s)", chainparams.GetConsensus().P2MRSLHDSA128SHeight,
+-                DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE) ? ", 0xe2" : "");
++        LogInfo("P2MR SLH-DSA-SHA2-128s rules active from height %d (leaf versions 0xc0, 0xe0%s%s)", chainparams.GetConsensus().P2MRSLHDSA128SHeight,
++                DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE) ? ", 0xe2" : "",
++                DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_P2MR_STANDING) ? ", 0xe4" : "");
+     }
+     // The P2MR rescue lane (doc/p2mr-rescue.md) is only open on a signet given -signetrescue, on
+     // regtest, and on the Ark-0 signet from ARK0_RESCUE_HEIGHT, where a node logs "Signet P2MR rescue
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index 8608730..886780a 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -127,12 +127,12 @@ static const std::vector<Consensus::P2MRTripwire> ARK0_TRIPWIRE_OUTPOINTS{
+     },
+ };
+ 
+-//! The lattice tripwire outputs of the Ark-0 signet, ARK0_LATTICE_TRIPWIRES in kernel/chainparams.h,
+-//! as consensus parameters, each with the SHA256 of its key and its label.
+-static std::vector<Consensus::P2MRLatticeTripwire> Ark0LatticeTripwireOutpoints()
++//! Lattice tripwire outputs of the Ark-0 signet as kernel/chainparams.h fixes them, ARK0_LATTICE_TRIPWIRES
++//! or ARK0_STANDING_MLDSA_TRIPWIRES, as consensus parameters, each with the SHA256 of its key and its label.
++static std::vector<Consensus::P2MRLatticeTripwire> Ark0LatticeTripwireOutpoints(std::span<const Ark0LatticeTripwire> outputs)
+ {
+     std::vector<Consensus::P2MRLatticeTripwire> tripwires;
+-    for (const Ark0LatticeTripwire& t : ARK0_LATTICE_TRIPWIRES) {
++    for (const Ark0LatticeTripwire& t : outputs) {
+         // SHA256 in the byte order it is printed in, as HexStr gives it back.
+         const std::vector<unsigned char> key_hash{ParseHex(t.key_sha256)};
+         uint256 key_sha256;
+@@ -146,6 +146,16 @@ static std::vector<Consensus::P2MRLatticeTripwire> Ark0LatticeTripwireOutpoints(
+     return tripwires;
+ }
+ 
++//! The elliptic curve tripwire output of the standing rules of the Ark-0 signet (doc/p2mr-standing.md):
++//! the BIP-341 NUMS output of ARK0_TRIPWIRE_OUTPOINTS, taken alone. The drill output next to it there
++//! is not one: its spend must not disable the elliptic curve checks of leaf version 0xe4.
++static std::vector<Consensus::P2MRTripwire> Ark0StandingECTripwires()
++{
++    const Consensus::P2MRTripwire& nums{ARK0_TRIPWIRE_OUTPOINTS.front()};
++    assert(nums.label == "BIP-341 NUMS" && std::ranges::equal(nums.key, XOnlyPubKey::NUMS_H));
++    return {nums};
++}
++
+ bool IsArk0SignetChallenge(std::span<const uint8_t> challenge)
+ {
+     return std::ranges::equal(challenge, ARK0_SIGNET_CHALLENGE);
+@@ -163,6 +173,32 @@ uint256 P2MRRescueNetworkId(std::span<const unsigned char> data)
+     return id;
+ }
+ 
++//! A tripwire output with an x-only key as the logs give it: the outpoint, with the label of one the code
++//! fixes and the SHA256 of its key unless the key is the BIP-341 NUMS point.
++static std::string DescribeTripwireOutput(const Consensus::P2MRTripwire& tripwire)
++{
++    std::string output{strprintf("%s:%u", tripwire.outpoint.hash.ToString(), tripwire.outpoint.n)};
++    if (!tripwire.label.empty() && std::ranges::equal(tripwire.key, XOnlyPubKey::NUMS_H)) {
++        output += strprintf(" (%s)", tripwire.label);
++    } else if (!tripwire.label.empty()) {
++        std::array<unsigned char, CSHA256::OUTPUT_SIZE> key_hash;
++        CSHA256().Write(tripwire.key.data(), tripwire.key.size()).Finalize(key_hash.data());
++        output += strprintf(" (%s key SHA256 %s)", tripwire.label, HexStr(key_hash));
++    }
++    return output;
++}
++
++//! A tripwire output with an ML-DSA-44 key as the logs give it: the outpoint, with the label and the
++//! SHA256 of the key of one the code fixes.
++static std::string DescribeLatticeTripwireOutput(const Consensus::P2MRLatticeTripwire& tripwire)
++{
++    std::string output{strprintf("%s:%u", tripwire.outpoint.hash.ToString(), tripwire.outpoint.n)};
++    if (!tripwire.label.empty() && tripwire.key_sha256) {
++        output += strprintf(" (%s, pk SHA256 %s)", tripwire.label, HexStr(*tripwire.key_sha256));
++    }
++    return output;
++}
++
+ //! The P2MR tripwire rules as a node logs them at startup, so that the nodes of one network can
+ //! compare them (doc/p2mr-tripwire.md): the height, and each tripwire outpoint, with the label of
+ //! one the code fixes and the SHA256 of its key unless the key is the BIP-341 NUMS point.
+@@ -170,15 +206,7 @@ static std::string DescribeTripwireRules(const Consensus::Params& consensus)
+ {
+     std::vector<std::string> outputs;
+     for (const auto& tripwire : consensus.p2mr_tripwires) {
+-        std::string output{strprintf("%s:%u", tripwire.outpoint.hash.ToString(), tripwire.outpoint.n)};
+-        if (!tripwire.label.empty() && std::ranges::equal(tripwire.key, XOnlyPubKey::NUMS_H)) {
+-            output += strprintf(" (%s)", tripwire.label);
+-        } else if (!tripwire.label.empty()) {
+-            std::array<unsigned char, CSHA256::OUTPUT_SIZE> key_hash;
+-            CSHA256().Write(tripwire.key.data(), tripwire.key.size()).Finalize(key_hash.data());
+-            output += strprintf(" (%s key SHA256 %s)", tripwire.label, HexStr(key_hash));
+-        }
+-        outputs.push_back(std::move(output));
++        outputs.push_back(DescribeTripwireOutput(tripwire));
+     }
+     return strprintf("P2MR tripwire rules from height %d in leaf version 0x%02x; %s", consensus.P2MRTripwireHeight, P2MR_LEAF_TRIPWIRED,
+                      outputs.empty() ? "no tripwire outputs" : "tripwire outputs " + util::Join(outputs, " and "));
+@@ -188,16 +216,25 @@ std::string DescribeLatticeTripwireRules(const Consensus::Params& consensus)
+ {
+     std::vector<std::string> outputs;
+     for (const auto& tripwire : consensus.p2mr_lattice_tripwires) {
+-        std::string output{strprintf("%s:%u", tripwire.outpoint.hash.ToString(), tripwire.outpoint.n)};
+-        if (!tripwire.label.empty() && tripwire.key_sha256) {
+-            output += strprintf(" (%s, pk SHA256 %s)", tripwire.label, HexStr(*tripwire.key_sha256));
+-        }
+-        outputs.push_back(std::move(output));
++        outputs.push_back(DescribeLatticeTripwireOutput(tripwire));
+     }
+     return strprintf("P2MR lattice tripwire rules from height %d in leaf version 0x%02x; %s", consensus.P2MRLatticeTripwireHeight,
+                      P2MR_LEAF_LATTICE_TRIPWIRED, outputs.empty() ? "no lattice tripwire outputs" : "tripwire outputs " + util::Join(outputs, ", "));
+ }
+ 
++std::string DescribeStandingRules(const Consensus::Params& consensus)
++{
++    std::vector<std::string> ec;
++    for (const auto& tripwire : consensus.p2mr_standing_ec_tripwires) ec.push_back(DescribeTripwireOutput(tripwire));
++    std::vector<std::string> mldsa;
++    for (const auto& tripwire : consensus.p2mr_standing_mldsa_tripwires) mldsa.push_back(DescribeLatticeTripwireOutput(tripwire));
++    const auto group{[](const std::vector<std::string>& outputs) {
++        return strprintf("tripwire%s %s", outputs.size() == 1 ? "" : "s", outputs.empty() ? std::string{"none"} : util::Join(outputs, ", "));
++    }};
++    return strprintf("P2MR standing tripwire rules from height %d in leaf version 0x%02x; elliptic curve %s; ML-DSA-44 %s",
++                     consensus.P2MRStandingHeight, P2MR_LEAF_STANDING, group(ec), group(mldsa));
++}
++
+ static CBlock CreateGenesisBlock(const char* pszTimestamp, const CScript& genesisOutputScript, uint32_t nTime, uint32_t nNonce, uint32_t nBits, int32_t nVersion, const CAmount& genesisReward)
+ {
+     CMutableTransaction txNew;
+@@ -263,6 +300,7 @@ public:
+         consensus.P2MRSLHDSA128SHeight = std::numeric_limits<int>::max(); // nor does OP_CHECKSLHDSA128S
+         consensus.P2MRRescueHeight = std::numeric_limits<int>::max(); // nor does the P2MR rescue lane
+         consensus.P2MRLatticeTripwireHeight = std::numeric_limits<int>::max(); // nor do lattice tripwired leaves
++        consensus.P2MRStandingHeight = std::numeric_limits<int>::max(); // nor do standing leaves
+         consensus.MinBIP9WarningHeight = 483840; // segwit activation height + miner confirmation window
+         consensus.powLimit = uint256{"00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+         consensus.nPowTargetTimespan = 14 * 24 * 60 * 60; // two weeks
+@@ -400,6 +438,7 @@ public:
+         consensus.P2MRSLHDSA128SHeight = std::numeric_limits<int>::max(); // nor does OP_CHECKSLHDSA128S
+         consensus.P2MRRescueHeight = std::numeric_limits<int>::max(); // nor does the P2MR rescue lane
+         consensus.P2MRLatticeTripwireHeight = std::numeric_limits<int>::max(); // nor do lattice tripwired leaves
++        consensus.P2MRStandingHeight = std::numeric_limits<int>::max(); // nor do standing leaves
+         consensus.MinBIP9WarningHeight = 836640; // segwit activation height + miner confirmation window
+         consensus.powLimit = uint256{"00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+         consensus.nPowTargetTimespan = 14 * 24 * 60 * 60; // two weeks
+@@ -513,6 +552,7 @@ public:
+         consensus.P2MRSLHDSA128SHeight = std::numeric_limits<int>::max(); // nor does OP_CHECKSLHDSA128S
+         consensus.P2MRRescueHeight = std::numeric_limits<int>::max(); // nor does the P2MR rescue lane
+         consensus.P2MRLatticeTripwireHeight = std::numeric_limits<int>::max(); // nor do lattice tripwired leaves
++        consensus.P2MRStandingHeight = std::numeric_limits<int>::max(); // nor do standing leaves
+         consensus.MinBIP9WarningHeight = 0;
+         consensus.powLimit = uint256{"00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+         consensus.nPowTargetTimespan = 14 * 24 * 60 * 60; // two weeks
+@@ -737,12 +777,42 @@ public:
+             }
+         } else if (IsArk0SignetChallenge(bin)) {
+             consensus.P2MRLatticeTripwireHeight = ARK0_LATTICE_TRIPWIRE_HEIGHT;
+-            consensus.p2mr_lattice_tripwires = Ark0LatticeTripwireOutpoints();
++            consensus.p2mr_lattice_tripwires = Ark0LatticeTripwireOutpoints(ARK0_LATTICE_TRIPWIRES);
+         }
+         if (consensus.P2MRLatticeTripwireHeight != std::numeric_limits<int>::max()) {
+             // Every node of the network needs the same values: log what an operator can compare.
+             LogInfo("Signet %s", DescribeLatticeTripwireRules(consensus));
+         }
++        // Leaf version 0xe4 and its two groups of tripwire outputs (doc/p2mr-standing.md): on a custom
++        // signet only as -signetstanding gives them, which ReadSigNetArgs refuses on Ark-0 and on the
++        // default signet, and accepts only with OP_CHECKMLDSA44, the tripwire rules of leaf version 0xe0
++        // and OP_CHECKSLHDSA128S active at or before its height. On Ark-0 from ARK0_STANDING_HEIGHT, H5,
++        // with one output in each group, fixed in the code.
++        consensus.P2MRStandingHeight = std::numeric_limits<int>::max();
++        if (options.standing) {
++            assert(options.challenge && !IsArk0SignetChallenge(*options.challenge) && !IsDefaultSignetChallenge(*options.challenge));
++            assert(options.mldsa44_height && options.tripwire && options.slhdsa128s_height);
++            assert(*options.mldsa44_height < options.tripwire->height && options.tripwire->height <= options.standing->height);
++            assert(*options.slhdsa128s_height <= options.standing->height);
++            consensus.P2MRStandingHeight = options.standing->height;
++            for (const COutPoint& outpoint : options.standing->ec_outpoints) {
++                consensus.p2mr_standing_ec_tripwires.push_back(Consensus::P2MRTripwire{.outpoint = outpoint});
++            }
++            for (const COutPoint& outpoint : options.standing->mldsa_outpoints) {
++                consensus.p2mr_standing_mldsa_tripwires.push_back(Consensus::P2MRLatticeTripwire{.outpoint = outpoint});
++            }
++        } else if (IsArk0SignetChallenge(bin)) {
++            consensus.P2MRStandingHeight = ARK0_STANDING_HEIGHT;
++            // One output in each group, each taken alone from the outputs of leaf versions 0xe0 and 0xe2:
++            // their lists also hold drill outputs, whose spends must not reach leaf version 0xe4.
++            consensus.p2mr_standing_ec_tripwires = Ark0StandingECTripwires();
++            consensus.p2mr_standing_mldsa_tripwires = Ark0LatticeTripwireOutpoints(ARK0_STANDING_MLDSA_TRIPWIRES);
++            assert(consensus.p2mr_standing_ec_tripwires.size() == 1 && consensus.p2mr_standing_mldsa_tripwires.size() == 1);
++        }
++        if (consensus.P2MRStandingHeight != std::numeric_limits<int>::max()) {
++            // Every node of the network needs the same values: log what an operator can compare.
++            LogInfo("Signet %s", DescribeStandingRules(consensus));
++        }
+         consensus.nPowTargetTimespan = 14 * 24 * 60 * 60; // two weeks
+         consensus.nPowTargetSpacing = 10 * 60;
+         // A different target spacing for the retargets from a height on.
+@@ -891,6 +961,7 @@ public:
+         consensus.P2MRSLHDSA128SHeight = 0; // Always active unless overridden
+         consensus.P2MRRescueHeight = 0; // Follows the final p2mr_tripwire height unless overridden, see below
+         consensus.P2MRLatticeTripwireHeight = 0; // Follows the final p2mr_tripwire and p2mr_slhdsa128s heights unless overridden, see below
++        consensus.P2MRStandingHeight = 0; // Follows the final p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s heights unless overridden, see below
+         consensus.MinBIP9WarningHeight = 0;
+         consensus.powLimit = uint256{"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+         consensus.nPowTargetTimespan = 24 * 60 * 60; // one day
+@@ -960,6 +1031,9 @@ public:
+             case Consensus::BuriedDeployment::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE:
+                 consensus.P2MRLatticeTripwireHeight = int{height};
+                 break;
++            case Consensus::BuriedDeployment::DEPLOYMENT_P2MR_STANDING:
++                consensus.P2MRStandingHeight = int{height};
++                break;
+             }
+         }
+         // -signettripwire (doc/p2mr-tripwire.md), which ReadRegTestArgs accepts only without a
+@@ -997,6 +1071,26 @@ public:
+                consensus.P2MRLatticeTripwireHeight >= consensus.P2MRTripwireHeight &&
+                consensus.P2MRLatticeTripwireHeight >= consensus.P2MRSLHDSA128SHeight);
+         if (opts.lattice_tripwire) LogInfo("%s", DescribeLatticeTripwireRules(consensus));
++        // Leaf version 0xe4 (doc/p2mr-standing.md) executes where OP_CHECKMLDSA44, leaf version 0xe0 and
++        // OP_CHECKSLHDSA128S all do, without tripwire outputs, unless -testactivationheight or
++        // -signetstanding sets its height; ReadRegTestArgs refuses a final height below any of theirs.
++        // It does not follow leaf version 0xe2: the two are independent.
++        if (opts.standing) {
++            assert(!opts.activation_heights.contains(Consensus::DEPLOYMENT_P2MR_STANDING));
++            consensus.P2MRStandingHeight = opts.standing->height;
++            for (const COutPoint& outpoint : opts.standing->ec_outpoints) {
++                consensus.p2mr_standing_ec_tripwires.push_back(Consensus::P2MRTripwire{.outpoint = outpoint});
++            }
++            for (const COutPoint& outpoint : opts.standing->mldsa_outpoints) {
++                consensus.p2mr_standing_mldsa_tripwires.push_back(Consensus::P2MRLatticeTripwire{.outpoint = outpoint});
++            }
++        } else if (!opts.activation_heights.contains(Consensus::DEPLOYMENT_P2MR_STANDING)) {
++            consensus.P2MRStandingHeight = std::max({consensus.P2MRMLDSA44Height, consensus.P2MRTripwireHeight, consensus.P2MRSLHDSA128SHeight});
++        }
++        assert(consensus.P2MRStandingHeight >= consensus.P2MRMLDSA44Height &&
++               consensus.P2MRStandingHeight >= consensus.P2MRTripwireHeight &&
++               consensus.P2MRStandingHeight >= consensus.P2MRSLHDSA128SHeight);
++        if (opts.standing) LogInfo("%s", DescribeStandingRules(consensus));
+ 
+         for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
+             consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
+diff --git a/src/kernel/chainparams.h b/src/kernel/chainparams.h
+index aee4325..a20fc96 100644
+--- a/src/kernel/chainparams.h
++++ b/src/kernel/chainparams.h
+@@ -240,11 +240,63 @@ inline constexpr int ARK0_TRIPWIRE_CREATION_HEIGHT{15748};
+ // An output counts as present only when it was created below the height of the rules.
+ static_assert(ARK0_TRIPWIRE_HEIGHT > ARK0_TRIPWIRE_CREATION_HEIGHT);
+ 
++/**
++ * H5: the activation height of the M5 rules on the Ark-0 signet. Rules that start with that release
++ * take their height from here, so that it is written once.
++ *
++ * Once a build carrying it has left the network's own nodes, it does not change.
++ */
++inline constexpr int ARK0_H5{73000};
++
++/**
++ * Height from which the Ark-0 signet executes P2MR leaves of leaf version 0xe4, and fails their
++ * elliptic curve checks in every block whose parent leaves the standing elliptic curve tripwire
++ * output missing, and their OP_CHECKMLDSA44 checks in every block whose parent leaves the standing
++ * ML-DSA-44 tripwire output missing (doc/p2mr-standing.md): H5. Like the heights above, a rule of
++ * that network, fixed here rather than given by an option.
++ *
++ * At least seven days of blocks (6720) after the release, rounded up to a thousand. Once set, it does
++ * not change after a build carrying it has left the network's own nodes.
++ */
++inline constexpr int ARK0_STANDING_HEIGHT{ARK0_H5};
++// Leaf version 0xe4 runs OP_CHECKMLDSA44 and OP_CHECKSLHDSA128S, which have to be active when its leaves
++// start to execute. The reorganization rules of the mempool rely on it too: below the heights of
++// OP_CHECKMLDSA44 and OP_CHECKSLHDSA128S, SpendsP2MRMLDSA44Leaf and SpendsP2MRSLHDSA128SLeaf remove spends
++// of leaf versions 0xc0 and 0xe0 only, and leave those of 0xe4 to the filter of this height. Above the
++// height of leaf version 0xe2, and so above all of these.
++static_assert(ARK0_STANDING_HEIGHT > ARK0_LATTICE_TRIPWIRE_HEIGHT);
++static_assert(ARK0_STANDING_HEIGHT > ARK0_TRIPWIRE_HEIGHT && ARK0_STANDING_HEIGHT > ARK0_MLDSA44_HEIGHT &&
++              ARK0_STANDING_HEIGHT >= ARK0_SLHDSA128S_HEIGHT);
++// Its two tripwire outputs are the BIP-341 NUMS output of leaf version 0xe0 and the NUMS output of leaf
++// version 0xe2, which count as present only because they were created below it.
++static_assert(ARK0_TRIPWIRE_CREATION_HEIGHT < ARK0_STANDING_HEIGHT);
++static_assert(ARK0_LATTICE_TRIPWIRE_CREATION_HEIGHT.has_value() && *ARK0_LATTICE_TRIPWIRE_CREATION_HEIGHT < ARK0_STANDING_HEIGHT);
++
++/** The ML-DSA-44 tripwire output of the standing rules of the Ark-0 signet (doc/p2mr-standing.md): the
++ *  first lattice tripwire output, whose key is the NUMS key, alone. Exactly one output: the other two
++ *  lattice tripwire outputs are a destroyed key and the drill key, whose spend must not disable the
++ *  ML-DSA-44 checks of leaf version 0xe4. The asserts below hold it to ARK0_LATTICE_TRIPWIRES[0]. */
++inline constexpr std::array<Ark0LatticeTripwire, 1> ARK0_STANDING_MLDSA_TRIPWIRES{{
++    {.txid = "aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c", .vout = 0,
++     .key_sha256 = "591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805", .label = "NUMS ML-DSA-44"},
++}};
++static_assert(ARK0_STANDING_MLDSA_TRIPWIRES.size() == 1);
++static_assert(ARK0_STANDING_MLDSA_TRIPWIRES[0].txid == ARK0_LATTICE_TRIPWIRES[0].txid &&
++              ARK0_STANDING_MLDSA_TRIPWIRES[0].vout == ARK0_LATTICE_TRIPWIRES[0].vout &&
++              ARK0_STANDING_MLDSA_TRIPWIRES[0].key_sha256 == ARK0_LATTICE_TRIPWIRES[0].key_sha256 &&
++              ARK0_STANDING_MLDSA_TRIPWIRES[0].label == ARK0_LATTICE_TRIPWIRES[0].label);
++static_assert(ARK0_STANDING_MLDSA_TRIPWIRES[0].key_sha256 == P2MR_LATTICE_NUMS_KEY_SHA256);
++
+ /** The P2MR lattice tripwire rules as a node logs them at startup, so that the nodes of one network can
+  *  compare them (doc/p2mr-lattice-tripwire.md): the height, and each lattice tripwire outpoint, with the
+  *  label and the SHA256 of the key of those the code fixes. */
+ std::string DescribeLatticeTripwireRules(const Consensus::Params& consensus);
+ 
++/** The P2MR standing rules as a node logs them at startup, so that the nodes of one network can compare
++ *  them (doc/p2mr-standing.md): the height, and the outpoints of both groups of tripwire outputs, with
++ *  the label and the key, or the SHA256 of the key, of those the code fixes. */
++std::string DescribeStandingRules(const Consensus::Params& consensus);
++
+ /** Whether a signet challenge is the Ark-0 signet's, whose rules this code fixes. */
+ bool IsArk0SignetChallenge(std::span<const uint8_t> challenge);
+ /** Whether a signet challenge is the default (public) signet's, whose rules this code fixes too. */
+@@ -369,6 +421,17 @@ public:
+         std::vector<COutPoint> outpoints;
+     };
+ 
++    /**
++     * The P2MR standing rules as -signetstanding gives them (doc/p2mr-standing.md): the height from
++     * which leaf version 0xe4 executes, its elliptic curve tripwire outputs and its ML-DSA-44
++     * tripwire outputs.
++     */
++    struct StandingOptions {
++        int height;
++        std::vector<COutPoint> ec_outpoints;
++        std::vector<COutPoint> mldsa_outpoints;
++    };
++
+     /**
+      * SigNetOptions holds configurations for creating a signet CChainParams.
+      */
+@@ -425,6 +488,12 @@ public:
+          * heights that come before its own.
+          */
+         std::optional<TripwireOptions> lattice_tripwire{};
++        /**
++         * Leaf version 0xe4 and its two groups of tripwire outputs (-signetstanding,
++         * doc/p2mr-standing.md). Only accepted together with mldsa44_height, tripwire and
++         * slhdsa128s_height, at heights that come before its own.
++         */
++        std::optional<StandingOptions> standing{};
+     };
+ 
+     /**
+@@ -446,6 +515,8 @@ public:
+         std::optional<TripwireOptions> tripwire{};
+         /** -signetlatticetripwire on regtest, which sets the height of p2mr_lattice_tripwire too. */
+         std::optional<TripwireOptions> lattice_tripwire{};
++        /** -signetstanding on regtest, which sets the height of p2mr_standing too. */
++        std::optional<StandingOptions> standing{};
+         bool fastprune{false};
+         bool enforce_bip94{false};
+     };
+diff --git a/src/rpc/blockchain.cpp b/src/rpc/blockchain.cpp
+index cfe22c9..c8dd753 100644
+--- a/src/rpc/blockchain.cpp
++++ b/src/rpc/blockchain.cpp
+@@ -1487,6 +1487,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const ChainstateManager&
+     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_P2MR_SLHDSA128S);
+     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_P2MR_RESCUE);
+     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE);
++    SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_P2MR_STANDING);
+     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TESTDUMMY);
+     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TAPROOT);
+     return softforks;
+diff --git a/src/validation.cpp b/src/validation.cpp
+index 559f343..533f1a9 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -2553,6 +2553,13 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
+         flags |= SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE;
+     }
+ 
++    // Execute P2MR leaves of leaf version 0xe4 (doc/p2mr-standing.md), which needs P2MR. Whether their
++    // elliptic curve and OP_CHECKMLDSA44 checks fail depends on the UTXO set, which ConnectBlock looks at.
++    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_P2MR) &&
++        DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_P2MR_STANDING)) {
++        flags |= SCRIPT_VERIFY_P2MR_STANDING;
++    }
++
+     // Below the height of the P2MR rescue lane (doc/p2mr-rescue.md), a rescue token is a signature
+     // like any other: a restricting flag, lifted at that height, which relaxes the rules (a hard
+     // fork). It has nothing to act on where leaves of version 0xe0 do not execute.
+diff --git a/test/functional/feature_p2mr_lattice_tripwire.py b/test/functional/feature_p2mr_lattice_tripwire.py
+index 539c69a..53d48d3 100644
+--- a/test/functional/feature_p2mr_lattice_tripwire.py
++++ b/test/functional/feature_p2mr_lattice_tripwire.py
+@@ -418,7 +418,7 @@ class P2MRLatticeTripwireTest(BitcoinTestFramework):
+         self.log.info(f"Restart with the rules: leaf version 0xe0 from {H3}, 0xe2 from {H4T}")
+         lattice_list = ", ".join(self.tripwires[n] for n in ("L1", "L2", "L3"))
+         logs = [f"P2MR lattice tripwire rules from height {H4T} in leaf version 0xe2; tripwire outputs {lattice_list}",
+-                f"P2MR SLH-DSA-SHA2-128s rules active from height 0 (leaf versions 0xc0, 0xe0, 0xe2)",
++                f"P2MR SLH-DSA-SHA2-128s rules active from height 0 (leaf versions 0xc0, 0xe0, 0xe2, 0xe4)",
+                 f"P2MR lattice tripwire state at height {height}: " + self.state_log(["unspent"] * 3, "enabled")]
+         for i in (0, 1, 3):
+             with self.nodes[i].assert_debug_log(logs):
+diff --git a/test/functional/feature_p2mr_lattice_tripwire_signet.py b/test/functional/feature_p2mr_lattice_tripwire_signet.py
+index e669673..76de282 100644
+--- a/test/functional/feature_p2mr_lattice_tripwire_signet.py
++++ b/test/functional/feature_p2mr_lattice_tripwire_signet.py
+@@ -86,7 +86,7 @@ class P2MRLatticeTripwireSignetTest(BitcoinTestFramework):
+         outputs = ", ".join(f"{outpoint} ({label}, pk SHA256 {key_sha256})" for outpoint, label, key_sha256 in ARK0_LATTICE)
+         assert f"Signet P2MR lattice tripwire rules from height {ARK0_H4T} in leaf version 0xe2; tripwire outputs {outputs}" in log
+         assert f"Signet SLH-DSA block signature required from height {ARK0_H4T}, public key SHA256 {ARK0_SLH_KEY_SHA256}" in log
+-        assert "P2MR SLH-DSA-SHA2-128s rules active from height 32000 (leaf versions 0xc0, 0xe0, 0xe2)" in log
++        assert "P2MR SLH-DSA-SHA2-128s rules active from height 32000 (leaf versions 0xc0, 0xe0, 0xe2, 0xe4)" in log
+         states = ", ".join(f"{outpoint} missing" for outpoint, _, _ in ARK0_LATTICE)
+         assert f"P2MR lattice tripwire state at height 0: lattice tripwire outputs {states}; ML-DSA-44 checks in leaf version 0xe2 are enabled for the next block" in log
+         assert "are not active on the Ark-0 signet" not in log
+diff --git a/test/functional/feature_p2mr_slhdsa128s.py b/test/functional/feature_p2mr_slhdsa128s.py
+index 38b854f..420fab1 100644
+--- a/test/functional/feature_p2mr_slhdsa128s.py
++++ b/test/functional/feature_p2mr_slhdsa128s.py
+@@ -328,8 +328,9 @@ class P2MRSLHDSA128STest(BitcoinTestFramework):
+ 
+     def test_startup(self):
+         self.log.info("Startup log and getdeploymentinfo")
+-        # Regtest executes leaf version 0xe2 (doc/p2mr-lattice-tripwire.md) from the same height by default.
+-        with self.nodes[0].assert_debug_log([f"P2MR SLH-DSA-SHA2-128s rules active from height {ACTIVATION_HEIGHT} (leaf versions 0xc0, 0xe0, 0xe2)"]):
++        # Regtest executes leaf versions 0xe2 (doc/p2mr-lattice-tripwire.md) and 0xe4 (doc/p2mr-standing.md)
++        # from the same height by default.
++        with self.nodes[0].assert_debug_log([f"P2MR SLH-DSA-SHA2-128s rules active from height {ACTIVATION_HEIGHT} (leaf versions 0xc0, 0xe0, 0xe2, 0xe4)"]):
+             self.restart_node(0)
+         info = self.nodes[0].getdeploymentinfo()["deployments"]["p2mr_slhdsa128s"]
+         assert_equal(info, {"type": "buried", "active": False, "height": ACTIVATION_HEIGHT})
+diff --git a/test/functional/rpc_blockchain.py b/test/functional/rpc_blockchain.py
+index 161f07f..6fcd263 100755
+--- a/test/functional/rpc_blockchain.py
++++ b/test/functional/rpc_blockchain.py
+@@ -213,7 +213,7 @@ class BlockchainTest(BitcoinTestFramework):
+         assert_equal(gdi_result, {
+           "hash": blockhash,
+           "height": height,
+-          "script_flags": ["CHECKLOCKTIMEVERIFY","CHECKSEQUENCEVERIFY","DERSIG","NULLDUMMY","P2MR","P2MR_LATTICE_TRIPWIRE","P2MR_MLDSA44","P2MR_SLHDSA128S","P2MR_TRIPWIRE","P2SH","TAPROOT","WITNESS"],
++          "script_flags": ["CHECKLOCKTIMEVERIFY","CHECKSEQUENCEVERIFY","DERSIG","NULLDUMMY","P2MR","P2MR_LATTICE_TRIPWIRE","P2MR_MLDSA44","P2MR_SLHDSA128S","P2MR_STANDING","P2MR_TRIPWIRE","P2SH","TAPROOT","WITNESS"],
+           "deployments": {
+             'bip34': {'type': 'buried', 'active': True, 'height': 2},
+             'bip66': {'type': 'buried', 'active': True, 'height': 3},
+@@ -226,6 +226,7 @@ class BlockchainTest(BitcoinTestFramework):
+             'p2mr_slhdsa128s': {'type': 'buried', 'active': True, 'height': 0},
+             'p2mr_rescue': {'type': 'buried', 'active': True, 'height': 0},
+             'p2mr_lattice_tripwire': {'type': 'buried', 'active': True, 'height': 0},
++            'p2mr_standing': {'type': 'buried', 'active': True, 'height': 0},
+             'testdummy': {
+                 'type': 'bip9',
+                 'bip9': {
+-- 
+2.49.0.windows.1
+

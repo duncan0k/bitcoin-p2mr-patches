@@ -1,0 +1,210 @@
+From 2c88d02ef98c272b1c5756e70b93326ee2fa5c26 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 04:19:13 -0700
+Subject: [PATCH 119/124] rpc, validation: report the standing tripwire outputs
+ in gettripwireinfo and log their spends
+
+gettripwireinfo gains a standing object wherever p2mr_standing is
+enabled, read in the same snapshot as the rest: the height, the leaf
+version, the outputs of both groups, each unspent or missing, with the
+key, the SHA256 of the key and the label of those the code fixes, and
+whether elliptic curve and OP_CHECKMLDSA44 checks in leaf version 0xe4
+fail in the next block. No new method: a node whose RPC whitelist allows
+gettripwireinfo already gives the state.
+
+A node logs both groups at startup, where the deployment is enabled and
+has outputs, and again when its chain reaches the height:
+
+  P2MR standing tripwire state at height <h>: elliptic curve tripwire
+  outputs <txid:n> unspent; ML-DSA-44 tripwire outputs <txid:n> unspent;
+  in leaf version 0xe4, elliptic curve checks are enabled and ML-DSA-44
+  checks are enabled for the next block
+
+and every spend of one of these outputs once the block is in the active
+chain, as for the other tripwires, with the height from which the check
+fails or that it already did:
+
+  P2MR standing tripwire <txid:n> (<label>) spent by <txid> in block
+  <hash> (height <N>): elliptic curve checks in leaf version 0xe4 are
+  disabled from height <max(H5, N + 1)>
+
+and "OP_CHECKMLDSA44 in leaf version 0xe4 is ..." for an output of the
+other group. On Ark-0 such a spend also logs the line of leaf version 0xe0
+or 0xe2, whose tripwire the output also is; each line tells what the spend
+does to its own rules. Proposals, blocks that turn out invalid, VerifyDB
+and the background chainstate of an assumeutxo snapshot log nothing, as
+for the other tripwires, and neither do coinbases.
+
+feature_p2mr_tripwire.py, which compares the whole of gettripwireinfo,
+expects the standing object of its regtest node, at the regtest default
+height and without outputs.
+---
+ src/init.cpp                             |  6 +++
+ src/rpc/blockchain.cpp                   | 60 +++++++++++++++++++++++-
+ src/validation.cpp                       | 33 +++++++++++++
+ test/functional/feature_p2mr_tripwire.py |  3 ++
+ 4 files changed, 101 insertions(+), 1 deletion(-)
+
+diff --git a/src/init.cpp b/src/init.cpp
+index 71b4d28..ad9fe6c 100644
+--- a/src/init.cpp
++++ b/src/init.cpp
+@@ -2116,6 +2116,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
+             LogInfo("P2MR lattice tripwire state at height %d: %s", tip.nHeight,
+                     DescribeP2MRLatticeTripwireState(&tip, chainman.ActiveChainstate().CoinsTip(), chainman));
+         }
++        // And both groups of tripwire outputs of the standing rules (doc/p2mr-standing.md).
++        if ((!chainman.GetConsensus().p2mr_standing_ec_tripwires.empty() || !chainman.GetConsensus().p2mr_standing_mldsa_tripwires.empty()) &&
++            DeploymentEnabled(chainman, Consensus::DEPLOYMENT_P2MR_STANDING)) {
++            LogInfo("P2MR standing tripwire state at height %d: %s", tip.nHeight,
++                    DescribeP2MRStandingState(&tip, chainman.ActiveChainstate().CoinsTip(), chainman));
++        }
+         chain_active_height = tip.nHeight;
+         best_block_time = tip.GetBlockTime();
+         if (tip_info) {
+diff --git a/src/rpc/blockchain.cpp b/src/rpc/blockchain.cpp
+index c8dd753..38d9b9e 100644
+--- a/src/rpc/blockchain.cpp
++++ b/src/rpc/blockchain.cpp
+@@ -1555,7 +1555,11 @@ static RPCHelpMan gettripwireinfo()
+         "whose parent leaves a tripwire output missing, and so do those in leaf version 0xe2 once it executes.\n"
+         "Where the experimental P2MR lattice tripwire rules (doc/p2mr-lattice-tripwire.md) have a height, the lattice object "
+         "gives their state from the same snapshot: from their height on, OP_CHECKMLDSA44 checks with a non-empty signature in "
+-        "P2MR leaves of leaf version 0xe2 fail in every block whose parent leaves a lattice tripwire output missing.\n",
++        "P2MR leaves of leaf version 0xe2 fail in every block whose parent leaves a lattice tripwire output missing.\n"
++        "Where the experimental P2MR standing rules (doc/p2mr-standing.md) have a height, the standing object gives their state "
++        "from the same snapshot: from their height on, elliptic curve signature checks in P2MR leaves of leaf version 0xe4 fail in "
++        "every block whose parent leaves one of their elliptic curve tripwire outputs missing, and OP_CHECKMLDSA44 checks with a "
++        "non-empty signature there in every block whose parent leaves one of their ML-DSA-44 tripwire outputs missing.\n",
+         {},
+         RPCResult{
+             RPCResult::Type::OBJ, "", "",
+@@ -1597,6 +1601,30 @@ static RPCHelpMan gettripwireinfo()
+                     }},
+                     {RPCResult::Type::BOOL, "mldsa_disabled_next_block", "whether OP_CHECKMLDSA44 checks with a non-empty signature in those leaves fail in the next block"},
+                 }},
++                {RPCResult::Type::OBJ, "standing", /*optional=*/true, "the P2MR standing rules (doc/p2mr-standing.md), only where they have a height", {
++                    {RPCResult::Type::NUM, "height", "the height from which the rules apply"},
++                    {RPCResult::Type::STR_HEX, "leaf_version", "the leaf version the rules apply to"},
++                    {RPCResult::Type::ARR, "ec_tripwires", "the elliptic curve tripwire outputs", {
++                        {RPCResult::Type::OBJ, "", "", {
++                            {RPCResult::Type::STR, "outpoint", "the output, as txid:vout"},
++                            {RPCResult::Type::STR, "state", "\"unspent\" while it is an unspent output created below the height of these rules; "
++                                                            "\"missing\" otherwise: spent, never created, or created at or above that height, which the UTXO set does not tell apart"},
++                            {RPCResult::Type::STR_HEX, "key", /*optional=*/true, "the x-only key the output's leaf checks (only for the outputs the code fixes, on the Ark-0 signet)"},
++                            {RPCResult::Type::STR, "label", /*optional=*/true, "what the output is for (only for the outputs the code fixes, on the Ark-0 signet)"},
++                        }},
++                    }},
++                    {RPCResult::Type::ARR, "mldsa_tripwires", "the ML-DSA-44 tripwire outputs", {
++                        {RPCResult::Type::OBJ, "", "", {
++                            {RPCResult::Type::STR, "outpoint", "the output, as txid:vout"},
++                            {RPCResult::Type::STR, "state", "\"unspent\" while it is an unspent output created below the height of these rules; "
++                                                            "\"missing\" otherwise: spent, never created, or created at or above that height, which the UTXO set does not tell apart"},
++                            {RPCResult::Type::STR_HEX, "key_sha256", /*optional=*/true, "the SHA256 of the ML-DSA-44 public key the output's leaf checks (only for the outputs the code fixes, on the Ark-0 signet)"},
++                            {RPCResult::Type::STR, "label", /*optional=*/true, "what the output is for (only for the outputs the code fixes, on the Ark-0 signet)"},
++                        }},
++                    }},
++                    {RPCResult::Type::BOOL, "ec_disabled_next_block", "whether elliptic curve signature checks in those leaves fail in the next block"},
++                    {RPCResult::Type::BOOL, "mldsa_disabled_next_block", "whether OP_CHECKMLDSA44 checks with a non-empty signature in those leaves fail in the next block"},
++                }},
+             }},
+         RPCExamples{
+             HelpExampleCli("gettripwireinfo", "")
+@@ -1667,6 +1695,36 @@ static RPCHelpMan gettripwireinfo()
+         lattice.pushKV("mldsa_disabled_next_block", P2MRMLDSADisabledAfter(&tip, coins, chainman));
+         result.pushKV("lattice", std::move(lattice));
+     }
++    if (DeploymentEnabled(chainman, Consensus::DEPLOYMENT_P2MR_STANDING)) {
++        // From the same snapshot. An output counts as present only when it was created below the height of
++        // these rules, whichever other tripwire it also belongs to.
++        UniValue ec_tripwires(UniValue::VARR);
++        for (const Consensus::P2MRTripwire& tripwire : consensus.p2mr_standing_ec_tripwires) {
++            UniValue entry(UniValue::VOBJ);
++            entry.pushKV("outpoint", strprintf("%s:%u", tripwire.outpoint.hash.ToString(), tripwire.outpoint.n));
++            entry.pushKV("state", IsP2MRTripwirePresent(coins, tripwire.outpoint, consensus.P2MRStandingHeight) ? "unspent" : "missing");
++            if (!tripwire.key.empty()) entry.pushKV("key", HexStr(tripwire.key));
++            if (!tripwire.label.empty()) entry.pushKV("label", tripwire.label);
++            ec_tripwires.push_back(std::move(entry));
++        }
++        UniValue mldsa_tripwires(UniValue::VARR);
++        for (const Consensus::P2MRLatticeTripwire& tripwire : consensus.p2mr_standing_mldsa_tripwires) {
++            UniValue entry(UniValue::VOBJ);
++            entry.pushKV("outpoint", strprintf("%s:%u", tripwire.outpoint.hash.ToString(), tripwire.outpoint.n));
++            entry.pushKV("state", IsP2MRTripwirePresent(coins, tripwire.outpoint, consensus.P2MRStandingHeight) ? "unspent" : "missing");
++            if (tripwire.key_sha256) entry.pushKV("key_sha256", HexStr(*tripwire.key_sha256));
++            if (!tripwire.label.empty()) entry.pushKV("label", tripwire.label);
++            mldsa_tripwires.push_back(std::move(entry));
++        }
++        UniValue standing(UniValue::VOBJ);
++        standing.pushKV("height", consensus.P2MRStandingHeight);
++        standing.pushKV("leaf_version", strprintf("%02x", P2MR_LEAF_STANDING));
++        standing.pushKV("ec_tripwires", std::move(ec_tripwires));
++        standing.pushKV("mldsa_tripwires", std::move(mldsa_tripwires));
++        standing.pushKV("ec_disabled_next_block", P2MRStandingECDisabledAfter(&tip, coins, chainman));
++        standing.pushKV("mldsa_disabled_next_block", P2MRStandingMLDSADisabledAfter(&tip, coins, chainman));
++        result.pushKV("standing", std::move(standing));
++    }
+     return result;
+ },
+     };
+diff --git a/src/validation.cpp b/src/validation.cpp
+index ef1b434..8148723 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -3708,6 +3708,39 @@ bool Chainstate::ConnectTip(
+                     pindexNew->GetBlockHash().ToString(), DescribeP2MRLatticeTripwireState(pindexNew, CoinsTip(), m_chainman));
+         }
+     }
++    // Likewise both groups of tripwire outputs of the standing rules (doc/p2mr-standing.md), under the same
++    // restriction. An output may also be a tripwire output of leaf version 0xe0 or 0xe2, whose lines above
++    // log the same spend: each line tells what the spend does to its own rules.
++    if (this == &m_chainman.ActiveChainstate() &&
++        (!consensus.p2mr_standing_ec_tripwires.empty() || !consensus.p2mr_standing_mldsa_tripwires.empty()) &&
++        DeploymentEnabled(m_chainman, Consensus::DEPLOYMENT_P2MR_STANDING)) {
++        const auto outcome{[&](bool disabled_before) {
++            return disabled_before ? std::string{"already disabled"} :
++                                     strprintf("disabled from height %d", std::max(consensus.P2MRStandingHeight, pindexNew->nHeight + 1));
++        }};
++        const auto label{[](const std::string& text) { return text.empty() ? std::string{} : strprintf(" (%s)", text); }};
++        for (const CTransactionRef& tx : block_to_connect->vtx) {
++            if (tx->IsCoinBase()) continue;
++            for (const CTxIn& txin : tx->vin) {
++                const auto ec{std::ranges::find_if(consensus.p2mr_standing_ec_tripwires, [&](const Consensus::P2MRTripwire& t) { return t.outpoint == txin.prevout; })};
++                if (ec != consensus.p2mr_standing_ec_tripwires.end()) {
++                    LogInfo("P2MR standing tripwire %s:%u%s spent by %s in block %s (height %d): elliptic curve checks in leaf version 0x%02x are %s",
++                            txin.prevout.hash.ToString(), txin.prevout.n, label(ec->label), tx->GetHash().ToString(),
++                            pindexNew->GetBlockHash().ToString(), pindexNew->nHeight, P2MR_LEAF_STANDING, outcome(standing_ec_disabled_before));
++                }
++                const auto mldsa{std::ranges::find_if(consensus.p2mr_standing_mldsa_tripwires, [&](const Consensus::P2MRLatticeTripwire& t) { return t.outpoint == txin.prevout; })};
++                if (mldsa != consensus.p2mr_standing_mldsa_tripwires.end()) {
++                    LogInfo("P2MR standing tripwire %s:%u%s spent by %s in block %s (height %d): OP_CHECKMLDSA44 in leaf version 0x%02x is %s",
++                            txin.prevout.hash.ToString(), txin.prevout.n, label(mldsa->label), tx->GetHash().ToString(),
++                            pindexNew->GetBlockHash().ToString(), pindexNew->nHeight, P2MR_LEAF_STANDING, outcome(standing_mldsa_disabled_before));
++                }
++            }
++        }
++        if (pindexNew->nHeight == consensus.P2MRStandingHeight) {
++            LogInfo("P2MR standing tripwire rules active from height %d, reached by block %s: %s", pindexNew->nHeight,
++                    pindexNew->GetBlockHash().ToString(), DescribeP2MRStandingState(pindexNew, CoinsTip(), m_chainman));
++        }
++    }
+ 
+     const auto time_6{SteadyClock::now()};
+     m_chainman.time_post_connect += time_6 - time_5;
+diff --git a/test/functional/feature_p2mr_tripwire.py b/test/functional/feature_p2mr_tripwire.py
+index f137aef..fc29c1a 100644
+--- a/test/functional/feature_p2mr_tripwire.py
++++ b/test/functional/feature_p2mr_tripwire.py
+@@ -429,6 +429,9 @@ class P2MRTripwireTest(BitcoinTestFramework):
+             # Leaf version 0xe2 (doc/p2mr-lattice-tripwire.md) follows the tripwire height on regtest
+             # too, without lattice tripwire outputs.
+             "lattice": {"height": H3, "leaf_version": "e2", "tripwires": [], "mldsa_disabled_next_block": False},
++            # And leaf version 0xe4 (doc/p2mr-standing.md), without standing tripwire outputs.
++            "standing": {"height": H3, "leaf_version": "e4", "ec_tripwires": [], "mldsa_tripwires": [],
++                         "ec_disabled_next_block": False, "mldsa_disabled_next_block": False},
+         })
+         assert_equal(n0.getdeploymentinfo()["deployments"]["p2mr_tripwire"], {"type": "buried", "active": False, "height": H3})
+ 
+-- 
+2.49.0.windows.1
+

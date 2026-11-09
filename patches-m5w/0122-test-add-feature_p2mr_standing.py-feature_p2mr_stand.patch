@@ -1,0 +1,1739 @@
+From ac4607f2fbca69d0724821558dd3782aafc6c0d9 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 04:49:22 -0700
+Subject: [PATCH 122/124] test: add feature_p2mr_standing.py,
+ feature_p2mr_standing_signet.py and feature_p2mr_standing_storage.py
+
+feature_p2mr_standing.py runs the standing rules on regtest with
+-signetstanding, next to the tripwires of leaf versions 0xe0 and 0xe2 and
+a node without the rules. It covers the activation boundary in the
+mempool (refused with the tip at H5 - 2, accepted at H5 - 1,
+-acceptnonstdtxn too) and in blocks (a spend with an invalid signature is
+valid at H5 - 1, invalid at H5); the block that spends a tripwire output
+(spends before and after it in that block are valid, the same spends one
+block later are not); outputs spent below the height, never created, or
+confirmed again at or above it; the reuse of outputs as on Ark-0, where
+the groups of leaf versions 0xe0 and 0xe2 hold the standing outputs and
+drill outputs besides: a drill spend changes nothing for leaf version
+0xe4, and a spend of a standing output disables its check there while the
+older rules log it as already disabled, each line once; checks that are
+in both validation caches before a state turns; the mempool after a
+trigger and after reorganizations, below the height too, where spends at
+depth one or more go and those at depth zero stay; invalidateblock,
+reconsiderblock, restarts, -reindex, -reindex-chainstate and VerifyDB;
+gettripwireinfo, getdeploymentinfo and the logs; and the witness sizes of
+the three paths of a tree of a Schnorr leaf at depth one and S1 and SLH1
+at depth two.
+
+feature_p2mr_standing_signet.py checks the startup lines of the Ark-0
+signet word for word, which would show an extra outpoint in a group, and
+the dependencies and refusals of -signetstanding on signets.
+feature_p2mr_standing_storage.py covers pruning, -reindex and assumeutxo.
+test_framework/p2mr_standing.py builds the three-leaf tree and its
+witnesses from the existing helpers.
+---
+ test/functional/feature_p2mr_standing.py      | 1073 +++++++++++++++++
+ .../feature_p2mr_standing_signet.py           |  156 +++
+ .../feature_p2mr_standing_storage.py          |  364 ++++++
+ .../test_framework/p2mr_standing.py           |   60 +
+ test/functional/test_runner.py                |    3 +
+ 5 files changed, 1656 insertions(+)
+ create mode 100644 test/functional/feature_p2mr_standing.py
+ create mode 100644 test/functional/feature_p2mr_standing_signet.py
+ create mode 100644 test/functional/feature_p2mr_standing_storage.py
+ create mode 100644 test/functional/test_framework/p2mr_standing.py
+
+diff --git a/test/functional/feature_p2mr_standing.py b/test/functional/feature_p2mr_standing.py
+new file mode 100644
+index 0000000..c8e3400
+--- /dev/null
++++ b/test/functional/feature_p2mr_standing.py
+@@ -0,0 +1,1073 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 duncan0k
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Test P2MR leaf version 0xe4 and its standing tripwire outputs (doc/p2mr-standing.md).
++
++With -signetstanding=<height>@<outpoints>@<outpoints> on regtest, P2MR leaves of leaf version 0xe4 at
++depth one or more execute from that height on as leaves of version 0xc0 do. In a block whose parent
++leaves an output of the first group missing from the UTXO set (spent, never created, or created at or
++above the height), elliptic curve checks with a non-empty signature in such a leaf fail; when an output
++of the second group is missing, OP_CHECKMLDSA44 with a non-empty signature does. The groups reuse the
++outputs of the other tripwires as Ark-0's do: the tripwire group of leaf version 0xe0 is {N, D} and
++the standing elliptic curve group {N}; the lattice tripwire group of leaf version 0xe2 is {L1, L2, L3}
++and the standing ML-DSA-44 group {L1}. N and L1, which hold NUMS keys on Ark-0, hold keys the test has
++here, so that it can spend them. The spends go through e4-hybrid3: a Schnorr leaf at depth one, S1 and
++SLH1 at depth two, all of leaf version 0xe4.
++
++  node 0  the rules and the default policy
++  node 1  the rules, -acceptnonstdtxn=1
++  node 2  the tripwire rules of leaf versions 0xe0 and 0xe2 without the standing rules
++          (-testactivationheight=p2mr_standing@2147483646); it takes every block node 0 takes (a soft
++          fork), which it is given one by one: connected, it would also take the blocks node 0 is
++          offered and refuses, which node 0 relays to it as compact blocks before checking them
++  node 3  the rules; at the end, on its own, with other values of the options
++
++Covered: the shape and the witness sizes of e4-hybrid3; the activation boundary in the mempool (tip
++H5-2 refuses, tip H5-1 accepts, -acceptnonstdtxn too) and in blocks (spends with invalid signatures are
++valid at H5-1 and invalid at H5), the m=0 exception and the 80-byte limit at depth zero, S2 not
++standard, a reorganization below H5 (spends at depth one or more go, those at depth zero stay); the
++reuse of outputs: D spent (Schnorr spends of 0xe0 and 0xe2 go, those of 0xe4 stay, and a
++reorganization checks the mempool again and keeps them), L3 spent (the S1 spend of 0xe2 goes, those of
++0xe4 stay), then N and L1, each in a block of its own between two spends of 0xe4 leaves that stay
++valid, where the lines of the other tripwires say "already disabled" and each of the four lines is
++logged once; tripwire spends only in the mempool; proposals and invalid candidates, which log nothing;
++removal from the mempool on a plain connect (chains, a package, TRUC, mixed inputs; Schnorr spends go
++at N while S1 and SLH1 stay, S1 spends go at L1 while SLH1 stays), after a reorganization whose first
++block repeats the transactions of the block it replaces, and with a parent that comes back while its
++S1 child goes and its SLH1 child stays; the same spends refused one block later in the mempool, in a
++block and in a proposal, past both caches, and accepted again after a reorganization; S2 failing at
++its elliptic curve check once only those are disabled; a rescue token in a 0xe4 leaf, checked as an
++ordinary signature while the rescue lane of 0xe0 is open; both checks disabled (Schnorr, S1 and S2
++fail, SLH1 passes; leaves of 0xc0 and S1 in 0xe0 are not affected); outputs moved by a reorganization
++and confirmed again at H5 (missing); VerifyDB level 4, restarts, -reindex-chainstate and -reindex; a
++late upgrade of node 2; and on node 3, outputs spent below a height given later, groups that share no
++output with the other tripwires (a reorganization that spends the elliptic curve output alone removes
++the Schnorr spend of 0xe4 and leaves those of 0xe0 and 0xe2), outpoints never created in either group,
++regtest's default height, and the options. The custom signet and Ark-0 are in
++feature_p2mr_standing_signet.py; assumeutxo, pruning and -reindex of a pruned node in
++feature_p2mr_standing_storage.py.
++"""
++
++import hashlib
++import re
++
++from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
++from test_framework.key import compute_xonly_pubkey
++from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut
++from test_framework.p2mr import p2mr_construct, p2mr_tapbranch_hash
++from test_framework.p2mr_lattice_tripwire import (
++    LEAF_VERSION_LATTICE_TRIPWIRED,
++    MLDSA_DISABLED_ERROR,
++    lattice_tripwire_tree,
++    mldsa44_any_leaf_witness,
++)
++from test_framework.p2mr_mldsa44 import mldsa44_keygen, mldsa44_leaf
++from test_framework.p2mr_rescue import RESCUE_S1_PROOF_SIZE, WALLET_V1_SCHNORR_K, rescue_annex, rescue_key, rescue_token, rescue_y
++from test_framework.p2mr_slhdsa128s import slhdsa128s_keygen
++from test_framework.p2mr_standing import (
++    LEAF_VERSION_STANDING,
++    hybrid3_mldsa44_witness,
++    hybrid3_schnorr_witness,
++    hybrid3_slhdsa128s_witness,
++    hybrid3_tree,
++    witness_size,
++)
++from test_framework.p2mr_tripwire import EC_DISABLED_ERROR, LEAF_VERSION_TRIPWIRED, schnorr_leaf_witness, tripwire_tree
++from test_framework.script import CScript, LEAF_VERSION_TAPSCRIPT, OP_1, OP_CHECKSIG, OP_DROP, OP_RETURN
++from test_framework.test_framework import BitcoinTestFramework
++from test_framework.test_node import ErrorMatch
++from test_framework.util import assert_equal, assert_raises_rpc_error
++from test_framework.wallet import MiniWallet
++
++E4 = LEAF_VERSION_STANDING
++H3 = 215
++H4T = 230
++H5 = 250
++NEVER = 2147483646  # the highest height -testactivationheight takes
++FUND_SATS = 100_000
++FEE_SATS = 5_000
++
++DISCOURAGED = "mempool-script-verify-flag-failed (Taproot version reserved for soft-fork upgrades)"
++NONSTANDARD = "bad-witness-nonstandard"
++MEMPOOL_EC = f"mempool-script-verify-flag-failed ({EC_DISABLED_ERROR})"
++BLOCK_EC = f"block-script-verify-flag-failed ({EC_DISABLED_ERROR})"
++MEMPOOL_ML = f"mempool-script-verify-flag-failed ({MLDSA_DISABLED_ERROR})"
++BLOCK_ML = f"block-script-verify-flag-failed ({MLDSA_DISABLED_ERROR})"
++BAD_SCHNORR = "block-script-verify-flag-failed (Invalid Schnorr signature)"
++BAD_MLDSA = "block-script-verify-flag-failed (Invalid ML-DSA-44 signature)"
++# What the line of a standing tripwire spend says of each group.
++EC_CHECKS = "elliptic curve checks in leaf version 0xe4 are"
++MLDSA_CHECKS = "OP_CHECKMLDSA44 in leaf version 0xe4 is"
++
++
++def seckey(tag):
++    return hashlib.sha256(b"feature_p2mr_standing " + tag).digest()
++
++
++SEC_N, SEC_D, SEC_S, SEC_U = (seckey(tag) for tag in (b"tripwire n", b"tripwire d", b"spare", b"user"))
++PUB_N, PUB_D, PUB_S, PUB_U = (compute_xonly_pubkey(key)[0] for key in (SEC_N, SEC_D, SEC_S, SEC_U))
++PQ_PUB, PQ_SEC = mldsa44_keygen(seckey(b"ml-dsa-44"))
++L1_PUB, L1_SEC = mldsa44_keygen(seckey(b"lattice 1"))
++L2_PUB, L2_SEC = mldsa44_keygen(seckey(b"lattice 2"))
++L3_PUB, L3_SEC = mldsa44_keygen(seckey(b"lattice 3"))
++SLH_PUB, SLH_SEC = slhdsa128s_keygen(hashlib.sha512(b"feature_p2mr_standing slh").digest()[:48])
++
++# The tripwire outputs in the shapes of Ark-0's, all of leaf version 0xc0 at depth one: <key> OP_CHECKSIG
++# and OP_RETURN for N, D and the spare outputs S of node 3; S1 and OP_RETURN for L1, L2 and L3.
++TRIPWIRES = {
++    "N": (tripwire_tree(PUB_N), SEC_N), "D": (tripwire_tree(PUB_D), SEC_D), "S": (tripwire_tree(PUB_S), SEC_S),
++    "L1": (lattice_tripwire_tree(L1_PUB), L1_SEC), "L2": (lattice_tripwire_tree(L2_PUB), L2_SEC),
++    "L3": (lattice_tripwire_tree(L3_PUB), L3_SEC),
++}
++TREE_S = TRIPWIRES["S"][0]
++# e4-hybrid3, and the same tree in leaf versions 0xe0, 0xe2 and 0xc0, which the standing rules leave alone.
++HYBRID3 = hybrid3_tree(PUB_U, PQ_PUB, SLH_PUB)
++HYBRID3_E0, HYBRID3_E2, HYBRID3_C0 = (hybrid3_tree(PUB_U, PQ_PUB, SLH_PUB, leaf_ver) for leaf_ver in
++                                      (LEAF_VERSION_TRIPWIRED, LEAF_VERSION_LATTICE_TRIPWIRED, LEAF_VERSION_TAPSCRIPT))
++# S2 (ML-DSA-44 AND Schnorr) of version 0xe4, where it is not a template.
++S2 = p2mr_construct([("s2", mldsa44_leaf(PQ_PUB, PUB_U), E4), ("fail", CScript([OP_RETURN]))])
++# A single leaf tree has m=0: the leaf is not executed at any height.
++LONE = p2mr_construct([("ec", CScript([PUB_U, OP_CHECKSIG]), E4)])
++# Drops one witness item, for the 80-byte stack item limit of policy.
++ITEM = p2mr_construct([("drop", CScript([OP_DROP, OP_1]), E4), ("fail", CScript([OP_RETURN]))])
++# A web wallet v1 style rescue key, y = HMAC-SHA256(K, x || 0), P = x(y*G), in a leaf <P> OP_CHECKSIG of
++# version 0xe4, which has no rescue lane: its rescue token is a signature like any other.
++RESCUE_Y = rescue_y(WALLET_V1_SCHNORR_K, seckey(b"rescue"), 0)
++RESCUE_TOKEN = rescue_token(WALLET_V1_SCHNORR_K, 0, RESCUE_Y)
++RESCUE = p2mr_construct([("rescue", CScript([rescue_key(RESCUE_Y), OP_CHECKSIG]), E4), ("fail", CScript([OP_RETURN]))])
++
++OUTPUTS = {
++    "boundary_ec": HYBRID3, "boundary_pq": HYBRID3, "boundary_slh": HYBRID3, "s2_relay": S2, "lone_1": LONE,
++    "lone_81": LONE, "item_81": ITEM, "below_ec": HYBRID3, "below_pq": HYBRID3, "at_ec": HYBRID3, "at_pq": HYBRID3,
++    "d_e0": HYBRID3_E0, "d_e2": HYBRID3_E2, "d_e4": HYBRID3, "d_pq": HYBRID3, "l3_e2": HYBRID3_E2, "l3_e0": HYBRID3_E0,
++    "same_ec": HYBRID3,
++    "kept_pq": HYBRID3, "kept_slh": HYBRID3, "kept_c0": HYBRID3_C0, "gone_ec": HYBRID3, "parent_ec": HYBRID3,
++    "truc_ec": HYBRID3, "mixed_ec": HYBRID3, "package_ec": HYBRID3, "two_a": HYBRID3, "two_b": HYBRID3,
++    "pq_branch": HYBRID3, "cache_ec": HYBRID3, "before_ec": HYBRID3, "after_ec": HYBRID3, "invalid_ec": HYBRID3,
++    "s2_ec": S2, "rescue": RESCUE,
++    "cache_pq": HYBRID3, "three_a": HYBRID3, "three_b": HYBRID3, "slh_branch": HYBRID3, "before_pq": HYBRID3,
++    "after_pq": HYBRID3, "invalid_pq": HYBRID3,
++    "fallback": HYBRID3, "s2": S2, "c0_ec": HYBRID3_C0, "c0_pq": HYBRID3_C0, "e0_pq": HYBRID3_E0,
++    "after_restart": HYBRID3, "late_ec": HYBRID3,
++    "early_ec": HYBRID3, "early_pq": HYBRID3, "early_at": HYBRID3, "alone_e4": HYBRID3, "alone_pq": HYBRID3,
++    "alone_e0": HYBRID3_E0, "alone_e2": HYBRID3_E2, "never_1": HYBRID3, "never_2": HYBRID3, "m1_reorg": HYBRID3,
++    "spare_m3": TREE_S, "spare_l": TREE_S, "spare_ec": TREE_S, "spare_ml": TREE_S,
++}
++
++
++def output(tx, n=0):
++    return {"txid": tx.txid_int, "vout": n, "value": tx.vout[n].nValue, "script_pubkey": tx.vout[n].scriptPubKey}
++
++
++def outpoint(utxo):
++    return f"{utxo['txid']:064x}:{utxo['vout']}"
++
++
++def ec_witness(tree=HYBRID3, *, mutate=None):
++    """Leaf A, the Schnorr leaf of e4-hybrid3 or of the same tree in another leaf version."""
++    def make(tx, spent, index):
++        stack = hybrid3_schnorr_witness(SEC_U, tree, tx, spent, index)
++        return stack if mutate is None else mutate(stack)
++    return make
++
++
++def pq_witness(tree=HYBRID3, *, mutate=None):
++    """Leaf B, S1."""
++    def make(tx, spent, index):
++        stack = hybrid3_mldsa44_witness(PQ_SEC, tree, tx, spent, index)
++        return stack if mutate is None else mutate(stack)
++    return make
++
++
++def slh_witness(tree=HYBRID3):
++    """Leaf C, SLH1."""
++    return lambda tx, spent, index: hybrid3_slhdsa128s_witness(SLH_SEC, tree, tx, spent, index)
++
++
++def trigger_witness(name):
++    """A spend of a tripwire output through its first leaf, whose key the test holds."""
++    tree, key = TRIPWIRES[name]
++    if "csig" in tree.leaves:
++        return lambda tx, spent, index: schnorr_leaf_witness(key, tree.leaves["csig"], tx, spent, index)
++    return lambda tx, spent, index: mldsa44_any_leaf_witness(key, tree.leaves["pq"], tx, spent, index)
++
++
++def flip_sig(stack):
++    """The Schnorr signature with one bit flipped."""
++    return [bytes([stack[0][0] ^ 1]) + stack[0][1:]] + stack[1:]
++
++
++def flip_bit(stack):
++    """The ML-DSA-44 signature with one bit of its third chunk flipped."""
++    return stack[:2] + [bytes([stack[2][0] ^ 1]) + stack[2][1:]] + stack[3:]
++
++
++def s2_witness(tx, spent, index):
++    leaf = S2.leaves["s2"]
++    schnorr = schnorr_leaf_witness(SEC_U, leaf, tx, spent, index)[0]
++    return mldsa44_any_leaf_witness(PQ_SEC, leaf, tx, spent, index, stack_below=[schnorr])
++
++
++def lone_witness(size=0):
++    leaf = LONE.leaves["ec"]
++    return lambda tx, spent, index: ([b"\x01" * size] if size else []) + [bytes(leaf.script), leaf.control_block]
++
++
++def item_witness(size):
++    leaf = ITEM.leaves["drop"]
++    return lambda tx, spent, index: [b"\x01" * size, bytes(leaf.script), leaf.control_block]
++
++
++def token_witness(tx, spent, index):
++    """The rescue token in place of the signature, and a rescue record, with a proof of zeros."""
++    leaf = RESCUE.leaves["rescue"]
++    return [RESCUE_TOKEN, bytes(leaf.script), leaf.control_block, rescue_annex(bytes(RESCUE_S1_PROOF_SIZE))]
++
++
++def rules_log(height, ec, mldsa):
++    """The line of the rules at startup on regtest: the height, then each group's outpoints."""
++    def listed(kind, group):
++        return f"{kind} tripwire{'s' if len(group) > 1 else ''} {', '.join(group)}"
++    return (f"P2MR standing tripwire rules from height {height} in leaf version 0xe4; "
++            f"{listed('elliptic curve', ec)}; {listed('ML-DSA-44', mldsa)}")
++
++
++def state_log(ec, mldsa, ec_checks, mldsa_checks):
++    """The state of the rules: each group as (outpoint, state) pairs, then the two checks."""
++    def listed(group):
++        return ", ".join(f"{op} {state}" for op, state in group)
++    return (f"elliptic curve tripwire outputs {listed(ec)}; ML-DSA-44 tripwire outputs {listed(mldsa)}; "
++            f"in leaf version 0xe4, elliptic curve checks are {ec_checks} and ML-DSA-44 checks are {mldsa_checks} for the next block")
++
++
++class P2MRStandingTest(BitcoinTestFramework):
++    def set_test_params(self):
++        self.num_nodes = 4
++        self.rpc_timeout = 240
++        noban = "-whitelist=noban@127.0.0.1"
++        self.base_args = [[noban], [noban, "-acceptnonstdtxn=1"], [noban], [noban]]
++        self.extra_args = [list(args) for args in self.base_args]
++
++    def setup_network(self):
++        self.add_nodes(self.num_nodes, self.extra_args)
++        self.start_nodes()
++        for i in (1, 3):
++            self.connect_nodes(0, i)
++        self.sync_all()
++
++    # ------------------------------------------------------------------
++    # Helpers
++    # ------------------------------------------------------------------
++
++    def tripwire_args(self):
++        """The rules of leaf versions 0xe0 and 0xe2, the same on every node."""
++        return [f"-signettripwire={H3}@{self.tripwires['N']},{self.tripwires['D']}",
++                f"-signetlatticetripwire={H4T}@{','.join(self.tripwires[n] for n in ('L1', 'L2', 'L3'))}"]
++
++    def rules_args(self, i):
++        if i == 2:
++            return self.base_args[2] + self.tripwire_args() + [f"-testactivationheight=p2mr_standing@{NEVER}"]
++        return self.base_args[i] + self.tripwire_args() + [f"-signetstanding={H5}@{self.tripwires['N']}@{self.tripwires['L1']}"]
++
++    def sync_main(self):
++        self.sync_blocks(self.main)
++
++    def follow_old(self):
++        """Give node 2, without the standing rules, the blocks of node 0's active chain it does not have."""
++        n0, n2 = self.nodes[0], self.nodes[2]
++        height = min(n0.getblockcount(), n2.getblockcount())
++        while n0.getblockhash(height) != n2.getblockhash(height):
++            height -= 1
++        for h in range(height + 1, n0.getblockcount() + 1):
++            assert_equal(n2.submitblock(n0.getblock(n0.getblockhash(h), 0)), None)
++        assert_equal(n2.getbestblockhash(), n0.getbestblockhash())
++
++    def mine(self, count=1):
++        return self.generate(self.wallet, count, sync_fun=self.sync_main)
++
++    def connect_main(self):
++        for node in self.main[1:]:
++            self.connect_nodes(0, node.index)
++        self.sync_main()
++
++    def disconnect_main(self):
++        for node in self.main[1:]:
++            self.disconnect_nodes(0, node.index)
++
++    def wallet_witness(self, tx, spent, index):
++        return list(self.wallet_stack)
++
++    def wallet_input(self):
++        utxo = self.wallet.get_utxo(confirmed_only=True)
++        return ({"txid": int(utxo["txid"], 16), "vout": utxo["vout"], "value": int(utxo["value"] * COIN),
++                 "script_pubkey": self.wallet.get_output_script()}, self.wallet_witness)
++
++    def spend(self, inputs, *, outputs=None, version=2):
++        tx = CTransaction()
++        tx.version = version
++        tx.vin = [CTxIn(COutPoint(utxo["txid"], utxo["vout"]), b"", 0xfffffffd) for utxo, _ in inputs]
++        total = sum(utxo["value"] for utxo, _ in inputs)
++        tx.vout = outputs if outputs is not None else [CTxOut(total - FEE_SATS, self.wallet.get_output_script())]
++        spent = [CTxOut(utxo["value"], utxo["script_pubkey"]) for utxo, _ in inputs]
++        tx.wit.vtxinwit = [CTxInWitness() for _ in inputs]
++        for index, (_, make) in enumerate(inputs):
++            tx.wit.vtxinwit[index].scriptWitness.stack = make(tx, spent, index)
++        return tx
++
++    def fund(self, script_pubkeys):
++        utxo, witness = self.wallet_input()
++        outputs = [CTxOut(FUND_SATS, spk) for spk in script_pubkeys]
++        outputs.append(CTxOut(utxo["value"] - FUND_SATS * len(outputs) - FEE_SATS, self.wallet.get_output_script()))
++        tx = self.spend([(utxo, witness)], outputs=outputs)
++        self.wallet.sendrawtransaction(from_node=self.nodes[0], tx_hex=tx.serialize().hex())
++        self.mine()
++        return tx, [output(tx, n) for n in range(len(script_pubkeys))]
++
++    def families(self, gone_a, gone_b, kept_root, gone, kept):
++        """Two spends of 0xe4 leaves by `gone` and a child of both, which go when that check is disabled; and
++        a spend by `kept` with a child spending the same way, which stay. All in the mempool."""
++        a = self.spend([(self.outs[gone_a], gone())])
++        b = self.spend([(self.outs[gone_b], gone())])
++        child = self.spend([(output(a), self.wallet_witness), (output(b), self.wallet_witness)])
++        kept_parent = self.spend([(self.outs[kept_root], kept())], outputs=[CTxOut(FUND_SATS - FEE_SATS, HYBRID3.scriptPubKey)])
++        kept_child = self.spend([(output(kept_parent), kept())])
++        for tx in (a, b, child, kept_parent, kept_child):
++            self.accept(tx)
++        return {a.txid_hex, b.txid_hex, child.txid_hex}, {kept_parent.txid_hex, kept_child.txid_hex}
++
++    def build_block(self, txs, *, node=None, prev=None, nudge=0):
++        node = node or self.nodes[0]
++        prev = prev or node.getbestblockhash()
++        header = node.getblockheader(prev)
++        block = create_block(int(prev, 16), create_coinbase(header["height"] + 1), header["mediantime"] + 1 + nudge, txlist=txs)
++        add_witness_commitment(block)
++        block.solve()
++        return block
++
++    def submit(self, block, expected=None, *, node=None):
++        assert_equal((node or self.nodes[0]).submitblock(block.serialize().hex()), expected)
++
++    def propose(self, block, node=None):
++        return (node or self.nodes[0]).getblocktemplate({"mode": "proposal", "data": block.serialize().hex()})
++
++    def accept(self, tx, node=0):
++        self.nodes[node].sendrawtransaction(tx.serialize().hex(), 0)
++        assert tx.txid_hex in self.nodes[node].getrawmempool()
++
++    def reject(self, tx, reason, node=0):
++        assert_raises_rpc_error(-26, reason, self.nodes[node].sendrawtransaction, tx.serialize().hex(), 0)
++
++    def mempool(self, node=0):
++        return set(self.nodes[node].getrawmempool())
++
++    def standing(self, node=None):
++        return (node or self.nodes[0]).gettripwireinfo()["standing"]
++
++    def assert_standing(self, ec_states, mldsa_states, ec_disabled, mldsa_disabled, node=None):
++        """The states of the outputs of each group, and of both checks for the next block."""
++        info = self.standing(node)
++        assert_equal([tripwire["state"] for tripwire in info["ec_tripwires"]], ec_states)
++        assert_equal([tripwire["state"] for tripwire in info["mldsa_tripwires"]], mldsa_states)
++        assert_equal((info["ec_disabled_next_block"], info["mldsa_disabled_next_block"]), (ec_disabled, mldsa_disabled))
++
++    def assert_next(self, *, active, nodes=None):
++        """The deployment as it applies to the next block, with both checks enabled."""
++        for node in nodes or [self.nodes[i] for i in (0, 1, 3)]:
++            assert_equal(node.getdeploymentinfo()["deployments"]["p2mr_standing"]["active"], active)
++            self.assert_standing(["unspent"], ["unspent"], False, False, node=node)
++
++    def state(self, ec, mldsa, ec_checks, mldsa_checks):
++        """The state of N and L1 as the node logs it."""
++        return state_log([(self.tripwires["N"], ec)], [(self.tripwires["L1"], mldsa)], ec_checks, mldsa_checks)
++
++    def tripwire_log(self, name, tx, block_hash, height, effect):
++        return (f"P2MR tripwire {self.tripwires[name]} spent by {tx.txid_hex} in block {block_hash} (height {height}): "
++                f"elliptic curve checks in leaf version 0xe0 are {effect}")
++
++    def lattice_log(self, name, tx, block_hash, height, effect):
++        return (f"P2MR lattice tripwire {self.tripwires[name]} spent by {tx.txid_hex} in block {block_hash} (height {height}): "
++                f"OP_CHECKMLDSA44 in leaf version 0xe2 is {effect}")
++
++    def standing_log(self, op, tx, block_hash, height, checks, effect):
++        return f"P2MR standing tripwire {op} spent by {tx.txid_hex} in block {block_hash} (height {height}): {checks} {effect}"
++
++    # ------------------------------------------------------------------
++    # Test body
++    # ------------------------------------------------------------------
++
++    def run_test(self):
++        self.wallet = MiniWallet(self.nodes[0])
++        self.wallet.rescan_utxos()
++        probe = CTransaction()
++        probe.vin = [CTxIn()]
++        self.wallet.sign_tx(probe)
++        self.wallet_stack = list(probe.wit.vtxinwit[0].scriptWitness.stack)
++        self.main = [self.nodes[0], self.nodes[1], self.nodes[3]]
++
++        self.create_tripwires()
++        self.test_activation()
++        self.test_tripwire_alone()
++        self.test_lattice_tripwire_alone()
++        self.test_reorg_onto_same_transactions()
++        self.test_resurrection()
++        self.test_ec_trigger()
++        self.test_mldsa_trigger()
++        self.test_reorg_over_triggers()
++        self.test_both_disabled()
++        self.test_moved_and_reconfirmed()
++        self.test_restarts()
++        self.test_late_upgrade()
++        self.test_missing_before_activation()
++        self.test_separate_groups()
++        self.test_never_created()
++        self.test_default_height()
++        self.test_options()
++
++    def create_tripwires(self):
++        self.log.info("Create the tripwire outputs N and D of leaf version 0xe0, and L1, L2 and L3 of leaf version 0xe2")
++        n0 = self.nodes[0]
++        names = ("N", "D", "L1", "L2", "L3")
++        self.tripwire_tx, outputs = self.fund([TRIPWIRES[name][0].scriptPubKey for name in names])
++        self.c_hash, self.c_height = n0.getbestblockhash(), n0.getblockcount()
++        self.tw = dict(zip(names, outputs))
++        self.tripwires = {name: outpoint(utxo) for name, utxo in self.tw.items()}
++
++        self.log.info(f"Restart with the rules: 0xe0 from {H3} (N, D), 0xe2 from {H4T} (L1, L2, L3), 0xe4 from {H5} (N; L1)")
++        logs = [rules_log(H5, [self.tripwires["N"]], [self.tripwires["L1"]]),
++                "P2MR SLH-DSA-SHA2-128s rules active from height 0 (leaf versions 0xc0, 0xe0, 0xe2, 0xe4)",
++                f"P2MR standing tripwire state at height {self.c_height}: " + self.state("unspent", "unspent", "enabled", "enabled")]
++        for i in (0, 1, 3):
++            with self.nodes[i].assert_debug_log(logs):
++                self.restart_node(i, extra_args=self.rules_args(i))
++        with self.nodes[2].assert_debug_log([], unexpected_msgs=["P2MR standing tripwire"]):
++            self.restart_node(2, extra_args=self.rules_args(2))
++        self.connect_main()
++
++        info = n0.gettripwireinfo()
++        assert_equal(info["standing"], {
++            "height": H5,
++            "leaf_version": "e4",
++            "ec_tripwires": [{"outpoint": self.tripwires["N"], "state": "unspent"}],
++            "mldsa_tripwires": [{"outpoint": self.tripwires["L1"], "state": "unspent"}],
++            "ec_disabled_next_block": False,
++            "mldsa_disabled_next_block": False,
++        })
++        # The groups of the other tripwires, which share N and L1, are their own.
++        assert_equal(info["tripwires"], [{"outpoint": self.tripwires[n], "state": "unspent"} for n in ("N", "D")])
++        assert_equal(info["lattice"]["tripwires"], [{"outpoint": self.tripwires[n], "state": "unspent"} for n in ("L1", "L2", "L3")])
++        assert_equal(n0.getdeploymentinfo()["deployments"]["p2mr_standing"], {"type": "buried", "active": False, "height": H5})
++        old = self.nodes[2]
++        assert_equal(old.getdeploymentinfo()["deployments"]["p2mr_standing"], {"type": "buried", "active": False, "height": NEVER})
++        assert_equal(old.gettripwireinfo()["standing"], {"height": NEVER, "leaf_version": "e4", "ec_tripwires": [], "mldsa_tripwires": [],
++                                                         "ec_disabled_next_block": False, "mldsa_disabled_next_block": False})
++
++        _, outputs = self.fund([tree.scriptPubKey for tree in OUTPUTS.values()])
++        self.outs = dict(zip(OUTPUTS, outputs))
++
++    def test_activation(self):
++        n0, n1, n2 = self.nodes[0], self.nodes[1], self.nodes[2]
++        o = self.outs
++        self.log.info("e4-hybrid3: the Schnorr leaf at depth one, S1 and SLH1 at depth two, all of leaf version 0xe4")
++        a, b, c = (HYBRID3.leaves[name] for name in ("ec", "pq", "slh"))
++        assert_equal([len(leaf.script) for leaf in (a, b, c)], [34, 1322, 34])
++        assert_equal([leaf.control_block[0] for leaf in (a, b, c)], [0xe5] * 3)
++        assert_equal(a.control_block[1:], p2mr_tapbranch_hash(b.leaf_hash, c.leaf_hash))
++        assert_equal(b.control_block[1:], c.leaf_hash + a.leaf_hash)
++        assert_equal(c.control_block[1:], b.leaf_hash + a.leaf_hash)
++
++        self.mine(H5 - 2 - n0.getblockcount())
++        self.log.info("Tip H5-2: the mempool turns away spends of 0xe4 leaves at depth one and two, -acceptnonstdtxn too")
++        self.assert_next(active=False)
++        ec = self.spend([(o["boundary_ec"], ec_witness())])
++        pq = self.spend([(o["boundary_pq"], pq_witness())])
++        slh = self.spend([(o["boundary_slh"], slh_witness())])
++        s2 = self.spend([(o["s2_relay"], s2_witness)])
++        self.log.info("The witnesses of the three paths, with SIGHASH_DEFAULT: 135, 3,827 and 8,004 bytes")
++        assert_equal([witness_size(tx.wit.vtxinwit[0].scriptWitness.stack) for tx in (ec, pq, slh)], [135, 3827, 8004])
++        for node in (0, 1):
++            for tx in (ec, pq, slh):
++                self.reject(tx, DISCOURAGED, node=node)
++
++        self.log.info("Policy holds 0xe4 leaves to the limits of 0xc0 leaves at every height, at depth zero too")
++        lone_81 = self.spend([(o["lone_81"], lone_witness(81))])
++        self.reject(lone_81, NONSTANDARD)
++        self.accept(lone_81, node=1)
++        lone = self.spend([(o["lone_1"], lone_witness())])
++        self.accept(lone)
++
++        self.log.info("A block at H5-1 takes spends of 0xe4 leaves that would fail: invalid Schnorr and ML-DSA-44 signatures")
++        below = self.build_block([self.spend([(o["below_ec"], ec_witness(mutate=flip_sig))]),
++                                  self.spend([(o["below_pq"], pq_witness(mutate=flip_bit))])])
++        self.submit(below)
++        self.sync_main()
++        self.follow_old()
++        assert_equal(n0.getblockcount(), H5 - 1)
++        assert "P2MR_STANDING" not in n0.getdeploymentinfo()["script_flags"]
++
++        self.log.info("Tip H5-1: the mempool executes 0xe4 leaves; S2 is not standard in 0xe4")
++        self.assert_next(active=True)
++        for tx in (ec, pq, slh):
++            self.accept(tx)
++        self.reject(s2, NONSTANDARD)
++        self.accept(s2, node=1)
++        self.log.info("The node without the standing rules still turns them away, as spends of an unknown leaf version")
++        self.reject(ec, DISCOURAGED, node=2)
++
++        self.log.info("A reorg below H5 removes them from both mempools, -acceptnonstdtxn too; the spends at depth zero stay")
++        for node in (n0, n1):
++            node.invalidateblock(below.hash_hex)
++        self.assert_next(active=False, nodes=[n0, n1])
++        assert not {ec.txid_hex, pq.txid_hex, slh.txid_hex} & self.mempool()
++        assert not {ec.txid_hex, pq.txid_hex, slh.txid_hex, s2.txid_hex} & self.mempool(1)
++        assert lone.txid_hex in self.mempool()
++        assert lone_81.txid_hex in self.mempool(1)
++        for node in (n0, n1):
++            node.reconsiderblock(below.hash_hex)
++        assert_equal(n0.getbestblockhash(), below.hash_hex)
++        for tx in (ec, pq, slh):
++            self.accept(tx)
++        self.accept(s2, node=1)
++
++        self.log.info("A block at H5 refuses the spends of 0xe4 leaves with invalid signatures; the node without the standing rules takes it")
++        bad_ec = self.spend([(o["at_ec"], ec_witness(mutate=flip_sig))])
++        bad_pq = self.spend([(o["at_pq"], pq_witness(mutate=flip_bit))])
++        self.submit(self.build_block([bad_ec]), BAD_SCHNORR)
++        self.submit(self.build_block([bad_pq]), BAD_MLDSA)
++        assert_equal(self.propose(self.build_block([bad_ec, bad_pq], node=n2), node=n2), None)
++
++        self.log.info("H5: the Schnorr, S1 and SLH1 spends of 0xe4 leaves confirm")
++        with n0.assert_debug_log([f"P2MR standing tripwire rules active from height {H5}, reached by block ",
++                                  ": " + self.state("unspent", "unspent", "enabled", "enabled")]):
++            blockhash = self.mine()[0]
++        block = n0.getblock(blockhash)
++        assert_equal(block["height"], H5)
++        assert {ec.txid_hex, pq.txid_hex, slh.txid_hex} <= set(block["tx"])
++        assert "P2MR_STANDING" in n0.getdeploymentinfo()["script_flags"]
++        self.assert_next(active=True)
++        blockhash = self.generate(n1, 1, sync_fun=self.sync_main)[0]
++        assert s2.txid_hex in n0.getblock(blockhash)["tx"]
++        self.log.info("From H5 too, a witness element over 80 bytes is not standard in a 0xe4 leaf at depth one")
++        self.reject(self.spend([(o["item_81"], item_witness(81))]), NONSTANDARD)
++
++    def test_tripwire_alone(self):
++        n0 = self.nodes[0]
++        o = self.outs
++        self.log.info("Reuse, first: D, only in the group of 0xe0, is spent; Schnorr spends of 0xe0 and 0xe2 go, those of 0xe4 stay")
++        e0 = self.spend([(o["d_e0"], ec_witness(HYBRID3_E0))])
++        e2 = self.spend([(o["d_e2"], ec_witness(HYBRID3_E2))])
++        e4 = self.spend([(o["d_e4"], ec_witness())])
++        for tx in (e0, e2, e4):
++            self.accept(tx)
++        trigger = self.spend([(self.tw["D"], trigger_witness("D"))])
++        block = self.build_block([trigger])
++        height = n0.getblockcount() + 1
++        with n0.assert_debug_log([self.tripwire_log("D", trigger, block.hash_hex, height, f"disabled from height {height + 1}")],
++                                 unexpected_msgs=["P2MR standing tripwire"]):
++            self.submit(block)
++        self.sync_main()
++        assert_equal(n0.gettripwireinfo()["ec_disabled_next_block"], True)
++        self.assert_standing(["unspent"], ["unspent"], False, False)
++        assert_equal(self.mempool(), {e4.txid_hex})
++        self.reject(e0, MEMPOOL_EC)
++        self.reject(e2, MEMPOOL_EC)
++
++        self.log.info("With elliptic curve checks of 0xe0 disabled, a reorg checks the mempool again and keeps the spends of 0xe4 leaves")
++        pq = self.spend([(o["d_pq"], pq_witness())])
++        self.accept(pq)
++        self.disconnect_main()
++        empty = self.build_block([])
++        self.submit(empty)
++        n0.invalidateblock(empty.hash_hex)
++        assert_equal(self.mempool(), {e4.txid_hex, pq.txid_hex})
++        n0.reconsiderblock(empty.hash_hex)
++        assert_equal(self.mempool(), {e4.txid_hex, pq.txid_hex})
++        self.connect_main()
++
++    def test_lattice_tripwire_alone(self):
++        n0 = self.nodes[0]
++        o = self.outs
++        self.log.info("Reuse, second: L3, only in the lattice group, is spent; the S1 spend of 0xe2 goes, those of 0xe4 and 0xe0 stay")
++        e2 = self.spend([(o["l3_e2"], pq_witness(HYBRID3_E2))])
++        e0 = self.spend([(o["l3_e0"], pq_witness(HYBRID3_E0))])
++        for tx in (e2, e0):
++            self.accept(tx)
++        kept = self.mempool() - {e2.txid_hex}
++        trigger = self.spend([(self.tw["L3"], trigger_witness("L3"))])
++        block = self.build_block([trigger])
++        height = n0.getblockcount() + 1
++        with n0.assert_debug_log([self.lattice_log("L3", trigger, block.hash_hex, height, f"disabled from height {height + 1}")],
++                                 unexpected_msgs=["P2MR standing tripwire"]):
++            self.submit(block)
++        self.sync_main()
++        assert_equal(n0.gettripwireinfo()["lattice"]["mldsa_disabled_next_block"], True)
++        self.assert_standing(["unspent"], ["unspent"], False, False)
++        assert_equal(self.mempool(), kept)
++        self.reject(e2, MEMPOOL_ML)
++        blockhash = self.mine()[0]
++        assert kept <= set(n0.getblock(blockhash)["tx"])
++
++    def test_reorg_onto_same_transactions(self):
++        self.log.info("Reorg whose first block repeats the transactions of the block it replaces, and whose second spends N")
++        n0 = self.nodes[0]
++        self.disconnect_main()
++        before = self.mempool()
++        fork = n0.getbestblockhash()
++        # Block A confirms a parent, whose child waits in the mempool behind a relative lock of one
++        # block, with lock points that refer to A; next to it, a Schnorr spend of a 0xe4 leaf.
++        funds, funds_witness = self.wallet_input()
++        parent = self.spend([(funds, funds_witness)])
++        block_a = self.build_block([parent])
++        self.submit(block_a)
++        child = self.spend([(output(parent), self.wallet_witness)])
++        child.vin[0].nSequence = 1
++        ec = self.spend([(self.outs["same_ec"], ec_witness())])
++        for tx in (child, ec):
++            self.accept(tx)
++
++        # B1 has the transactions of A at another time: once it is connected, nothing of A is left to
++        # put back in the mempool. B2 spends N, so the reorganization ends with elliptic curve checks of
++        # 0xe4 disabled; the mempool is checked after it, not in ConnectTip, and the node does not stop.
++        block_b1 = self.build_block([parent], prev=fork, nudge=1)
++        assert_equal([tx.txid_hex for tx in block_b1.vtx], [tx.txid_hex for tx in block_a.vtx])
++        self.submit(block_b1, "inconclusive")
++        trigger = self.spend([(self.tw["N"], trigger_witness("N"))], version=4)
++        block_b2 = self.build_block([trigger], prev=block_b1.hash_hex)
++        self.submit(block_b2)
++        assert_equal(n0.getbestblockhash(), block_b2.hash_hex)
++        self.assert_standing(["missing"], ["unspent"], True, False)
++        assert_equal(self.mempool(), before | {child.txid_hex})
++
++        n0.invalidateblock(block_b1.hash_hex)
++        assert_equal(n0.getbestblockhash(), block_a.hash_hex)
++        self.assert_standing(["unspent"], ["unspent"], False, False)
++        assert ec.txid_hex not in self.mempool()
++        self.connect_main()
++
++    def test_resurrection(self):
++        self.log.info("Reorg to a branch that spends L1: a parent comes back, its S1 child goes, its SLH1 child stays")
++        n0 = self.nodes[0]
++        self.disconnect_main()
++        funds, funds_witness = self.wallet_input()
++        parent = self.spend([(funds, funds_witness)], outputs=[
++            CTxOut(FUND_SATS, HYBRID3.scriptPubKey), CTxOut(FUND_SATS, HYBRID3.scriptPubKey),
++            CTxOut(funds["value"] - 2 * FUND_SATS - FEE_SATS, self.wallet.get_output_script())])
++        fork = n0.getbestblockhash()
++        old = self.build_block([parent])
++        self.submit(old)
++        child_pq = self.spend([(output(parent, 0), pq_witness())])
++        grandchild = self.spend([(output(child_pq), self.wallet_witness)])
++        child_slh = self.spend([(output(parent, 1), slh_witness())])
++        for tx in (child_pq, grandchild, child_slh):
++            self.accept(tx)
++
++        # Version 4 keeps the trigger out of the mempool when its branch is disconnected again.
++        trigger = self.spend([(self.tw["L1"], trigger_witness("L1"))], version=4)
++        new = self.build_block([trigger], prev=fork, nudge=1)
++        self.submit(new, "inconclusive")
++        assert_equal(n0.getbestblockhash(), old.hash_hex)
++        height = n0.getblockcount()
++        longer = self.build_block([], prev=new.hash_hex)
++        with n0.assert_debug_log([self.standing_log(self.tripwires["L1"], trigger, new.hash_hex, height, MLDSA_CHECKS,
++                                                    f"disabled from height {height + 1}"),
++                                  self.lattice_log("L1", trigger, new.hash_hex, height, "already disabled")]):
++            self.submit(longer)
++        assert_equal(n0.getbestblockhash(), longer.hash_hex)
++        self.assert_standing(["unspent"], ["missing"], False, True)
++        assert_equal(self.mempool(), {parent.txid_hex, child_slh.txid_hex})
++        template = n0.getblocktemplate({"rules": ["segwit"]})
++        assert_equal({tx["txid"] for tx in template["transactions"]}, {parent.txid_hex, child_slh.txid_hex})
++
++        n0.invalidateblock(new.hash_hex)
++        assert_equal(n0.getbestblockhash(), old.hash_hex)
++        self.assert_standing(["unspent"], ["unspent"], False, False)
++        assert_equal(self.mempool(), {child_slh.txid_hex})
++        self.connect_main()
++        self.mine()
++
++    def test_ec_trigger(self):
++        n0 = self.nodes[0]
++        o = self.outs
++        self.log.info("Before N is spent: spends of 0xe4 leaves, chains, a package, TRUC, mixed inputs")
++        kept_pq = self.spend([(o["kept_pq"], pq_witness())])
++        kept_slh = self.spend([(o["kept_slh"], slh_witness())])
++        kept_c0 = self.spend([(o["kept_c0"], ec_witness(HYBRID3_C0))])
++        gone_ec = self.spend([(o["gone_ec"], ec_witness())])
++        parent_ec = self.spend([(o["parent_ec"], ec_witness())], outputs=[CTxOut(FUND_SATS - FEE_SATS, HYBRID3.scriptPubKey)])
++        pq_child = self.spend([(output(parent_ec), pq_witness())])
++        truc_ec = self.spend([(o["truc_ec"], ec_witness())], version=3)
++        truc_child = self.spend([(output(truc_ec), self.wallet_witness)], version=3)
++        mixed = self.spend([(o["mixed_ec"], ec_witness()), self.wallet_input()])
++        for tx in (kept_pq, kept_slh, kept_c0, gone_ec, parent_ec, pq_child, truc_ec, truc_child, mixed):
++            self.accept(tx)
++        package_parent = self.spend([(o["package_ec"], ec_witness())], outputs=[CTxOut(FUND_SATS - FEE_SATS, HYBRID3.scriptPubKey)])
++        package_child = self.spend([(output(package_parent), pq_witness())])
++        assert_equal(n0.submitpackage([package_parent.serialize().hex(), package_child.serialize().hex()])["package_msg"], "success")
++        self.log.info("Before N is spent: a child of two Schnorr spends of 0xe4 leaves, and a branch of S1 spends")
++        two_removed, pq_branch = self.families("two_a", "two_b", "pq_branch", ec_witness, pq_witness)
++        self.cache_ec = self.spend([(o["cache_ec"], ec_witness())])
++        # A block with the Schnorr spend is valid now, which also fills the script and signature caches.
++        assert_equal(self.propose(self.build_block([self.cache_ec])), None)
++        self.log.info("A rescue token in a 0xe4 leaf is checked as a signature, of the wrong size, while the rescue lane of 0xe0 is open")
++        token = self.spend([(o["rescue"], token_witness)])
++        self.submit(self.build_block([token]), "block-script-verify-flag-failed (Invalid Schnorr signature size)")
++
++        self.log.info("A spend of N only in the mempool changes nothing")
++        self.trigger_n = self.spend([(self.tw["N"], trigger_witness("N"))])
++        self.accept(self.trigger_n)
++        self.assert_standing(["unspent"], ["unspent"], False, False)
++        self.before_ec = self.spend([(o["before_ec"], ec_witness())])
++        self.after_ec = self.spend([(o["after_ec"], ec_witness())])
++        self.accept(self.before_ec)
++        self.accept(self.after_ec)
++
++        self.log.info("Neither a proposal nor an invalid candidate that spends N logs the spend")
++        block = self.build_block([self.before_ec, self.trigger_n, self.after_ec])
++        invalid = self.spend([(o["invalid_ec"], ec_witness(mutate=flip_sig))])
++        with n0.assert_debug_log([], unexpected_msgs=[f"P2MR standing tripwire {self.tripwires['N']} spent by",
++                                                      f"P2MR tripwire {self.tripwires['N']} spent by"]):
++            assert_equal(self.propose(block), None)
++            self.submit(self.build_block([self.trigger_n, invalid], nudge=1), BAD_SCHNORR)
++
++        self.log.info("Block X spends N between two Schnorr spends of 0xe4 leaves, which are both valid; the two lines are logged once each")
++        self.x_height = n0.getblockcount() + 1
++        logs = [self.tripwire_log("N", self.trigger_n, block.hash_hex, self.x_height, "already disabled"),
++                self.standing_log(self.tripwires["N"], self.trigger_n, block.hash_hex, self.x_height, EC_CHECKS,
++                                  f"disabled from height {self.x_height + 1}")]
++        with n0.assert_debug_log(logs):
++            self.submit(block)
++            self.sync_main()
++        log = n0.debug_log_path.read_text()
++        assert_equal([log.count(line) for line in logs], [1, 1])
++        self.x_hash = block.hash_hex
++        self.assert_standing(["missing"], ["unspent"], True, False)
++        assert_equal(n0.gettripwireinfo()["tripwires"], [{"outpoint": self.tripwires[n], "state": "missing"} for n in ("N", "D")])
++
++        self.log.info("After X the mempool keeps the S1, SLH1 and 0xc0 spends, and drops the Schnorr spends of 0xe4 leaves")
++        self.always_kept = {kept_slh.txid_hex, kept_c0.txid_hex}
++        self.s1_kept = {kept_pq.txid_hex} | pq_branch
++        assert not two_removed & self.mempool()
++        assert_equal(self.mempool(), self.always_kept | self.s1_kept)
++        template = n0.getblocktemplate({"rules": ["segwit"]})
++        assert_equal({tx["txid"] for tx in template["transactions"]}, self.always_kept | self.s1_kept)
++
++        self.log.info("Block X+1: the same Schnorr spend fails in the mempool, in a block and in a proposal, past both caches")
++        self.reject(self.cache_ec, MEMPOOL_EC)
++        self.reject(self.cache_ec, MEMPOOL_EC, node=1)
++        self.submit(self.build_block([self.cache_ec]), BLOCK_EC)
++        assert_equal(self.propose(self.build_block([self.cache_ec], nudge=1)), BLOCK_EC)
++        self.log.info("S2 of 0xe4 fails at its elliptic curve check, after a valid ML-DSA-44 one; the rescue token fails as disabled")
++        self.submit(self.build_block([self.spend([(o["s2_ec"], s2_witness)])]), BLOCK_EC)
++        self.submit(self.build_block([token]), BLOCK_EC)
++        self.log.info("The node without the standing rules takes that block: the standing tripwire only tightens the rules")
++        self.follow_old()
++        assert_equal(self.propose(self.build_block([self.cache_ec], nudge=2), node=self.nodes[2]), None)
++
++    def test_mldsa_trigger(self):
++        n0 = self.nodes[0]
++        o = self.outs
++        self.log.info("Before L1 is spent: an S1 spend of a 0xe4 leaf in both caches, a child of two S1 spends, an SLH1-only branch")
++        assert self.s1_kept <= self.mempool()
++        self.cache_pq = self.spend([(o["cache_pq"], pq_witness())])
++        assert_equal(self.propose(self.build_block([self.cache_pq])), None)
++        three_removed, slh_branch = self.families("three_a", "three_b", "slh_branch", pq_witness, slh_witness)
++
++        self.log.info("A spend of L1 only in the mempool changes nothing")
++        self.trigger_l1 = self.spend([(self.tw["L1"], trigger_witness("L1"))])
++        self.accept(self.trigger_l1)
++        self.assert_standing(["missing"], ["unspent"], True, False)
++        self.before_pq = self.spend([(o["before_pq"], pq_witness())])
++        self.after_pq = self.spend([(o["after_pq"], pq_witness())])
++        self.accept(self.before_pq)
++        self.accept(self.after_pq)
++
++        self.log.info("Neither a proposal nor an invalid candidate that spends L1 logs the spend")
++        block = self.build_block([self.before_pq, self.trigger_l1, self.after_pq])
++        invalid = self.spend([(o["invalid_pq"], pq_witness(mutate=flip_bit))])
++        with n0.assert_debug_log([], unexpected_msgs=[f"P2MR standing tripwire {self.tripwires['L1']} spent by",
++                                                      f"P2MR lattice tripwire {self.tripwires['L1']} spent by"]):
++            assert_equal(self.propose(block), None)
++            self.submit(self.build_block([self.trigger_l1, invalid], nudge=1), BAD_MLDSA)
++
++        self.log.info("Block Y spends L1 between two S1 spends of 0xe4 leaves, which are both valid; the two lines are logged once each")
++        self.y_height = n0.getblockcount() + 1
++        logs = [self.lattice_log("L1", self.trigger_l1, block.hash_hex, self.y_height, "already disabled"),
++                self.standing_log(self.tripwires["L1"], self.trigger_l1, block.hash_hex, self.y_height, MLDSA_CHECKS,
++                                  f"disabled from height {self.y_height + 1}")]
++        with n0.assert_debug_log(logs):
++            self.submit(block)
++            self.sync_main()
++        log = n0.debug_log_path.read_text()
++        assert_equal([log.count(line) for line in logs], [1, 1])
++        self.y_hash = block.hash_hex
++        self.assert_standing(["missing"], ["missing"], True, True)
++        assert_equal([t["state"] for t in n0.gettripwireinfo()["lattice"]["tripwires"]], ["missing", "unspent", "missing"])
++
++        self.log.info("After Y the mempool keeps the SLH1 and 0xc0 spends, and drops the S1 spends of 0xe4 leaves, those X left too")
++        self.kept = self.always_kept | slh_branch
++        assert not (three_removed | self.s1_kept) & self.mempool()
++        assert_equal(self.mempool(), self.kept)
++        template = n0.getblocktemplate({"rules": ["segwit"]})
++        assert_equal({tx["txid"] for tx in template["transactions"]}, self.kept)
++
++        self.log.info("Block Y+1: the same S1 spend fails in the mempool, in a block and in a proposal, past both caches")
++        self.reject(self.cache_pq, MEMPOOL_ML)
++        self.reject(self.cache_pq, MEMPOOL_ML, node=1)
++        self.submit(self.build_block([self.cache_pq]), BLOCK_ML)
++        assert_equal(self.propose(self.build_block([self.cache_pq], nudge=1)), BLOCK_ML)
++        self.follow_old()
++        assert_equal(self.propose(self.build_block([self.cache_pq], nudge=2), node=self.nodes[2]), None)
++
++    def test_reorg_over_triggers(self):
++        n0 = self.nodes[0]
++        x_txs = {self.before_ec.txid_hex, self.trigger_n.txid_hex, self.after_ec.txid_hex}
++        y_txs = {self.before_pq.txid_hex, self.trigger_l1.txid_hex, self.after_pq.txid_hex}
++        self.log.info("invalidateblock Y: S1 spends of 0xe4 leaves are valid again, the one in both caches too, and Y's transactions come back")
++        self.disconnect_main()
++        n0.invalidateblock(self.y_hash)
++        self.assert_standing(["missing"], ["unspent"], True, False)
++        assert_equal(self.mempool(), self.kept | y_txs)
++        self.accept(self.cache_pq)
++        self.reject(self.cache_ec, MEMPOOL_EC)
++        self.log.info("reconsiderblock Y: the S1 spend fails again and leaves the mempool")
++        n0.reconsiderblock(self.y_hash)
++        assert_equal(n0.getbestblockhash(), self.y_hash)
++        self.assert_standing(["missing"], ["missing"], True, True)
++        assert_equal(self.mempool(), self.kept)
++
++        self.log.info("invalidateblock X: both checks are enabled again, and the spends in both caches are valid")
++        n0.invalidateblock(self.x_hash)
++        self.assert_standing(["unspent"], ["unspent"], False, False)
++        assert_equal(self.mempool(), self.kept | x_txs | y_txs)
++        self.accept(self.cache_ec)
++        self.accept(self.cache_pq)
++        self.log.info("reconsiderblock X: X and Y connect again, and the mempool drops both spends")
++        n0.reconsiderblock(self.x_hash)
++        assert_equal(n0.getbestblockhash(), self.y_hash)
++        self.assert_standing(["missing"], ["missing"], True, True)
++        assert_equal(self.mempool(), self.kept)
++        self.connect_main()
++        blockhash = self.mine()[0]
++        assert self.kept <= set(n0.getblock(blockhash)["tx"])
++
++    def test_both_disabled(self):
++        n0 = self.nodes[0]
++        o = self.outs
++        self.log.info("Both groups missing: the Schnorr and S1 paths of e4-hybrid3 fail, and S2; the SLH1 path of the same output passes")
++        for witness, mempool_error, block_error in ((ec_witness(), MEMPOOL_EC, BLOCK_EC), (pq_witness(), MEMPOOL_ML, BLOCK_ML)):
++            tx = self.spend([(o["fallback"], witness)])
++            self.reject(tx, mempool_error)
++            self.submit(self.build_block([tx]), block_error)
++        self.submit(self.build_block([self.spend([(o["s2"], s2_witness)])]), BLOCK_ML)
++        slh = self.spend([(o["fallback"], slh_witness())])
++        self.accept(slh)
++        self.log.info("Leaves of 0xc0, and S1 in 0xe0, are not affected")
++        untouched = [self.spend([(o["c0_ec"], ec_witness(HYBRID3_C0))]), self.spend([(o["c0_pq"], pq_witness(HYBRID3_C0))]),
++                     self.spend([(o["e0_pq"], pq_witness(HYBRID3_E0))])]
++        for tx in untouched:
++            self.accept(tx)
++        blockhash = self.mine()[0]
++        assert {tx.txid_hex for tx in [slh] + untouched} <= set(n0.getblock(blockhash)["tx"])
++
++    def test_moved_and_reconfirmed(self):
++        n0 = self.nodes[0]
++        self.log.info("A reorg that takes away the block creating N and L1; they confirm again at H5, and stay missing")
++        self.disconnect_main()
++        tip = n0.getbestblockhash()
++        n0.invalidateblock(self.c_hash)
++        assert_equal(n0.getblockcount(), self.c_height - 1)
++        while n0.getblockcount() < H5 - 1:
++            self.generateblock(n0, output="raw(51)", transactions=[], sync_fun=self.no_op)
++        # Not created at all: missing, and both checks are disabled from H5 on.
++        self.assert_standing(["missing"], ["missing"], True, True)
++        self.generateblock(n0, output="raw(51)", transactions=[self.tripwire_tx.serialize().hex()], sync_fun=self.no_op)
++        assert_equal(n0.getblockcount(), H5)
++        for name in ("N", "L1"):
++            assert_equal(n0.gettxout(f"{self.tw[name]['txid']:064x}", self.tw[name]["vout"])["confirmations"], 1)
++        # Created again at H5: still missing.
++        self.assert_standing(["missing"], ["missing"], True, True)
++        n0.reconsiderblock(self.c_hash)
++        assert_equal(n0.getbestblockhash(), tip)
++        self.assert_standing(["missing"], ["missing"], True, True)
++        self.connect_main()
++
++    def test_restarts(self):
++        n0, n1 = self.nodes[0], self.nodes[1]
++        self.mine()
++        expected = n0.gettripwireinfo()
++        self.log.info("VerifyDB level 4 connects the blocks from H5-1 on again, each against its own parent, and logs no spend")
++        depth = n0.getblockcount() - (H5 - 2)
++        with n0.assert_debug_log([], unexpected_msgs=[f"P2MR standing tripwire {self.tripwires[n]} spent by" for n in ("N", "L1")]):
++            assert n0.verifychain(4, depth)
++        tip = n0.getblockcount()
++        with n0.assert_debug_log([f"P2MR standing tripwire state at height {tip}: " + self.state("missing", "missing", "disabled", "disabled")]):
++            self.restart_node(0, extra_args=self.rules_args(0) + ["-checklevel=4", f"-checkblocks={depth}"])
++        assert_equal(n0.gettripwireinfo(), expected)
++        self.log.info("-reindex-chainstate and -reindex rebuild the same state")
++        for node, option in ((n0, "-reindex-chainstate"), (n1, "-reindex")):
++            self.restart_node(node.index, extra_args=self.rules_args(node.index) + [option])
++            self.wait_until(lambda: node.getbestblockhash() == expected["tip_hash"])
++            assert_equal(node.gettripwireinfo(), expected)
++        self.connect_main()
++        after = self.spend([(self.outs["after_restart"], ec_witness())])
++        self.reject(after, MEMPOOL_EC)
++        self.submit(self.build_block([after]), BLOCK_EC)
++
++    def test_late_upgrade(self):
++        n0, n2 = self.nodes[0], self.nodes[2]
++        self.log.info("Late upgrade: the node without the standing rules followed past the triggers; with the rules its state is right")
++        self.follow_old()
++        self.restart_node(2, extra_args=self.rules_args(0))
++        assert_equal(n2.gettripwireinfo(), n0.gettripwireinfo())
++
++        self.log.info("Late upgrade: a block that breaks the rules, taken without them, stays; -reindex drops it")
++        self.restart_node(2, extra_args=self.rules_args(2))
++        block = self.build_block([self.spend([(self.outs["late_ec"], ec_witness())])], node=n2)
++        self.submit(block, node=n2)
++        self.submit(block, BLOCK_EC)
++        self.restart_node(2, extra_args=self.rules_args(0))
++        assert_equal(n2.getbestblockhash(), block.hash_hex)
++        self.restart_node(2, extra_args=self.rules_args(0) + ["-reindex"])
++        self.wait_until(lambda: {"hash": block.hash_hex, "status": "invalid"} in
++                        [{"hash": tip["hash"], "status": tip["status"]} for tip in n2.getchaintips()])
++        assert_equal(n2.getbestblockhash(), f"{block.hashPrevBlock:064x}")
++
++    def test_missing_before_activation(self):
++        n3 = self.nodes[3]
++        o = self.outs
++        self.log.info("Node 3: N and L1, spent below a standing height given later, make the first block at that height refuse Schnorr and S1")
++        self.disconnect_nodes(0, 3)
++        self.main.remove(n3)
++        height = n3.getblockcount() + 2
++        self.restart_node(3, extra_args=self.base_args[3] + self.tripwire_args() +
++                          [f"-signetstanding={height}@{self.tripwires['N']}@{self.tripwires['L1']}"])
++        self.assert_standing(["missing"], ["missing"], False, False, node=n3)
++        # Below the height leaf version 0xe4 is not executed, whatever the outputs: the spends are valid.
++        self.submit(self.build_block([self.spend([(o["early_ec"], ec_witness())]), self.spend([(o["early_pq"], pq_witness())])], node=n3), node=n3)
++        self.assert_standing(["missing"], ["missing"], True, True, node=n3)
++        self.submit(self.build_block([self.spend([(o["early_at"], ec_witness())])], node=n3), BLOCK_EC, node=n3)
++        self.submit(self.build_block([self.spend([(o["early_at"], pq_witness())])], node=n3), BLOCK_ML, node=n3)
++        self.submit(self.build_block([self.spend([(o["early_at"], slh_witness())])], node=n3), node=n3)
++        assert_equal(n3.getblockcount(), height)
++
++    def test_separate_groups(self):
++        n3 = self.nodes[3]
++        o = self.outs
++        self.log.info("Node 3, with groups that share no output: a reorg that spends the elliptic curve output alone checks the mempool again")
++        spare = {name: outpoint(o[name]) for name in ("spare_m3", "spare_l", "spare_ec", "spare_ml")}
++        self.restart_node(3, extra_args=self.base_args[3] + [f"-signettripwire={H3}@{spare['spare_m3']}",
++                                                            f"-signetlatticetripwire={H4T}@{spare['spare_l']}",
++                                                            f"-signetstanding={H5}@{spare['spare_ec']}@{spare['spare_ml']}"])
++        info = n3.gettripwireinfo()
++        assert_equal((info["ec_disabled_next_block"], info["lattice"]["mldsa_disabled_next_block"]), (False, False))
++        self.assert_standing(["unspent"], ["unspent"], False, False, node=n3)
++        e4 = self.spend([(o["alone_e4"], ec_witness())])
++        pq = self.spend([(o["alone_pq"], pq_witness())])
++        e0 = self.spend([(o["alone_e0"], ec_witness(HYBRID3_E0))])
++        e2 = self.spend([(o["alone_e2"], ec_witness(HYBRID3_E2))])
++        for tx in (e4, pq, e0, e2):
++            self.accept(tx, node=3)
++        fork = n3.getbestblockhash()
++        old = self.build_block([], node=n3)
++        self.submit(old, node=n3)
++        # Version 4 keeps the trigger out of the mempool when its branch is disconnected again.
++        trigger = self.spend([(o["spare_ec"], trigger_witness("S"))], version=4)
++        new = self.build_block([trigger], node=n3, prev=fork, nudge=1)
++        self.submit(new, "inconclusive", node=n3)
++        height = n3.getblockcount()
++        longer = self.build_block([], node=n3, prev=new.hash_hex)
++        with n3.assert_debug_log([self.standing_log(spare["spare_ec"], trigger, new.hash_hex, height, EC_CHECKS,
++                                                    f"disabled from height {height + 1}")],
++                                 unexpected_msgs=[f"P2MR tripwire {spare['spare_ec']}"]):
++            self.submit(longer, node=n3)
++        assert_equal(n3.getbestblockhash(), longer.hash_hex)
++        # Only the standing elliptic curve state is disabled after the reorganization, and the mempool is
++        # checked again all the same: the Schnorr spend of 0xe4 goes, those of 0xe0 and 0xe2 stay.
++        info = n3.gettripwireinfo()
++        assert_equal((info["ec_disabled_next_block"], info["lattice"]["mldsa_disabled_next_block"]), (False, False))
++        self.assert_standing(["missing"], ["unspent"], True, False, node=n3)
++        assert e4.txid_hex not in self.mempool(3)
++        assert {pq.txid_hex, e0.txid_hex, e2.txid_hex} <= self.mempool(3)
++        n3.invalidateblock(new.hash_hex)
++        assert_equal(n3.getbestblockhash(), old.hash_hex)
++        self.assert_standing(["unspent"], ["unspent"], False, False, node=n3)
++
++    def test_never_created(self):
++        n3 = self.nodes[3]
++        o = self.outs
++        never = f"{'5a' * 32}:7"
++        present, l2 = outpoint(o["spare_ml"]), self.tripwires["L2"]
++        args = self.base_args[3] + self.tripwire_args()
++        self.log.info("Node 3: an elliptic curve outpoint never created, next to one that exists, disables Schnorr checks of 0xe4; S1 still works")
++        tip = n3.getblockcount()
++        with n3.assert_debug_log([rules_log(H5, [present, never], [l2]),
++                                  f"P2MR standing tripwire state at height {tip}: "
++                                  + state_log([(present, "unspent"), (never, "missing")], [(l2, "unspent")], "disabled", "enabled")]):
++            self.restart_node(3, extra_args=args + [f"-signetstanding={H5}@{present},{never}@{l2}"])
++        info = self.standing(n3)
++        assert_equal(info["ec_tripwires"], [{"outpoint": present, "state": "unspent"}, {"outpoint": never, "state": "missing"}])
++        assert_equal(info["mldsa_tripwires"], [{"outpoint": l2, "state": "unspent"}])
++        assert_equal((info["ec_disabled_next_block"], info["mldsa_disabled_next_block"]), (True, False))
++        self.submit(self.build_block([self.spend([(o["never_1"], ec_witness())])], node=n3), BLOCK_EC, node=n3)
++        self.submit(self.build_block([self.spend([(o["never_1"], pq_witness())])], node=n3), node=n3)
++
++        self.log.info("Node 3: an ML-DSA-44 outpoint never created disables OP_CHECKMLDSA44 of 0xe4 alone")
++        self.restart_node(3, extra_args=args + [f"-signetstanding={H5}@{present}@{never}"])
++        self.assert_standing(["unspent"], ["missing"], False, True, node=n3)
++        self.submit(self.build_block([self.spend([(o["never_2"], pq_witness())])], node=n3), BLOCK_ML, node=n3)
++        self.submit(self.build_block([self.spend([(o["never_2"], ec_witness())])], node=n3), node=n3)
++
++    def test_default_height(self):
++        n3 = self.nodes[3]
++        self.log.info("Regtest's default standing height follows OP_CHECKMLDSA44 and not the lattice height; a reorg below it removes a 0xe4 spend")
++        height = n3.getblockcount() + 2
++        self.restart_node(3, extra_args=self.base_args[3] + [f"-testactivationheight=p2mr_mldsa44@{height}",
++                                                            f"-testactivationheight=p2mr_lattice_tripwire@{height + 10}"])
++        deployments = n3.getdeploymentinfo()["deployments"]
++        assert_equal(deployments["p2mr_standing"], {"type": "buried", "active": False, "height": height})
++        assert_equal(deployments["p2mr_lattice_tripwire"]["height"], height + 10)
++        assert_equal(self.standing(n3), {"height": height, "leaf_version": "e4", "ec_tripwires": [], "mldsa_tripwires": [],
++                                         "ec_disabled_next_block": False, "mldsa_disabled_next_block": False})
++        blockhash = self.generate(n3, 1, sync_fun=self.no_op)[0]
++        spend = self.spend([(self.outs["m1_reorg"], ec_witness())])
++        self.accept(spend, node=3)
++        n3.invalidateblock(blockhash)
++        assert spend.txid_hex not in self.mempool(3)
++        self.reject(spend, DISCOURAGED, node=3)
++        n3.reconsiderblock(blockhash)
++        self.accept(spend, node=3)
++
++    def test_options(self):
++        self.log.info("Options: -signetstanding needs a height at or above those of the rules it builds on, and its own syntax")
++        node = self.nodes[3]
++        self.stop_node(3)
++        ec, mldsa = f"{'ab' * 32}:0", f"{'cd' * 32}:1"
++
++        def refused(args, message):
++            node.assert_start_raises_init_error(args, re.escape(f"Error: {message}"), match=ErrorMatch.PARTIAL_REGEX)
++        refused([f"-signettripwire=20@{ec}", f"-signetstanding=19@{ec}@{mldsa}"],
++                "The p2mr_standing height must be at or above the p2mr_tripwire height 20, not 19.")
++        refused(["-testactivationheight=p2mr_mldsa44@20", f"-signetstanding=19@{ec}@{mldsa}"],
++                "The p2mr_standing height must be at or above the p2mr_mldsa44 height 20, not 19.")
++        refused(["-testactivationheight=p2mr_slhdsa128s@20", f"-signetstanding=19@{ec}@{mldsa}"],
++                "The p2mr_standing height must be at or above the p2mr_slhdsa128s height 20, not 19.")
++        refused(["-testactivationheight=p2mr_standing@5", f"-signetstanding=20@{ec}@{mldsa}"],
++                "-signetstanding sets the height of p2mr_standing, which -testactivationheight cannot set too.")
++        # One list, as -signetlatticetripwire takes; an empty list; a height that is not a number.
++        for value in (f"20@{ec}", f"20@{ec}@", f"20@@{mldsa}", f"x@{ec}@{mldsa}"):
++            refused([f"-signetstanding={value}"],
++                    f"-signetstanding must be <height>@<txid:vout>[,<txid:vout>...]@<txid:vout>[,<txid:vout>...], not '{value}'.")
++        refused([f"-signetstanding=0@{ec}@{mldsa}"], "-signetstanding height must be at least 1 and below 2147483647, not 0.")
++        refused([f"-signetstanding=20@{ec},{ec}@{mldsa}"], f"-signetstanding names {ec} more than once.")
++        refused([f"-signetstanding=20@{ec}@{'00' * 32}:3"], f"-signetstanding names {'00' * 32}:3, whose txid is null: no output has it.")
++        refused([f"-signetstanding=20@{ec}@{mldsa}", f"-signetstanding=21@{ec}@{mldsa}"], "-signetstanding cannot be multiple values.")
++        self.log.info("Options: refused on the chains it is not for, whatever its value")
++        refused(["-regtest=0", "-signetstanding=garbage"], "-signetstanding can only be used with signet or regtest.")
++        self.log.info("Options: the same outpoint may be in both groups")
++        self.start_node(3, extra_args=self.base_args[3] + [f"-signetstanding=20@{ec}@{ec}"])
++        info = self.standing(node)
++        assert_equal((info["ec_tripwires"], info["mldsa_tripwires"]), ([{"outpoint": ec, "state": "missing"}], [{"outpoint": ec, "state": "missing"}]))
++
++
++if __name__ == '__main__':
++    P2MRStandingTest(__file__).main()
+diff --git a/test/functional/feature_p2mr_standing_signet.py b/test/functional/feature_p2mr_standing_signet.py
+new file mode 100644
+index 0000000..1853156
+--- /dev/null
++++ b/test/functional/feature_p2mr_standing_signet.py
+@@ -0,0 +1,156 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 duncan0k
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Test the P2MR standing tripwire rules on a custom signet, and their parameters on Ark-0
++(doc/p2mr-standing.md).
++
++Node 0 runs a custom signet with -signetstanding and without -signetlatticetripwire. Its elliptic curve
++group is the tripwire output of leaf version 0xe0, which the two options may share, and neither of its
++two outputs ever existed: from the height of the rules both checks in leaf version 0xe4 are disabled,
++which gettripwireinfo and getdeploymentinfo report, and the startup log names the rules, with leaf
++version 0xe4 and not 0xe2 in the SLH-DSA line. Node 1 runs the Ark-0 signet, whose standing rules
++start at H5, 73000, with one output in each group fixed in the code, the tripwire output BIP-341 NUMS
++of leaf version 0xe0 and the lattice tripwire output L1 of 0xe2: getdeploymentinfo lists the
++deployment at that height, gettripwireinfo reports both outputs with their keys and labels (they do
++not exist on this fresh chain, which only matters from the height on), and the two lines operators
++compare read word for word as expected, so that an output added to either group would show. The
++option is refused on Ark-0, on the default signet, and on another custom signet without the rules it
++builds on or below their heights. The script rules themselves are tested on regtest
++(feature_p2mr_standing.py).
++"""
++
++from test_framework.test_framework import BitcoinTestFramework
++from test_framework.test_node import ErrorMatch
++from test_framework.util import assert_equal
++
++CHALLENGE = "51"
++ARK0_CHALLENGE = "5121026fc5d8e79a9fbc8bc3dea07d82641d16717ce0b000c13c512d8e8c1788c6e5da51ae"
++DEFAULT_SIGNET_CHALLENGE = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae"
++H1, H3, H4, H5 = 1, 3, 4, 7
++TRIPWIRE = f"{'11' * 32}:0"
++NEVER_CREATED = f"{'33' * 32}:2"
++ARGS = [f"-signetchallenge={CHALLENGE}", f"-signetmldsa44={H1}", f"-signettripwire={H3}@{TRIPWIRE}",
++        f"-signetslhdsa128s={H4}", f"-signetstanding={H5}@{TRIPWIRE}@{NEVER_CREATED}"]
++# Ark-0: H5, and the output of each group with its label and its key or the SHA256 of its key.
++ARK0_H5 = 73000
++ARK0_EC = ("4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1", "BIP-341 NUMS",
++           "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0")
++ARK0_MLDSA = ("aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0", "NUMS ML-DSA-44",
++              "591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805")
++# The two lines operators compare, by what they start with.
++ARK0_LINES = {
++    "Signet P2MR standing tripwire rules ":
++        "Signet P2MR standing tripwire rules from height 73000 in leaf version 0xe4; elliptic curve tripwire "
++        "4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1 (BIP-341 NUMS); ML-DSA-44 tripwire "
++        "aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0 (NUMS ML-DSA-44, pk SHA256 "
++        "591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805)",
++    "P2MR SLH-DSA-SHA2-128s rules active ":
++        "P2MR SLH-DSA-SHA2-128s rules active from height 32000 (leaf versions 0xc0, 0xe0, 0xe2, 0xe4)",
++}
++# Signet blocks need real proof of work, about 2^22 hashes each.
++MAXTRIES = 10**9
++
++
++def state_log(ec, mldsa, checks):
++    """The state of the rules with one missing output in each group, and both checks enabled or disabled."""
++    return (f"elliptic curve tripwire outputs {ec} missing; ML-DSA-44 tripwire outputs {mldsa} missing; "
++            f"in leaf version 0xe4, elliptic curve checks are {checks} and ML-DSA-44 checks are {checks} for the next block")
++
++
++def logged(node, start):
++    """Every line of the node's log that has `start`, from there to its end."""
++    return {line[line.index(start):] for line in node.debug_log_path.read_text().splitlines() if start in line}
++
++
++class P2MRStandingSignetTest(BitcoinTestFramework):
++    def set_test_params(self):
++        self.chain = "signet"
++        self.num_nodes = 2
++        self.setup_clean_chain = True
++        self.extra_args = [ARGS, [f"-signetchallenge={ARK0_CHALLENGE}"]]
++
++    def setup_network(self):
++        self.setup_nodes()
++
++    def run_test(self):
++        node, ark0 = self.nodes
++        self.log.info("A custom signet with -signetstanding and without -signetlatticetripwire: the parameters and the startup log")
++        deployments = node.getdeploymentinfo()["deployments"]
++        assert_equal(deployments["p2mr_standing"], {"type": "buried", "active": False, "height": H5})
++        assert "p2mr_lattice_tripwire" not in deployments
++        log = node.debug_log_path.read_text()
++        assert (f"Signet P2MR standing tripwire rules from height {H5} in leaf version 0xe4; "
++                f"elliptic curve tripwire {TRIPWIRE}; ML-DSA-44 tripwire {NEVER_CREATED}") in log
++        assert f"P2MR SLH-DSA-SHA2-128s rules active from height {H4} (leaf versions 0xc0, 0xe0, 0xe4)" in log
++        assert f"P2MR standing tripwire state at height 0: {state_log(TRIPWIRE, NEVER_CREATED, 'enabled')}" in log
++        info = node.gettripwireinfo()
++        assert "lattice" not in info
++        assert_equal(info["tripwires"], [{"outpoint": TRIPWIRE, "state": "missing"}])
++        assert_equal(info["standing"], {
++            "height": H5,
++            "leaf_version": "e4",
++            "ec_tripwires": [{"outpoint": TRIPWIRE, "state": "missing"}],
++            "mldsa_tripwires": [{"outpoint": NEVER_CREATED, "state": "missing"}],
++            "ec_disabled_next_block": False,
++            "mldsa_disabled_next_block": False,
++        })
++
++        self.log.info("Outputs that never existed disable both checks in leaf version 0xe4 from the height on")
++        self.generatetodescriptor(node, H5 - 2, "raw(51)", maxtries=MAXTRIES, sync_fun=self.no_op)
++        info = node.gettripwireinfo()["standing"]
++        assert_equal((info["ec_disabled_next_block"], info["mldsa_disabled_next_block"]), (False, False))
++        with node.assert_debug_log([f"P2MR standing tripwire rules active from height {H5}, reached by block ",
++                                    state_log(TRIPWIRE, NEVER_CREATED, "disabled")]):
++            self.generatetodescriptor(node, 1, "raw(51)", maxtries=MAXTRIES, sync_fun=self.no_op)
++            info = node.gettripwireinfo()["standing"]
++            assert_equal((info["ec_disabled_next_block"], info["mldsa_disabled_next_block"]), (True, True))
++            self.generatetodescriptor(node, 1, "raw(51)", maxtries=MAXTRIES, sync_fun=self.no_op)
++        assert_equal(node.getdeploymentinfo()["deployments"]["p2mr_standing"]["active"], True)
++        assert "P2MR_STANDING" in node.getdeploymentinfo()["script_flags"]
++
++        self.log.info(f"Ark-0: the standing rules from height {ARK0_H5}, with one output in each group, fixed in the code")
++        deploymentinfo = ark0.getdeploymentinfo()
++        assert_equal(deploymentinfo["deployments"]["p2mr_standing"], {"type": "buried", "active": False, "height": ARK0_H5})
++        assert "P2MR_STANDING" not in deploymentinfo["script_flags"]
++        # A fresh chain has neither output: "missing", which only disables anything from the height on.
++        assert_equal(ark0.gettripwireinfo()["standing"], {
++            "height": ARK0_H5,
++            "leaf_version": "e4",
++            "ec_tripwires": [{"outpoint": ARK0_EC[0], "state": "missing", "key": ARK0_EC[2], "label": ARK0_EC[1]}],
++            "mldsa_tripwires": [{"outpoint": ARK0_MLDSA[0], "state": "missing", "key_sha256": ARK0_MLDSA[2], "label": ARK0_MLDSA[1]}],
++            "ec_disabled_next_block": False,
++            "mldsa_disabled_next_block": False,
++        })
++        self.log.info("Ark-0: the two startup lines operators compare, word for word")
++        for start, line in ARK0_LINES.items():
++            assert_equal(logged(ark0, start), {line})
++        assert (f"P2MR standing tripwire state at height 0: {state_log(ARK0_EC[0], ARK0_MLDSA[0], 'enabled')}"
++                in ark0.debug_log_path.read_text())
++
++        self.log.info("Ark-0 and the default signet refuse -signetstanding, their rules being fixed in the code")
++        ark0.stop_node()
++        standing = f"-signetstanding={ARK0_H5}@{TRIPWIRE}@{NEVER_CREATED}"
++
++        def refused(args, message):
++            ark0.assert_start_raises_init_error(args, f"Error: {message}", match=ErrorMatch.FULL_TEXT)
++        refused([f"-signetchallenge={ARK0_CHALLENGE}", standing],
++                "-signetstanding cannot be used on the Ark-0 signet, whose rules are fixed in the code.")
++        refused([f"-signetchallenge={DEFAULT_SIGNET_CHALLENGE}", standing],
++                "-signetstanding cannot be used on the default signet, whose rules are fixed in the code.")
++        refused([standing], "-signetstanding requires -signetchallenge.")
++
++        self.log.info("Another custom signet: -signetstanding needs the rules it builds on, at or below its height")
++        signet = [f"-signetchallenge={CHALLENGE}"]
++        standing = f"-signetstanding=20@{TRIPWIRE}@{NEVER_CREATED}"
++        refused(signet + [standing], "-signetstanding requires -signetmldsa44.")
++        refused(signet + ["-signetmldsa44=5", standing], "-signetstanding requires -signettripwire.")
++        refused(signet + ["-signetmldsa44=5", f"-signettripwire=10@{TRIPWIRE}", standing], "-signetstanding requires -signetslhdsa128s.")
++        refused(signet + ["-signetmldsa44=5", f"-signettripwire=10@{TRIPWIRE}", "-signetslhdsa128s=21", standing],
++                "-signetstanding height must be at or above the -signetslhdsa128s height 21, not 20.")
++        refused(signet + ["-signetmldsa44=5", f"-signettripwire=25@{TRIPWIRE}", "-signetslhdsa128s=6", standing],
++                "-signetstanding height must be at or above the -signettripwire height 25, not 20.")
++
++
++if __name__ == '__main__':
++    P2MRStandingSignetTest(__file__).main()
+diff --git a/test/functional/feature_p2mr_standing_storage.py b/test/functional/feature_p2mr_standing_storage.py
+new file mode 100644
+index 0000000..ac81ecb
+--- /dev/null
++++ b/test/functional/feature_p2mr_standing_storage.py
+@@ -0,0 +1,364 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 duncan0k
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Test the P2MR standing tripwire rules with assumeutxo, with pruning and with -reindex
++(doc/p2mr-standing.md).
++
++What feature_p2mr_lattice_tripwire_storage.py does for leaf version 0xe2, for leaf version 0xe4 and its
++two groups. The state the rules decide on, whether an output of a group is missing from the UTXO set,
++comes from the chainstate's own UTXO set, not from block data and not from another chainstate.
++
++  node 0  builds the chain up to the regtest assumeutxo snapshot at 299 exactly as
++          feature_assumeutxo.py does, before any other node; then the rules for the pruning part
++  node 1  loads that snapshot with an elliptic curve tripwire output that block 200, below the
++          snapshot, spends, and an ML-DSA-44 tripwire output that nothing spends, and validates
++          blocks 200 to 299 in the background
++  node 2  pruned (-fastprune -prune=1), with the rules of node 0 for the pruning part, and at the
++          end -reindex, which starts it over from its peer
++
++The blocks up to 299 are fixed by the snapshot's hash, so they hold no spend of a 0xe4 leaf: what the
++background chainstate decides there shows only in what it logs and in finishing without a fault. The
++unit test p2mr_standing_tests/state_from_view shows that ConnectBlock reads the state from the view it
++is given.
++"""
++
++import hashlib
++
++from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
++from test_framework.key import compute_xonly_pubkey
++from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut
++from test_framework.p2mr_lattice_tripwire import lattice_tripwire_tree, mldsa44_any_leaf_witness
++from test_framework.p2mr_mldsa44 import mldsa44_keygen
++from test_framework.p2mr_slhdsa128s import slhdsa128s_keygen
++from test_framework.p2mr_standing import hybrid3_mldsa44_witness, hybrid3_schnorr_witness, hybrid3_tree
++from test_framework.p2mr_tripwire import EC_DISABLED_ERROR, schnorr_leaf_witness, tripwire_tree
++from test_framework.test_framework import BitcoinTestFramework
++from test_framework.util import assert_equal, assert_raises_rpc_error
++from test_framework.wallet import MiniWallet
++
++START_HEIGHT = 199
++SNAPSHOT_BASE_HEIGHT = 299
++SNAPSHOT_BASE_HASH = "7cc695046fec709f8c9394b6f928f81e81fd3ac20977bb68760fa1faa7916ea2"
++# Node 1's standing height: above the creation of both its outputs, below block 200 that spends one.
++SNAPSHOT_H5 = 150
++FUND_SATS = 100_000
++FEE_SATS = 5_000
++
++MEMPOOL_EC = f"mempool-script-verify-flag-failed ({EC_DISABLED_ERROR})"
++BLOCK_EC = f"block-script-verify-flag-failed ({EC_DISABLED_ERROR})"
++
++
++def seckey(tag):
++    return hashlib.sha256(b"feature_p2mr_standing_storage " + tag).digest()
++
++
++SEC_N, SEC_U = seckey(b"tripwire n"), seckey(b"user")
++PUB_N, PUB_U = (compute_xonly_pubkey(key)[0] for key in (SEC_N, SEC_U))
++PQ_PUB, PQ_SEC = mldsa44_keygen(seckey(b"ml-dsa-44"))
++L1_PUB, L1_SEC = mldsa44_keygen(seckey(b"lattice 1"))
++SLH_PUB, _ = slhdsa128s_keygen(hashlib.sha512(b"feature_p2mr_standing_storage slh").digest()[:48])
++# The two tripwire outputs of the pruning part, in the shapes of Ark-0's, with keys the test holds.
++TREE_N, TREE_L1 = tripwire_tree(PUB_N), lattice_tripwire_tree(L1_PUB)
++HYBRID3 = hybrid3_tree(PUB_U, PQ_PUB, SLH_PUB)
++
++
++def output(tx, n=0):
++    return {"txid": tx.txid_int, "vout": n, "value": tx.vout[n].nValue, "script_pubkey": tx.vout[n].scriptPubKey}
++
++
++def outpoint(utxo):
++    return f"{utxo['txid']:064x}:{utxo['vout']}"
++
++
++def ec_witness():
++    return lambda tx, spent, index: hybrid3_schnorr_witness(SEC_U, HYBRID3, tx, spent, index)
++
++
++def pq_witness():
++    return lambda tx, spent, index: hybrid3_mldsa44_witness(PQ_SEC, HYBRID3, tx, spent, index)
++
++
++def n_witness(tx, spent, index):
++    return schnorr_leaf_witness(SEC_N, TREE_N.leaves["csig"], tx, spent, index)
++
++
++def l1_witness(tx, spent, index):
++    return mldsa44_any_leaf_witness(L1_SEC, TREE_L1.leaves["pq"], tx, spent, index)
++
++
++def state_log(ec, mldsa, ec_checks, mldsa_checks):
++    """The state of the rules: each group as (outpoint, state) pairs, then the two checks."""
++    def listed(group):
++        return ", ".join(f"{op} {state}" for op, state in group)
++    return (f"elliptic curve tripwire outputs {listed(ec)}; ML-DSA-44 tripwire outputs {listed(mldsa)}; "
++            f"in leaf version 0xe4, elliptic curve checks are {ec_checks} and ML-DSA-44 checks are {mldsa_checks} for the next block")
++
++
++class P2MRStandingStorageTest(BitcoinTestFramework):
++    def set_test_params(self):
++        # The cached chain up to 199, which the regtest assumeutxo snapshot at 299 builds on.
++        self.num_nodes = 3
++        self.rpc_timeout = 120
++        noban = "-whitelist=noban@127.0.0.1"
++        self.base_args = [[noban], [noban], [noban, "-fastprune", "-prune=1"]]
++        self.extra_args = [list(args) for args in self.base_args]
++
++    def setup_network(self):
++        # Disconnected, and without the block setup_nodes() mines on the cached chain: node 0 builds
++        # the snapshot chain on its own, and node 1 only gets its headers.
++        self.add_nodes(self.num_nodes, self.extra_args)
++        self.start_nodes()
++
++    # ------------------------------------------------------------------
++    # Helpers
++    # ------------------------------------------------------------------
++
++    def wallet_witness(self, tx, spent, index):
++        return list(self.wallet_stack)
++
++    def wallet_input(self):
++        utxo = self.wallet.get_utxo(confirmed_only=True)
++        return ({"txid": int(utxo["txid"], 16), "vout": utxo["vout"], "value": int(utxo["value"] * COIN),
++                 "script_pubkey": self.wallet.get_output_script()}, self.wallet_witness)
++
++    def spend(self, inputs, *, outputs=None, version=2):
++        tx = CTransaction()
++        tx.version = version
++        tx.vin = [CTxIn(COutPoint(utxo["txid"], utxo["vout"]), b"", 0xfffffffd) for utxo, _ in inputs]
++        total = sum(utxo["value"] for utxo, _ in inputs)
++        tx.vout = outputs if outputs is not None else [CTxOut(total - FEE_SATS, self.wallet.get_output_script())]
++        spent = [CTxOut(utxo["value"], utxo["script_pubkey"]) for utxo, _ in inputs]
++        tx.wit.vtxinwit = [CTxInWitness() for _ in inputs]
++        for index, (_, make) in enumerate(inputs):
++            tx.wit.vtxinwit[index].scriptWitness.stack = make(tx, spent, index)
++        return tx
++
++    def funding(self, script_pubkeys):
++        """A transaction paying FUND_SATS to each script, from the wallet."""
++        utxo, witness = self.wallet_input()
++        outputs = [CTxOut(FUND_SATS, spk) for spk in script_pubkeys]
++        outputs.append(CTxOut(utxo["value"] - FUND_SATS * len(outputs) - FEE_SATS, self.wallet.get_output_script()))
++        return self.spend([(utxo, witness)], outputs=outputs)
++
++    def build_block(self, txs, *, node, prev=None, nudge=0):
++        prev = prev or node.getbestblockhash()
++        header = node.getblockheader(prev)
++        block = create_block(int(prev, 16), create_coinbase(header["height"] + 1), header["mediantime"] + 1 + nudge, txlist=txs)
++        add_witness_commitment(block)
++        block.solve()
++        return block
++
++    def submit(self, block, expected=None, *, node):
++        assert_equal(node.submitblock(block.serialize().hex()), expected)
++
++    def standing(self, node):
++        return node.gettripwireinfo()["standing"]
++
++    def states(self, node):
++        info = self.standing(node)
++        return [t["state"] for t in info["ec_tripwires"]], [t["state"] for t in info["mldsa_tripwires"]]
++
++    # ------------------------------------------------------------------
++    # Test body
++    # ------------------------------------------------------------------
++
++    def run_test(self):
++        snapshot = self.build_snapshot_chain()
++        self.connect_nodes(0, 2)
++        self.sync_blocks([self.nodes[0], self.nodes[2]])
++        self.wallet.rescan_utxos()
++        probe = CTransaction()
++        probe.vin = [CTxIn()]
++        self.wallet.sign_tx(probe)
++        self.wallet_stack = list(probe.wit.vtxinwit[0].scriptWitness.stack)
++
++        self.test_assumeutxo(snapshot)
++        self.test_pruning()
++
++    def build_snapshot_chain(self):
++        self.log.info("Mine blocks 200 to 299 as feature_assumeutxo.py does, for the snapshot regtest knows")
++        n0 = self.nodes[0]
++        assert_equal(n0.getblockcount(), START_HEIGHT)
++        n0.setmocktime(n0.getblockheader(n0.getbestblockhash())["time"])
++        self.wallet = MiniWallet(n0)
++        for i in range(SNAPSHOT_BASE_HEIGHT - START_HEIGHT):
++            if i % 3 == 0:
++                self.wallet.send_self_transfer(from_node=n0)
++            self.generate(n0, nblocks=1, sync_fun=self.no_op)
++        assert_equal(n0.getbestblockhash(), SNAPSHOT_BASE_HASH)
++        return n0.dumptxoutset("utxos.dat", "latest")["path"]
++
++    def test_assumeutxo(self, snapshot):
++        self.log.info("assumeutxo: the snapshot chainstate is past a standing tripwire spend the background one has not reached")
++        n0, n1, n2 = self.nodes[0], self.nodes[1], self.nodes[2]
++        # The elliptic curve tripwire output: the one the first transaction of block 200 spends, created far below.
++        spend = n0.getblock(n0.getblockhash(START_HEIGHT + 1), 2)["tx"][1]["vin"][0]
++        created = next(h for h in range(START_HEIGHT + 1) if n0.getblock(n0.getblockhash(h))["tx"][0] == spend["txid"])
++        assert created < SNAPSHOT_H5 < START_HEIGHT
++        ec_tripwire = f"{spend['txid']}:{spend['vout']}"
++        # The ML-DSA-44 tripwire output: the coinbase output of block 1, which nothing spends.
++        coinbase = n0.getblock(n0.getblockhash(1))["tx"][0]
++        assert n0.gettxout(coinbase, 0) is not None
++        mldsa_tripwire = f"{coinbase}:0"
++        rules = [f"-signetstanding={SNAPSHOT_H5}@{ec_tripwire}@{mldsa_tripwire}"]
++        with n1.assert_debug_log([f"P2MR standing tripwire rules from height {SNAPSHOT_H5} in leaf version 0xe4; "
++                                  f"elliptic curve tripwire {ec_tripwire}; ML-DSA-44 tripwire {mldsa_tripwire}",
++                                  f"P2MR standing tripwire state at height {START_HEIGHT}: "
++                                  + state_log([(ec_tripwire, "unspent")], [(mldsa_tripwire, "unspent")], "enabled", "enabled")]):
++            self.restart_node(1, extra_args=self.base_args[1] + rules)
++        n1.setmocktime(n0.getblockheader(n0.getbestblockhash())["time"])
++        for height in range(START_HEIGHT + 1, SNAPSHOT_BASE_HEIGHT + 1):
++            n1.submitheader(n0.getblock(n0.getblockhash(height), 0))
++        assert_equal(n1.loadtxoutset(snapshot)["base_height"], SNAPSHOT_BASE_HEIGHT)
++        assert_equal([chainstate["blocks"] for chainstate in n1.getchainstates()["chainstates"]], [START_HEIGHT, SNAPSHOT_BASE_HEIGHT])
++        expected = {"height": SNAPSHOT_H5, "leaf_version": "e4",
++                    "ec_tripwires": [{"outpoint": ec_tripwire, "state": "missing"}],
++                    "mldsa_tripwires": [{"outpoint": mldsa_tripwire, "state": "unspent"}],
++                    "ec_disabled_next_block": True, "mldsa_disabled_next_block": False}
++        assert_equal(self.standing(n1), expected)
++        assert_equal(n1.gettripwireinfo()["tip_height"], SNAPSHOT_BASE_HEIGHT)
++
++        # The snapshot chainstate decides on its own UTXO set, from the first block after the snapshot,
++        # and on each group by itself: before block 300, the mempool refuses a Schnorr spend of 0xe4 that
++        # spends an unconfirmed output and takes an S1 spend; block 300 with the funding and the Schnorr
++        # spend is refused, and one with the funding and the S1 spend is taken.
++        funding = self.funding([HYBRID3.scriptPubKey] * 5)
++        n1.sendrawtransaction(funding.serialize().hex())
++        ec_300 = self.spend([(output(funding, 0), ec_witness())])
++        pq_300 = self.spend([(output(funding, 1), pq_witness())])
++        assert_equal(n1.testmempoolaccept([ec_300.serialize().hex()])[0]["reject-reason"], MEMPOOL_EC)
++        assert n1.testmempoolaccept([pq_300.serialize().hex()])[0]["allowed"]
++        assert_equal(n1.getblockcount(), SNAPSHOT_BASE_HEIGHT)
++        self.submit(self.build_block([funding, ec_300], node=n1), BLOCK_EC, node=n1)
++        first = self.build_block([funding, pq_300], node=n1)
++        self.submit(first, node=n1)
++        assert_equal(n1.getblockcount(), SNAPSHOT_BASE_HEIGHT + 1)
++        # And at 301, on confirmed outputs.
++        ec = self.spend([(output(funding, 2), ec_witness())])
++        pq = self.spend([(output(funding, 3), pq_witness())])
++        assert_equal(n1.testmempoolaccept([ec.serialize().hex()])[0]["reject-reason"], MEMPOOL_EC)
++        assert n1.testmempoolaccept([pq.serialize().hex()])[0]["allowed"]
++        self.submit(self.build_block([ec], node=n1), BLOCK_EC, node=n1)
++        second = self.build_block([pq], node=n1)
++        self.submit(second, node=n1)
++        assert_equal(n1.getchainstates()["chainstates"][0]["blocks"], START_HEIGHT)
++        # The other nodes continue from the same blocks; node 0 and node 2 have no standing tripwire outputs yet.
++        for block in (first, second):
++            self.submit(block, node=n0)
++        self.sync_blocks([n0, n2])
++        self.late_ec = output(funding, 4)
++
++        self.log.info("assumeutxo: the background chainstate replays the spend in block 200 without the log of the active chain")
++        with n1.assert_debug_log([], unexpected_msgs=[f"P2MR standing tripwire {ec_tripwire} spent by",
++                                                      "P2MR standing tripwire rules active from height"]):
++            self.connect_nodes(1, 0)
++            self.wait_until(lambda: len(n1.getchainstates()["chainstates"]) == 1)
++        self.sync_blocks([n0, n1])
++        self.disconnect_nodes(1, 0)
++        assert_equal(n1.getchainstates()["chainstates"][0]["blocks"], SNAPSHOT_BASE_HEIGHT + 2)
++        self.log.info("assumeutxo: after the background validation, and after a restart, the state and the refusals are the same")
++        for restart in (False, True):
++            if restart:
++                with n1.assert_debug_log([f"P2MR standing tripwire state at height {SNAPSHOT_BASE_HEIGHT + 2}: "
++                                          + state_log([(ec_tripwire, "missing")], [(mldsa_tripwire, "unspent")], "disabled", "enabled")]):
++                    self.restart_node(1, extra_args=self.base_args[1] + rules)
++            assert_equal(self.standing(n1), expected)
++            late = self.spend([(self.late_ec, ec_witness())])
++            assert_equal(n1.testmempoolaccept([late.serialize().hex()])[0]["reject-reason"], MEMPOOL_EC)
++            self.submit(self.build_block([late], node=n1, nudge=int(restart)), BLOCK_EC, node=n1)
++        self.stop_node(1)
++
++    def test_pruning(self):
++        n0, n2 = self.nodes[0], self.nodes[2]
++        main = [n0, n2]
++        self.log.info("Pruning: node 2 prunes, with the rules, before a standing tripwire output is spent")
++        tx = self.funding([TREE_N.scriptPubKey, TREE_L1.scriptPubKey] + [HYBRID3.scriptPubKey] * 4)
++        self.wallet.sendrawtransaction(from_node=n0, tx_hex=tx.serialize().hex())
++        self.generate(n0, 1, sync_fun=lambda: self.sync_blocks(main))
++        tripwire_n, tripwire_l1 = output(tx, 0), output(tx, 1)
++        outs = [output(tx, n) for n in range(2, 6)]
++        # Past the 288 blocks a pruned node keeps, so that it has pruned before it meets the trigger.
++        self.generate(n0, 300, sync_fun=lambda: self.sync_blocks(main))
++        n2.pruneblockchain(n2.getblockcount())
++        assert n2.getblockchaininfo()["pruneheight"] > 0
++        height = n0.getblockcount() + 3
++        rules = [f"-signetstanding={height}@{outpoint(tripwire_n)}@{outpoint(tripwire_l1)}"]
++        for node in main:
++            self.restart_node(node.index, extra_args=self.base_args[node.index] + rules)
++        self.connect_nodes(0, 2)
++        self.generate(n0, height - n0.getblockcount(), sync_fun=lambda: self.sync_blocks(main))
++
++        self.log.info("Pruning: the pruned node connects the trigger, logs it, and drops the Schnorr spend of 0xe4 from its mempool, not the S1 spend")
++        ec_mempool = self.spend([(outs[0], ec_witness())])
++        pq_mempool = self.spend([(outs[1], pq_witness())])
++        for spend in (ec_mempool, pq_mempool):
++            n2.sendrawtransaction(spend.serialize().hex())
++        trigger = self.spend([(tripwire_n, n_witness)], version=4)
++        x = self.build_block([trigger], node=n0)
++        self.x_height = n0.getblockcount() + 1
++        with n2.assert_debug_log([f"P2MR standing tripwire {outpoint(tripwire_n)} spent by {trigger.txid_hex} in block {x.hash_hex} "
++                                  f"(height {self.x_height}): elliptic curve checks in leaf version 0xe4 are disabled from height {self.x_height + 1}"]):
++            self.submit(x, node=n0)
++            self.sync_blocks(main)
++        assert_equal(set(n2.getrawmempool()), {pq_mempool.txid_hex})
++        self.generate(n0, 2, sync_fun=lambda: self.sync_blocks(main))
++        states = (["missing"], ["unspent"])
++        assert_equal(self.states(n2), states)
++        assert self.standing(n2)["ec_disabled_next_block"]
++
++        self.log.info("Pruning: a reorganization over the trigger, inside the blocks a pruned node keeps, brings the check back")
++        self.disconnect_nodes(0, 2)
++        n2.invalidateblock(x.hash_hex)
++        assert_equal(self.states(n2), (["unspent"], ["unspent"]))
++        assert not self.standing(n2)["ec_disabled_next_block"]
++        n2.sendrawtransaction(ec_mempool.serialize().hex())
++        n2.reconsiderblock(x.hash_hex)
++        assert_equal(n2.getbestblockhash(), n0.getbestblockhash())
++        assert self.standing(n2)["ec_disabled_next_block"]
++        assert ec_mempool.txid_hex not in n2.getrawmempool()
++        self.connect_nodes(0, 2)
++
++        self.log.info("Pruning: once the trigger's block is pruned, a restart rebuilds the same state from the UTXO set")
++        # A block of its own fills a block file, so that X's file ends early and can be pruned.
++        self.wallet.send_self_transfer(from_node=n0, target_vsize=70_000)
++        self.generate(n0, 1, sync_fun=lambda: self.sync_blocks(main))
++        self.generate(n0, 300, sync_fun=lambda: self.sync_blocks(main))
++        n2.pruneblockchain(n2.getblockcount())
++        assert n2.getblockchaininfo()["pruneheight"] > self.x_height
++        assert_raises_rpc_error(-1, "Block not available (pruned data)", n2.getblock, x.hash_hex)
++        tip = n2.getblockcount()
++        with n2.assert_debug_log([f"P2MR standing tripwire state at height {tip}: "
++                                  + state_log([(outpoint(tripwire_n), "missing")], [(outpoint(tripwire_l1), "unspent")], "disabled", "enabled")]):
++            self.restart_node(2, extra_args=self.base_args[2] + rules)
++        assert_equal(n2.gettripwireinfo(), n0.gettripwireinfo())
++        self.submit(self.build_block([self.spend([(outs[2], ec_witness())])], node=n2), BLOCK_EC, node=n2)
++        kept = self.build_block([self.spend([(outs[3], pq_witness())])], node=n2)
++        self.submit(kept, node=n2)
++
++        self.log.info("Pruning: the reorganizations pruning still allows, above the prune height, keep the state; spending L1 there too")
++        n2.invalidateblock(kept.hash_hex)
++        assert_equal(self.states(n2), states)
++        assert self.standing(n2)["ec_disabled_next_block"]
++        trigger_l1 = self.spend([(tripwire_l1, l1_witness)], version=4)
++        y = self.build_block([trigger_l1], node=n2, nudge=1)
++        self.submit(y, node=n2)
++        assert_equal(self.states(n2), (["missing"], ["missing"]))
++        assert self.standing(n2)["mldsa_disabled_next_block"]
++        n2.invalidateblock(y.hash_hex)
++        assert_equal(self.states(n2), states)
++        assert not self.standing(n2)["mldsa_disabled_next_block"]
++        n2.reconsiderblock(kept.hash_hex)
++        self.connect_nodes(0, 2)
++        self.sync_blocks(main)
++        assert_equal(n2.gettripwireinfo(), n0.gettripwireinfo())
++
++        self.log.info("-reindex: the pruned node starts over from its peer and rebuilds the same state")
++        self.restart_node(2, extra_args=self.base_args[2] + rules + ["-reindex"])
++        self.connect_nodes(0, 2)
++        self.sync_blocks(main)
++        assert_equal(n2.gettripwireinfo(), n0.gettripwireinfo())
++
++
++if __name__ == '__main__':
++    P2MRStandingStorageTest(__file__).main()
+diff --git a/test/functional/test_framework/p2mr_standing.py b/test/functional/test_framework/p2mr_standing.py
+new file mode 100644
+index 0000000..2dd87fd
+--- /dev/null
++++ b/test/functional/test_framework/p2mr_standing.py
+@@ -0,0 +1,60 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 duncan0k
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Helpers for P2MR leaf version 0xe4 and its standing tripwire outputs (doc/p2mr-standing.md).
++
++From the height of the P2MR standing rules, a P2MR leaf of leaf version 0xe4 at depth one or more
++executes as one of leaf version 0xc0 does. Two groups of standing tripwire outputs decide on its
++checks, each on its own and apart from the tripwires of leaf versions 0xe0 and 0xe2, whose outputs
++they may share: once an output of the elliptic curve group is missing from the UTXO set a block
++builds on, a signature check with a 32-byte key and a non-empty signature in such a leaf fails the
++script, and once an output of the ML-DSA-44 group is, OP_CHECKMLDSA44 with a non-empty signature
++does, from that block on. OP_CHECKSLHDSA128S is unaffected.
++
++    e4-hybrid3:  leaf A  <x-only key> OP_CHECKSIG  depth one
++                 leaf B  S1 of an ML-DSA-44 key     depth two
++                 leaf C  SLH1 of an SLH-DSA key     depth two     all three of leaf version 0xe4
++
++The control block of a leaf of version 0xe4 starts with 0xe5: 33 bytes for leaf A, 65 for B and C.
++"""
++
++from .messages import ser_string_vector
++from .p2mr import p2mr_construct
++from .p2mr_lattice_tripwire import slhdsa128s_leaf_witness
++from .p2mr_mldsa44 import mldsa44_leaf
++from .p2mr_slhdsa128s import slhdsa128s_leaf
++from .p2mr_tripwire import mldsa44_leaf_witness, schnorr_leaf_witness
++from .script import CScript, OP_CHECKSIG
++
++# The leaf version of the rules.
++LEAF_VERSION_STANDING = 0xe4
++
++
++def hybrid3_tree(xonly, pq_pubkey, slh_pubkey, leaf_ver=LEAF_VERSION_STANDING):
++    """e4-hybrid3: <xonly> OP_CHECKSIG ("ec") at depth one, S1 ("pq") and SLH1 ("slh") at depth two,
++    all of leaf version leaf_ver: 0xe4 by default, another for the same tree in that leaf version."""
++    assert len(xonly) == 32
++    return p2mr_construct([("ec", CScript([xonly, OP_CHECKSIG]), leaf_ver),
++                           [("pq", mldsa44_leaf(pq_pubkey), leaf_ver), ("slh", slhdsa128s_leaf(slh_pubkey), leaf_ver)]])
++
++
++def hybrid3_schnorr_witness(seckey, tree, tx, spent_utxos, input_index, **kwargs):
++    """The witness that spends leaf A of such a tree: the signature, the script, the control block."""
++    return schnorr_leaf_witness(seckey, tree.leaves["ec"], tx, spent_utxos, input_index, **kwargs)
++
++
++def hybrid3_mldsa44_witness(seckey, tree, tx, spent_utxos, input_index, **kwargs):
++    """The witness that spends leaf B, S1: five signature chunks, the script, the control block."""
++    return mldsa44_leaf_witness(seckey, tree.leaves["pq"], tx, spent_utxos, input_index, **kwargs)
++
++
++def hybrid3_slhdsa128s_witness(seckey, tree, tx, spent_utxos, input_index):
++    """The witness that spends leaf C, SLH1: sixteen signature chunks, the script, the control block."""
++    return slhdsa128s_leaf_witness(seckey, tree.leaves["slh"], tx, spent_utxos, input_index)
++
++
++def witness_size(stack):
++    """The size of a witness as a transaction serializes it and the validation weight budget counts it:
++    the number of elements, then each element with its length prefix."""
++    return len(ser_string_vector(stack))
+diff --git a/test/functional/test_runner.py b/test/functional/test_runner.py
+index 31c2d2a..4946db7 100755
+--- a/test/functional/test_runner.py
++++ b/test/functional/test_runner.py
+@@ -293,6 +293,9 @@ BASE_SCRIPTS = [
+     'feature_p2mr_lattice_tripwire.py',
+     'feature_p2mr_lattice_tripwire_signet.py',
+     'feature_p2mr_lattice_tripwire_storage.py',
++    'feature_p2mr_standing.py',
++    'feature_p2mr_standing_signet.py',
++    'feature_p2mr_standing_storage.py',
+     'feature_p2mr_mldsa44.py',
+     'feature_p2mr_signet.py',
+     'feature_p2mr_slhdsa128s.py',
+-- 
+2.49.0.windows.1
+

@@ -1,0 +1,264 @@
+From a7ae0a196d3935c25462e217d4e5f99fd7e95cc5 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 04:17:54 -0700
+Subject: [PATCH 118/124] policy: relay spends of leaf version 0xe4 once
+ active, and check them again when a tripwire goes
+
+SCRIPT_VERIFY_P2MR_STANDING joins the mandatory, and so the standard,
+script verification flags, and the mempool takes it away until the
+deployment is active for the next block: until then a spend through a
+leaf of version 0xe4 at depth one or more meets
+DISCOURAGE_UPGRADABLE_TAPROOT_VERSION, -acceptnonstdtxn or not, so no
+coins go into such a leaf before its height through the mempool. With the
+tip at H5 - 2 it is refused, at H5 - 1 accepted: ConsensusScriptChecks
+uses the tip's own flags, under which the leaf is still unknown and
+passes.
+
+The mempool's flags, and those ConsensusScriptChecks checks with, carry
+the two disabling flags of leaf version 0xe4 as they will apply to the
+next block, read from the confirmed UTXO set, as for the other two
+states.
+
+IsWitnessStandard gives leaf version 0xe4 the policy of 0xc0, 0xe0 and
+0xe2 at every height and depth, depth zero included, as a node without
+these rules has none: the 80-byte limit on stack items, with the
+exceptions of the signature chunks of the templates S1 and SLH1, no
+annex. As in leaf version 0xe2, S2 is not a template there: it has an
+elliptic curve check next to the ML-DSA-44 one, and once either tripwire
+is missing it can no longer be spent.
+
+When a block makes either check of leaf version 0xe4 fail for the next
+one, ConnectTip checks the spends through leaves of versions 0xe0, 0xe2
+and 0xe4 in the mempool again, as it does for the two other states, and
+MaybeUpdateMempoolForReorg does so after a reorganization that leaves any
+of the four failing. A reorganization below the height removes the spends
+through a leaf of version 0xe4 at depth one or more, whatever the leaf
+holds, by a filter of its own: the height is at or above those of
+OP_CHECKMLDSA44, leaf version 0xe0 and OP_CHECKSLHDSA128S, whose filters
+look at leaf versions 0xc0 and 0xe0 only. Spends at depth zero stay.
+
+p2mr_lattice_tripwire_tests used 0xe4 as a leaf version that is not
+executed and has no limit at all; it uses 0xe6 for that now, and checks
+the limit of 0xe4 at depth one and zero.
+---
+ src/policy/policy.cpp                    | 14 +++--
+ src/policy/policy.h                      |  3 +-
+ src/test/p2mr_lattice_tripwire_tests.cpp |  8 ++-
+ src/validation.cpp                       | 73 +++++++++++++++++++-----
+ 4 files changed, 76 insertions(+), 22 deletions(-)
+
+diff --git a/src/policy/policy.cpp b/src/policy/policy.cpp
+index a7e8b18..b9c5294 100644
+--- a/src/policy/policy.cpp
++++ b/src/policy/policy.cpp
+@@ -456,10 +456,12 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+                 return false;
+             }
+             const uint8_t leaf_version{static_cast<uint8_t>(control_block[0] & TAPROOT_LEAF_MASK)};
+-            if (leaf_version == TAPROOT_LEAF_TAPSCRIPT || leaf_version == P2MR_LEAF_TRIPWIRED || leaf_version == P2MR_LEAF_LATTICE_TRIPWIRED) {
++            if (leaf_version == TAPROOT_LEAF_TAPSCRIPT || leaf_version == P2MR_LEAF_TRIPWIRED || leaf_version == P2MR_LEAF_LATTICE_TRIPWIRED ||
++                leaf_version == P2MR_LEAF_STANDING) {
+                 // Leaf version 0xc0 (aka Tapscript, see BIP 342), and 0xe0, which executes as 0xc0 does once
+                 // the P2MR tripwire rules apply (doc/p2mr-tripwire.md), and 0xe2 once the P2MR lattice
+-                // tripwire rules do (doc/p2mr-lattice-tripwire.md). Before that, the mempool's script checks
++                // tripwire rules do (doc/p2mr-lattice-tripwire.md), and 0xe4 once the P2MR standing rules
++                // do (doc/p2mr-standing.md). Before that, the mempool's script checks
+                 // turn their spends at depth one or more away as spends of an unknown leaf version. The limits
+                 // below hold at every height, at depth zero too, where a node without these rules has none:
+                 // policy with no boundary at that height, past which the mempool would need checking again.
+@@ -474,10 +476,10 @@ bool IsWitnessStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
+                 if (control_block.size() > P2MR_CONTROL_BASE_SIZE) {
+                     sig_chunks_at = MatchMLDSA44Template(script);
+                     if (!sig_chunks_at && HasMLDSA44Opcode(script)) return false;
+-                    // In leaf version 0xe2 only S1 is a template: S2 has an elliptic curve check next to
+-                    // the ML-DSA-44 one, and once either tripwire is missing it can no longer be spent
+-                    // (doc/p2mr-lattice-tripwire.md).
+-                    if (leaf_version == P2MR_LEAF_LATTICE_TRIPWIRED && sig_chunks_at && *sig_chunks_at != 0) return false;
++                    // In leaf versions 0xe2 and 0xe4 only S1 is a template: S2 has an elliptic curve check
++                    // next to the ML-DSA-44 one, and once either tripwire is missing it can no longer be
++                    // spent (doc/p2mr-lattice-tripwire.md, doc/p2mr-standing.md).
++                    if ((leaf_version == P2MR_LEAF_LATTICE_TRIPWIRED || leaf_version == P2MR_LEAF_STANDING) && sig_chunks_at && *sig_chunks_at != 0) return false;
+                     slhdsa128s_template = IsSLHDSA128STemplate(script);
+                     if (!slhdsa128s_template && HasSLHDSA128SOpcode(script)) return false;
+                 }
+diff --git a/src/policy/policy.h b/src/policy/policy.h
+index 0179e25..079adb7 100644
+--- a/src/policy/policy.h
++++ b/src/policy/policy.h
+@@ -113,7 +113,8 @@ static constexpr script_verify_flags MANDATORY_SCRIPT_VERIFY_FLAGS{SCRIPT_VERIFY
+                                                              SCRIPT_VERIFY_P2MR_MLDSA44 |
+                                                              SCRIPT_VERIFY_P2MR_TRIPWIRE |
+                                                              SCRIPT_VERIFY_P2MR_SLHDSA128S |
+-                                                             SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE};
++                                                             SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE |
++                                                             SCRIPT_VERIFY_P2MR_STANDING};
+ 
+ /**
+  * Standard script verification flags that standard transactions will comply
+diff --git a/src/test/p2mr_lattice_tripwire_tests.cpp b/src/test/p2mr_lattice_tripwire_tests.cpp
+index e8d19f2..156ecec 100644
+--- a/src/test/p2mr_lattice_tripwire_tests.cpp
++++ b/src/test/p2mr_lattice_tripwire_tests.cpp
+@@ -727,8 +727,12 @@ BOOST_AUTO_TEST_CASE(witness_standard)
+             BOOST_CHECK(!standard(drop, leaf_version, {valtype(1, 0x01)}, true, valtype{ANNEX_TAG}));
+         }
+     }
+-    // A leaf version that is not executed has no limit at all.
+-    BOOST_CHECK(standard(CScript{} << OP_DROP << OP_1, 0xe4, {valtype(81, 0x01)}));
++    // A leaf version that is not executed has no limit at all. Leaf version 0xe4 (doc/p2mr-standing.md)
++    // is one that is, with the limits of the others at every height, at depth zero too.
++    BOOST_CHECK(standard(CScript{} << OP_DROP << OP_1, 0xe6, {valtype(81, 0x01)}));
++    BOOST_CHECK(!standard(CScript{} << OP_DROP << OP_1, P2MR_LEAF_STANDING, {valtype(81, 0x01)}));
++    BOOST_CHECK(standard(CScript{} << OP_DROP << OP_1, P2MR_LEAF_STANDING, {valtype(80, 0x01)}, /*depth_one=*/false));
++    BOOST_CHECK(!standard(CScript{} << OP_DROP << OP_1, P2MR_LEAF_STANDING, {valtype(81, 0x01)}, /*depth_one=*/false));
+ 
+     // Template R1, the rescue template: token, <key> OP_CHECKSIG, a control block, a rescue record. A
+     // rescue spend from a leaf of version 0xe2 is valid in a block, but not standard: its annex is not.
+diff --git a/src/validation.cpp b/src/validation.cpp
+index caae89b..ef1b434 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -357,14 +357,24 @@ static bool SpendsP2MRLatticeTripwiredLeaf(const CTransaction& tx, const CCoinsV
+     });
+ }
+ 
+-/** Whether an input of the transaction spends a P2MR output through a leaf of version 0xe0 or 0xe2 at
+- *  depth one or more: the leaves whose checks a tripwire can disable, elliptic curve checks in both
+- *  (doc/p2mr-tripwire.md), ML-DSA-44 checks in 0xe2 (doc/p2mr-lattice-tripwire.md). What the mempool
+- *  checks again when one of the two states turns. */
++/** Whether an input of the transaction spends a P2MR output through a leaf of version 0xe4 at depth one
++ *  or more, which executes once the P2MR standing rules apply (doc/p2mr-standing.md). What the mempool
++ *  removes when a reorganization goes back below their height. */
++static bool SpendsP2MRStandingLeaf(const CTransaction& tx, const CCoinsView& view)
++{
++    return SpendsP2MRLeaf(tx, view, [](uint8_t leaf_version, std::span<const unsigned char>) {
++        return leaf_version == P2MR_LEAF_STANDING;
++    });
++}
++
++/** Whether an input of the transaction spends a P2MR output through a leaf of version 0xe0, 0xe2 or 0xe4
++ *  at depth one or more: the leaves whose checks a tripwire can disable, elliptic curve checks in all three
++ *  (doc/p2mr-tripwire.md, doc/p2mr-standing.md), ML-DSA-44 checks in 0xe2 (doc/p2mr-lattice-tripwire.md)
++ *  and 0xe4. What the mempool checks again when one of the four states turns. */
+ static bool SpendsP2MRDisablableLeaf(const CTransaction& tx, const CCoinsView& view)
+ {
+     return SpendsP2MRLeaf(tx, view, [](uint8_t leaf_version, std::span<const unsigned char>) {
+-        return leaf_version == P2MR_LEAF_TRIPWIRED || leaf_version == P2MR_LEAF_LATTICE_TRIPWIRED;
++        return leaf_version == P2MR_LEAF_TRIPWIRED || leaf_version == P2MR_LEAF_LATTICE_TRIPWIRED || leaf_version == P2MR_LEAF_STANDING;
+     });
+ }
+ 
+@@ -417,6 +427,11 @@ static script_verify_flags MempoolScriptFlags(const CBlockIndex* tip, const CCoi
+     if (!DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE)) {
+         flags &= ~SCRIPT_VERIFY_P2MR_LATTICE_TRIPWIRE;
+     }
++    // And likewise leaf version 0xe4 (doc/p2mr-standing.md), -acceptnonstdtxn or not: no coins go into
++    // such a leaf before its height through the mempool.
++    if (!DeploymentActiveAfter(tip, chainman, Consensus::DEPLOYMENT_P2MR_STANDING)) {
++        flags &= ~SCRIPT_VERIFY_P2MR_STANDING;
++    }
+     // Elliptic curve checks in those leaves fail as they will in the next block, and ML-DSA-44 checks
+     // in leaf version 0xe2 too. Whether a tripwire output is missing is read from the confirmed UTXO
+     // set: a spend of one that is only in the mempool changes nothing until a block confirms it.
+@@ -426,6 +441,14 @@ static script_verify_flags MempoolScriptFlags(const CBlockIndex* tip, const CCoi
+     if (P2MRMLDSADisabledAfter(tip, coins, chainman)) {
+         flags |= SCRIPT_VERIFY_P2MR_MLDSA_DISABLED;
+     }
++    // And the elliptic curve and ML-DSA-44 checks of leaf version 0xe4, each by its own group of standing
++    // tripwire outputs (doc/p2mr-standing.md).
++    if (P2MRStandingECDisabledAfter(tip, coins, chainman)) {
++        flags |= SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED;
++    }
++    if (P2MRStandingMLDSADisabledAfter(tip, coins, chainman)) {
++        flags |= SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED;
++    }
+     // The P2MR rescue lane (doc/p2mr-rescue.md) removes a restriction at its height rather than adding
+     // one, so it opens in the mempool only once it is open at the tip itself, not for the next block:
+     // ConsensusScriptChecks checks again with the tip's own flags, which keep
+@@ -438,10 +461,10 @@ static script_verify_flags MempoolScriptFlags(const CBlockIndex* tip, const CCoi
+ }
+ 
+ /**
+- * Whether a mempool transaction that spends a P2MR leaf of version 0xe0 or 0xe2 fails the script
++ * Whether a mempool transaction that spends a P2MR leaf of version 0xe0, 0xe2 or 0xe4 fails the script
+  * checks under `flags`, the mempool's for the next block, once elliptic curve checks in such leaves
+- * fail there (doc/p2mr-tripwire.md), or ML-DSA-44 checks in leaf version 0xe2
+- * (doc/p2mr-lattice-tripwire.md). Its inputs are read through `view`, the confirmed UTXO set with the
++ * fail there (doc/p2mr-tripwire.md, doc/p2mr-standing.md), or ML-DSA-44 checks in leaf version 0xe2
++ * (doc/p2mr-lattice-tripwire.md) or 0xe4. Its inputs are read through `view`, the confirmed UTXO set with the
+  * mempool on top, which the caller has made consistent with the chain. Every other transaction
+  * passes untouched.
+  */
+@@ -534,11 +557,21 @@ void Chainstate::MaybeUpdateMempoolForReorg(
+     // those opcodes need not look at it.
+     const bool remove_lattice_tripwired_spends{DeploymentEnabled(m_chainman, Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE) &&
+                                                !DeploymentActiveAfter(m_chain.Tip(), m_chainman, Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE)};
+-    // The recheck covers both tripwires: where the reorganized chain leaves either elliptic curve checks
+-    // or ML-DSA-44 checks in leaf version 0xe2 failing for the next block, every spend through a leaf
+-    // of version 0xe0 or 0xe2 is checked again with the flags of the next block, which carry both.
++    // Likewise below its activation height leaf version 0xe4 is an unknown leaf version again
++    // (doc/p2mr-standing.md): its spends at depth one or more are removed, whatever the leaf holds, by a
++    // filter of its own, by its own deployment. It executes only from a height at or above those of
++    // OP_CHECKMLDSA44, leaf version 0xe0 and OP_CHECKSLHDSA128S, so their filters need not look at it.
++    // Spends at depth zero stay: they succeed at every height.
++    const bool remove_standing_spends{DeploymentEnabled(m_chainman, Consensus::DEPLOYMENT_P2MR_STANDING) &&
++                                      !DeploymentActiveAfter(m_chain.Tip(), m_chainman, Consensus::DEPLOYMENT_P2MR_STANDING)};
++    // The recheck covers every tripwire: where the reorganized chain leaves elliptic curve checks, or
++    // ML-DSA-44 checks in leaf version 0xe2, or either kind in leaf version 0xe4, failing for the next
++    // block, every spend through a leaf of version 0xe0, 0xe2 or 0xe4 is checked again with the flags of
++    // the next block, which carry all four states.
+     const bool recheck_tripwired_spends{P2MRECDisabledAfter(m_chain.Tip(), CoinsTip(), m_chainman) ||
+-                                        P2MRMLDSADisabledAfter(m_chain.Tip(), CoinsTip(), m_chainman)};
++                                        P2MRMLDSADisabledAfter(m_chain.Tip(), CoinsTip(), m_chainman) ||
++                                        P2MRStandingECDisabledAfter(m_chain.Tip(), CoinsTip(), m_chainman) ||
++                                        P2MRStandingMLDSADisabledAfter(m_chain.Tip(), CoinsTip(), m_chainman)};
+     const script_verify_flags tripwired_flags{recheck_tripwired_spends ? MempoolScriptFlags(m_chain.Tip(), CoinsTip(), m_chainman) : SCRIPT_VERIFY_NONE};
+     CCoinsViewMemPool mempool_view{&CoinsTip(), *m_mempool};
+ 
+@@ -560,6 +593,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
+         if (remove_slhdsa128s_spends && SpendsP2MRSLHDSA128SLeaf(tx, mempool_view)) return true;
+         if (remove_rescue_spends && HasP2MRRescueRecord(tx)) return true;
+         if (remove_lattice_tripwired_spends && SpendsP2MRLatticeTripwiredLeaf(tx, mempool_view)) return true;
++        if (remove_standing_spends && SpendsP2MRStandingLeaf(tx, mempool_view)) return true;
+         if (recheck_tripwired_spends && TripwiredSpendFails(tx, mempool_view, tripwired_flags, m_chainman.m_validation_cache)) return true;
+ 
+         // The transaction must be final.
+@@ -1414,6 +1448,13 @@ bool MemPoolAccept::ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws)
+     if (P2MRMLDSADisabledAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.CoinsTip(), m_active_chainstate.m_chainman)) {
+         currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_P2MR_MLDSA_DISABLED;
+     }
++    // And those of leaf version 0xe4 (doc/p2mr-standing.md).
++    if (P2MRStandingECDisabledAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.CoinsTip(), m_active_chainstate.m_chainman)) {
++        currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED;
++    }
++    if (P2MRStandingMLDSADisabledAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.CoinsTip(), m_active_chainstate.m_chainman)) {
++        currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED;
++    }
+     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags,
+                                         ws.m_precomputed_txdata, m_active_chainstate.CoinsTip(), GetValidationCache())) {
+         LogError("BUG! PLEASE REPORT THIS! CheckInputScripts failed against latest-block but not STANDARD flags %s, %s", hash.ToString(), state.ToString());
+@@ -3482,6 +3523,9 @@ bool Chainstate::ConnectTip(
+     // version 0xe2 (doc/p2mr-lattice-tripwire.md).
+     const bool ec_disabled_before{P2MRECDisabledAfter(m_chain.Tip(), CoinsTip(), m_chainman)};
+     const bool mldsa_disabled_before{P2MRMLDSADisabledAfter(m_chain.Tip(), CoinsTip(), m_chainman)};
++    // And both checks of leaf version 0xe4 (doc/p2mr-standing.md).
++    const bool standing_ec_disabled_before{P2MRStandingECDisabledAfter(m_chain.Tip(), CoinsTip(), m_chainman)};
++    const bool standing_mldsa_disabled_before{P2MRStandingMLDSADisabledAfter(m_chain.Tip(), CoinsTip(), m_chainman)};
+     // Read block from disk.
+     const auto time_1{SteadyClock::now()};
+     if (!block_to_connect) {
+@@ -3598,7 +3642,10 @@ bool Chainstate::ConnectTip(
+     // one: disconnectpool can be empty by now, once the blocks connected have confirmed all it held.
+     const bool ec_disabled_turned{!ec_disabled_before && P2MRECDisabledAfter(pindexNew, CoinsTip(), m_chainman)};
+     const bool mldsa_disabled_turned{!mldsa_disabled_before && P2MRMLDSADisabledAfter(pindexNew, CoinsTip(), m_chainman)};
+-    if (m_mempool && !reorganizing && (ec_disabled_turned || mldsa_disabled_turned)) {
++    // Likewise for the two checks of leaf version 0xe4 (doc/p2mr-standing.md).
++    const bool standing_ec_disabled_turned{!standing_ec_disabled_before && P2MRStandingECDisabledAfter(pindexNew, CoinsTip(), m_chainman)};
++    const bool standing_mldsa_disabled_turned{!standing_mldsa_disabled_before && P2MRStandingMLDSADisabledAfter(pindexNew, CoinsTip(), m_chainman)};
++    if (m_mempool && !reorganizing && (ec_disabled_turned || mldsa_disabled_turned || standing_ec_disabled_turned || standing_mldsa_disabled_turned)) {
+         const script_verify_flags flags{MempoolScriptFlags(pindexNew, CoinsTip(), m_chainman)};
+         CCoinsViewMemPool mempool_view{&CoinsTip(), *m_mempool};
+         m_mempool->removeForReorg(m_chain, [&](CTxMemPool::txiter it) EXCLUSIVE_LOCKS_REQUIRED(m_mempool->cs, ::cs_main) {
+-- 
+2.49.0.windows.1
+

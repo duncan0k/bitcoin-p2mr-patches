@@ -1,0 +1,148 @@
+From 58a2edcd9fcf914f4bdceb987a535018783b6714 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 04:16:41 -0700
+Subject: [PATCH 117/124] validation: fail the checks of leaf version 0xe4 once
+ one of its tripwire outputs is missing
+
+ConnectBlock adds SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED to the script
+flags of a block when the P2MR standing rules apply to it and an output of
+their elliptic curve group is not present in the UTXO set the block builds
+on, and SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED when an output of their
+ML-DSA-44 group is not. It decides both in the same place as the two
+states of leaf versions 0xe0 and 0xe2, right after GetBlockScriptFlags and
+before any of the block's transactions is applied, from the view it is
+given, which is still the parent's: so a block that spends one of these
+outputs keeps the checks working for all its inputs, before and after
+that spend, and they fail from the next block on. Every caller connects
+on a view of its own, as for the other two states.
+
+"Present" is the definition of the other tripwires, unspent and created
+below the height of the rules, with P2MRStandingHeight as the cutoff. The
+two groups are independent of each other, and of the tripwires of leaf
+versions 0xe0 and 0xe2 even where they share an output: the state of
+each group is decided from its own outputs and its own cutoff only. On
+Ark-0 the drill outputs of those tripwires are in neither group, so their
+spends leave leaf version 0xe4 alone.
+
+P2MRStandingECDisabledAfter and P2MRStandingMLDSADisabledAfter tell
+whether the checks fail in the block after a given one, as
+P2MRECDisabledAfter and P2MRMLDSADisabledAfter do; the mempool and the
+RPC use them later in this series. DescribeP2MRStandingState gives both
+states as the logs describe them.
+---
+ src/validation.cpp | 57 ++++++++++++++++++++++++++++++++++++++++++++++
+ src/validation.h   | 18 ++++++++++++++-
+ 2 files changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/src/validation.cpp b/src/validation.cpp
+index 533f1a9..caae89b 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -2636,6 +2636,54 @@ std::string DescribeP2MRLatticeTripwireState(const CBlockIndex* pindex, const CC
+                      P2MRMLDSADisabledAfter(pindex, view, chainman) ? "disabled" : "enabled");
+ }
+ 
++/** Whether the P2MR standing rules (doc/p2mr-standing.md) apply to the block after `pindex`: the
++ *  condition GetBlockScriptFlags sets SCRIPT_VERIFY_P2MR_STANDING on. */
++static bool P2MRStandingActiveAfter(const CBlockIndex* pindex, const ChainstateManager& chainman)
++{
++    return DeploymentActiveAfter(pindex, chainman, Consensus::DEPLOYMENT_P2MR) &&
++           DeploymentActiveAfter(pindex, chainman, Consensus::DEPLOYMENT_P2MR_STANDING);
++}
++
++bool P2MRStandingECDisabledAfter(const CBlockIndex* pindex, const CCoinsView& view, const ChainstateManager& chainman)
++{
++    if (!P2MRStandingActiveAfter(pindex, chainman)) return false;
++    const Consensus::Params& params{chainman.GetConsensus()};
++    // The cutoff is the height of the standing rules: an output of this group may be a tripwire output
++    // of leaf version 0xe0 too, but its state here does not depend on that of the rules of 0xe0.
++    return std::ranges::any_of(params.p2mr_standing_ec_tripwires, [&](const Consensus::P2MRTripwire& tripwire) {
++        return !IsP2MRTripwirePresent(view, tripwire.outpoint, params.P2MRStandingHeight);
++    });
++}
++
++bool P2MRStandingMLDSADisabledAfter(const CBlockIndex* pindex, const CCoinsView& view, const ChainstateManager& chainman)
++{
++    if (!P2MRStandingActiveAfter(pindex, chainman)) return false;
++    const Consensus::Params& params{chainman.GetConsensus()};
++    // Likewise for an output that is a lattice tripwire output of leaf version 0xe2 too.
++    return std::ranges::any_of(params.p2mr_standing_mldsa_tripwires, [&](const Consensus::P2MRLatticeTripwire& tripwire) {
++        return !IsP2MRTripwirePresent(view, tripwire.outpoint, params.P2MRStandingHeight);
++    });
++}
++
++std::string DescribeP2MRStandingState(const CBlockIndex* pindex, const CCoinsView& view, const ChainstateManager& chainman)
++{
++    const Consensus::Params& params{chainman.GetConsensus()};
++    const auto state{[&](const COutPoint& outpoint) {
++        return strprintf("%s:%u %s", outpoint.hash.ToString(), outpoint.n,
++                         IsP2MRTripwirePresent(view, outpoint, params.P2MRStandingHeight) ? "unspent" : "missing");
++    }};
++    std::vector<std::string> ec;
++    for (const Consensus::P2MRTripwire& tripwire : params.p2mr_standing_ec_tripwires) ec.push_back(state(tripwire.outpoint));
++    std::vector<std::string> mldsa;
++    for (const Consensus::P2MRLatticeTripwire& tripwire : params.p2mr_standing_mldsa_tripwires) mldsa.push_back(state(tripwire.outpoint));
++    const auto list{[](const std::vector<std::string>& outputs) { return outputs.empty() ? std::string{"none"} : util::Join(outputs, ", "); }};
++    return strprintf("elliptic curve tripwire outputs %s; ML-DSA-44 tripwire outputs %s; in leaf version 0x%02x, elliptic curve checks are %s "
++                     "and ML-DSA-44 checks are %s for the next block",
++                     list(ec), list(mldsa), P2MR_LEAF_STANDING,
++                     P2MRStandingECDisabledAfter(pindex, view, chainman) ? "disabled" : "enabled",
++                     P2MRStandingMLDSADisabledAfter(pindex, view, chainman) ? "disabled" : "enabled");
++}
++
+ 
+ /** Apply the effects of this block (with given index) on the UTXO set represented by coins.
+  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
+@@ -2843,6 +2891,15 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state,
+     if (P2MRMLDSADisabledAfter(pindex->pprev, view, m_chainman)) {
+         flags |= SCRIPT_VERIFY_P2MR_MLDSA_DISABLED;
+     }
++    // Likewise elliptic curve and OP_CHECKMLDSA44 checks in leaf version 0xe4, each once an output of its
++    // own group of standing tripwire outputs is missing from that set (doc/p2mr-standing.md), decided
++    // here, from the same view, independently of the two states above.
++    if (P2MRStandingECDisabledAfter(pindex->pprev, view, m_chainman)) {
++        flags |= SCRIPT_VERIFY_P2MR_STANDING_EC_DISABLED;
++    }
++    if (P2MRStandingMLDSADisabledAfter(pindex->pprev, view, m_chainman)) {
++        flags |= SCRIPT_VERIFY_P2MR_STANDING_MLDSA_DISABLED;
++    }
+ 
+     const auto time_2{SteadyClock::now()};
+     m_chainman.time_forks += time_2 - time_1;
+diff --git a/src/validation.h b/src/validation.h
+index 81c8e8c..f563184 100644
+--- a/src/validation.h
++++ b/src/validation.h
+@@ -1413,7 +1413,8 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
+ /** Whether a tripwire output is present in a UTXO set: unspent, and created below `cutoff_height`, the
+  *  height of its rules: P2MRTripwireHeight for the outputs of the P2MR tripwire rules
+  *  (doc/p2mr-tripwire.md), P2MRLatticeTripwireHeight for those of the lattice tripwire rules
+- *  (doc/p2mr-lattice-tripwire.md). */
++ *  (doc/p2mr-lattice-tripwire.md), P2MRStandingHeight for those of the standing rules
++ *  (doc/p2mr-standing.md). */
+ bool IsP2MRTripwirePresent(const CCoinsView& view, const COutPoint& outpoint, int cutoff_height);
+ /** Whether a tripwire output of the P2MR tripwire rules (doc/p2mr-tripwire.md) is present in a UTXO
+  *  set: unspent, and created below the height of those rules. */
+@@ -1439,4 +1440,19 @@ bool P2MRMLDSADisabledAfter(const CBlockIndex* pindex, const CCoinsView& view, c
+  *  (doc/p2mr-lattice-tripwire.md). */
+ std::string DescribeP2MRLatticeTripwireState(const CBlockIndex* pindex, const CCoinsView& view, const ChainstateManager& chainman);
+ 
++/** Whether elliptic curve signature checks with a non-empty signature in P2MR leaves of leaf version 0xe4
++ *  fail in the block after `pindex` (doc/p2mr-standing.md): the P2MR standing rules apply to that block,
++ *  and one of their elliptic curve tripwire outputs is missing from `view`, the UTXO set after `pindex`. */
++bool P2MRStandingECDisabledAfter(const CBlockIndex* pindex, const CCoinsView& view, const ChainstateManager& chainman);
++
++/** Whether OP_CHECKMLDSA44 checks with a non-empty signature in P2MR leaves of leaf version 0xe4 fail in
++ *  the block after `pindex` (doc/p2mr-standing.md): the P2MR standing rules apply to that block, and one
++ *  of their ML-DSA-44 tripwire outputs is missing from `view`, the UTXO set after `pindex`. */
++bool P2MRStandingMLDSADisabledAfter(const CBlockIndex* pindex, const CCoinsView& view, const ChainstateManager& chainman);
++
++/** Both groups of tripwire outputs of the standing rules in `view`, the UTXO set after `pindex`, each
++ *  output unspent or missing, and whether the elliptic curve and the ML-DSA-44 checks in leaf version
++ *  0xe4 fail in the next block, as the logs describe them (doc/p2mr-standing.md). */
++std::string DescribeP2MRStandingState(const CBlockIndex* pindex, const CCoinsView& view, const ChainstateManager& chainman);
++
+ #endif // BITCOIN_VALIDATION_H
+-- 
+2.49.0.windows.1
+
