@@ -1,4 +1,4 @@
-From 2c88d02ef98c272b1c5756e70b93326ee2fa5c26 Mon Sep 17 00:00:00 2001
+From 5e83e35f07203acd16495558bf2fc05c7f30c624 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 04:19:13 -0700
 Subject: [PATCH 119/124] rpc, validation: report the standing tripwire outputs

@@ -1,4 +1,4 @@
-From ac4607f2fbca69d0724821558dd3782aafc6c0d9 Mon Sep 17 00:00:00 2001
+From c1d8e940f4dca6f253614b2a6b7de052ff473467 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 04:49:22 -0700
 Subject: [PATCH 122/124] test: add feature_p2mr_standing.py,

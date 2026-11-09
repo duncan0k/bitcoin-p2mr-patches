@@ -1,4 +1,4 @@
-From a7ae0a196d3935c25462e217d4e5f99fd7e95cc5 Mon Sep 17 00:00:00 2001
+From 47e490898ba587011ceb4a9204c5e1e066be87cc Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 04:17:54 -0700
 Subject: [PATCH 118/124] policy: relay spends of leaf version 0xe4 once
@@ -96,10 +96,10 @@ index 0179e25..079adb7 100644
  /**
   * Standard script verification flags that standard transactions will comply
 diff --git a/src/test/p2mr_lattice_tripwire_tests.cpp b/src/test/p2mr_lattice_tripwire_tests.cpp
-index e8d19f2..156ecec 100644
+index d4ce078..7f52f69 100644
 --- a/src/test/p2mr_lattice_tripwire_tests.cpp
 +++ b/src/test/p2mr_lattice_tripwire_tests.cpp
-@@ -727,8 +727,12 @@ BOOST_AUTO_TEST_CASE(witness_standard)
+@@ -726,8 +726,12 @@ BOOST_AUTO_TEST_CASE(witness_standard)
              BOOST_CHECK(!standard(drop, leaf_version, {valtype(1, 0x01)}, true, valtype{ANNEX_TAG}));
          }
      }

@@ -1,4 +1,4 @@
-From 80bbf7d470028eb5d07b827f1112e60579488657 Mon Sep 17 00:00:00 2001
+From c080d829b53719732142c92f0f1c1ea349a1fcd9 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 04:15:48 -0700
 Subject: [PATCH 116/124] consensus: deploy P2MR leaf version 0xe4 with its
@@ -79,12 +79,13 @@ regtest deployment info of rpc_blockchain.py, follow.
  src/kernel/chainparams.cpp                    | 132 ++++++++++++++---
  src/kernel/chainparams.h                      |  71 +++++++++
  src/rpc/blockchain.cpp                        |   1 +
+ src/test/p2mr_lattice_tripwire_tests.cpp      |   1 -
  src/validation.cpp                            |   7 +
  .../feature_p2mr_lattice_tripwire.py          |   2 +-
  .../feature_p2mr_lattice_tripwire_signet.py   |   2 +-
  test/functional/feature_p2mr_slhdsa128s.py    |   5 +-
  test/functional/rpc_blockchain.py             |   3 +-
- 13 files changed, 355 insertions(+), 49 deletions(-)
+ 14 files changed, 355 insertions(+), 50 deletions(-)
 
 diff --git a/src/chainparams.cpp b/src/chainparams.cpp
 index cc360e1..54d8f75 100644
@@ -772,6 +773,18 @@ index cfe22c9..c8dd753 100644
      SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TESTDUMMY);
      SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TAPROOT);
      return softforks;
+diff --git a/src/test/p2mr_lattice_tripwire_tests.cpp b/src/test/p2mr_lattice_tripwire_tests.cpp
+index e8d19f2..d4ce078 100644
+--- a/src/test/p2mr_lattice_tripwire_tests.cpp
++++ b/src/test/p2mr_lattice_tripwire_tests.cpp
+@@ -290,7 +290,6 @@ BOOST_AUTO_TEST_CASE(ark0)
+     BOOST_CHECK_EQUAL(DeploymentName(Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE), "p2mr_lattice_tripwire");
+     BOOST_CHECK(GetBuriedDeployment("p2mr_lattice_tripwire") == Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE);
+     static_assert(Consensus::ValidDeployment(Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE));
+-    static_assert(!Consensus::ValidDeployment(static_cast<Consensus::BuriedDeployment>(Consensus::DEPLOYMENT_P2MR_LATTICE_TRIPWIRE + 1)));
+ }
+ 
+ // The NUMS key of the first lattice tripwire output, computed again from its domain separation tag
 diff --git a/src/validation.cpp b/src/validation.cpp
 index 559f343..533f1a9 100644
 --- a/src/validation.cpp
