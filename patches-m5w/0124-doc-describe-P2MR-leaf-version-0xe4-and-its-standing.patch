@@ -1,7 +1,7 @@
-From d39930f07d8baea80ac7572c8ff29252317b9503 Mon Sep 17 00:00:00 2001
+From 4d4767e535a6b4d39dfeaf4f632f5feb0522915b Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 04:50:11 -0700
-Subject: [PATCH 124/124] doc: describe P2MR leaf version 0xe4 and its standing
+Subject: [PATCH 124/125] doc: describe P2MR leaf version 0xe4 and its standing
  tripwire outputs
 
 doc/p2mr-standing.md describes the rules: where leaf version 0xe4

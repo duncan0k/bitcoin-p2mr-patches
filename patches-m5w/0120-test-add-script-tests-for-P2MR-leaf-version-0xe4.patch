@@ -1,7 +1,7 @@
 From 35ecf2954c0936319acbd67654acf1d330a0c189 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 04:48:52 -0700
-Subject: [PATCH 120/124] test: add script tests for P2MR leaf version 0xe4
+Subject: [PATCH 120/125] test: add script tests for P2MR leaf version 0xe4
 
 generate_p2mr_standing_script_tests.py writes the script_tests.json rows
 of leaf version 0xe4, with real, deterministic Schnorr, ML-DSA-44 and

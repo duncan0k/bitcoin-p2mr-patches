@@ -58,7 +58,7 @@ patches-m4r/        16 further patches, the experimental M4-R1 rescue lane, a ha
 patches-m4r-killswitch/ 1 patch on top of patches-m4r/: the rescue lane's kill switch, not part of the series
 patches-m4t/        10 further patches on top of patches-m4r/, the experimental M4-T series (leaf version 0xe2), on Ark-0 from height 55000 (see below)
 patches-m4b/        8 further patches on top of patches-m4t/, the experimental M4-B series (an SLH-DSA block signature) and the Ark-0 values of both, on Ark-0 from height 55000 (see below)
-patches-m5w/        11 further patches on top of patches-m4b/, the experimental standing leaf version 0xe4 (see below)
+patches-m5w/        12 further patches on top of patches-m4b/, the experimental standing leaf version 0xe4 (see below)
 SHA256SUMS          checksums of the patches
 SHA256SUMS-m05      checksums of the M0.5 patches
 SHA256SUMS-spacing  checksum of the retarget spacing patch
@@ -1065,7 +1065,7 @@ list the packages of the published builds.
 
 ## Experimental leaf version 0xe4 (`patches-m5w/`)
 
-Eleven patches, 0114 to 0124, applied right after `patches-m4b/` (`apply.sh` refuses any other order). They
+Twelve patches, 0114 to 0125, applied right after `patches-m4b/` (`apply.sh` refuses any other order). They
 add P2MR leaf version `0xe4` (`p2mr_standing`, a soft fork): from a height `H5` its leaves at depth one or
 more execute as `0xc0` does, and their elliptic curve checks, and separately their `OP_CHECKMLDSA44` checks,
 fail in every block whose parent leaves its own tripwire output missing. On Ark-0 these are the BIP-341 NUMS

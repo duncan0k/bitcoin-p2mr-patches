@@ -1,7 +1,7 @@
 From 47e490898ba587011ceb4a9204c5e1e066be87cc Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 04:17:54 -0700
-Subject: [PATCH 118/124] policy: relay spends of leaf version 0xe4 once
+Subject: [PATCH 118/125] policy: relay spends of leaf version 0xe4 once
  active, and check them again when a tripwire goes
 
 SCRIPT_VERIFY_P2MR_STANDING joins the mandatory, and so the standard,
