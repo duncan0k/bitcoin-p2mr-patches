@@ -11,7 +11,7 @@ says what each manifest is and what has to be filled in first.
 | `10-configmap.yaml` | **template** for `ark0-conf`: both node configurations and the coinbase destination. Deliberately absent from `kustomization.yaml`; render it first |
 | `render-config.sh` | fills that template, refuses placeholder or implausible values, and diffs against the live object before anything is applied |
 | `15-networkpolicy.yaml` | default-deny ingress for the namespace, plus each node's P2P and RPC ports re-opened to pods in this namespace; see the caveat below |
-| `20-pvcs.yaml` | `data-nodea-0` and `data-nodeb-0`, created before the StatefulSets so they can be loaded with the existing chain |
+| `20-pvcs.yaml` | `data-nodea-0` and `data-nodeb-0` for the existing chain, plus `ark0-producer-state` for M5-K operational state |
 | `25-seed-pod.yaml` | `ark0-seed`, the helper pod the chain is copied through |
 | `30-services.yaml` | headless `ark0-nodea` and `ark0-nodeb` |
 | `40-statefulset-nodea.yaml` | node A, the block producing node |
@@ -101,14 +101,15 @@ never reaches a command line either.
 
 It is insurance, not a dependency. Node A's `ark0` wallet already holds the
 signing key and travels with node A's data directory, so the producer signs
-through `walletprocesspsbt` and never reads this file. It is mounted so that
-the wallet can be rebuilt without going back to the host.
+through `walletprocesspsbt` and never reads this file. M5-K removes its mount
+from the producer; rebuilding the wallet uses a separate temporary pod.
 
-**`ark0-pq-signer`**, one key, `seed`: the 32-byte seed of the ML-DSA-44 block
+**`ark0-pq-signer`**, initially one key, `seed`: the 32-byte seed of the ML-DSA-44 block
 key, as 64 hex characters on one line. The public key derived from it is the one
 the node images fix for Ark-0 (`ARK0_PQ_BLOCK_PUBKEY` in the Core series, M2),
 and its SHA256 is what `50-miner.yaml` gives the producer as
-`ARK0_PQ_BLOCK_KEY_SHA256`.
+`ARK0_PQ_BLOCK_KEY_SHA256`. M5-K adds new seeds as further Secret entries and
+selects the block key by the node's RPC fingerprints, as described below.
 
 Unlike `ark0-signer` it is a dependency. The producer derives the key from it
 and signs every block with it from `ARK0_PQ_BLOCK_FROM` on, and from height
@@ -236,7 +237,7 @@ one-time key.
    31,504 weight units on top of M2's push: with 16000 a full template no longer
    fits once the producer inserts it, and the block is refused for its size
    (`bad-blk-length` or `bad-blk-weight`; `feature_signet_slhblock.py` shows
-   it). The value is already 48000 here; it takes effect when node A restarts
+   it). M5-K raises the value here to 52000; it takes effect when node A restarts
    with the new configuration.
 2. The producer image with `signet-slh-sign` (`Dockerfile.miner`,
    `../stage-miner.sh`), from a build of the M4-B series.
@@ -254,6 +255,57 @@ The producer signs in a fixed order: the SLH output first (placeholder,
 `slh_msg`, the signer, the full output), then the ML-DSA-44 signature over it,
 then the classical solution. `producer/test_m4b_producer.py` runs `ark0.py`
 against a local node of the M4-B build and checks that and every gate.
+
+### M5-K: what has to be live
+
+1. Roll the M5-K Core build and finish its validation from genesis. Check
+   `getblockkeyinfo true`, its `migration.validated`, rule height, anchor and
+   next-block keys. Restart node A with `blockreservedweight=52000` before
+   rolling the producer. The same RPC path is used on a private signet.
+2. Create `ark0-producer-state` from `20-pvcs.yaml`. The deployment mounts it
+   at `/producer`; its init container makes `/producer/state` and `queue`
+   private to uid/gid 10000 (0700). Only that deployment account may write
+   these paths; restrict cluster permissions to attach or exec into this PVC.
+   Keep the deployment at one replica with `Recreate`.
+3. Roll the producer with the M5-K test framework and miner functions, the
+   existing M4-B SLH variables and Secret, and `ARK0_PQ_BLOCK_KEY_DIR=/pq`.
+   Every non-hidden regular file there is a 32-byte ML-DSA seed in hex;
+   additional entries of `ark0-pq-signer` hold new seeds. Do not remove the
+   current seed before a change lands. RPC SHA256 fingerprints select keys
+   from H5 minus 1,920; bootstrap hash variables only cross-check before H5.
+   `ARK0_BLOCK_KEYS_REQUIRED=1` makes an absent RPC or disabled rules fatal.
+4. Place one signed key-change transaction in hex per file in
+   `/producer/state/queue` (`ARK0_KEY_CHANGE_QUEUE`). Use a hidden temporary
+   file, mode 0600, then rename it into place. The producer retries from its
+   `nLockTime + 1` while below `E - min_delay - 100`, never below H5 or at
+   E minus 1/E. Failed prechecks retain the file and emit `ALERT` on stderr;
+   accepted changes and stale anchor spends are removed. Monitoring routes
+   these log alerts separately.
+5. `/producer/state/landing-allowlist` (`ARK0_LANDING_ALLOWLIST`), mode 0600,
+   contains one approved `getblockkeyinfo.pending.record_sha256` per line;
+   blank lines and `#` comments are allowed. Replace it atomically. Until the
+   node's record fingerprint is approved and N is present and trial-signs,
+   neither intent nor landing is authorized. Keep queue and approvals on the
+   PVC across restarts. No producer state belongs on the home emptyDir.
+6. `/producer/state/producer.lock` (`ARK0_PRODUCER_LOCK`, 0600) is an OS lock,
+   released on process death. Do not delete it to bypass a live process.
+   `/producer/state/manual-lapse` (`ARK0_MANUAL_LAPSE_FILE`, 0600) requests a
+   lapse: an empty file or `*` applies to every pending change; otherwise it
+   lists record fingerprints. The producer also durably adds a fingerprint
+   there after the node rejects a landing signature or landing bit. This
+   covers refusals that never appear in `getchaintips`. A timeout or RPC
+   error exits for the loop's 15-second retry and never writes this marker.
+7. The producer no longer mounts `/signer`. Rebuilding the classical wallet
+   uses a separate temporary pod. The current release supports multiple
+   ML-DSA seeds and one SLH key file; the rehearsal rotates ML-DSA only.
+
+Before the roll, run `producer/test_m5k_producer.py --builddir <M5-build>
+--srcdir <M5-source>` on Linux. Its `--unit --srcdir <M5-source>` checks need
+no node. Run `producer/test_m4b_producer.py` as the compatibility regression.
+The signed whole-block weight check preserves a planned key change, drops
+template transactions from the end, subtracts each fee, and rebuilds and
+signs again before grinding. Inspect the trim and alert logs during the full
+template and producer boundary tests.
 
 ## The wallet `70-soak.yaml` needs
 
