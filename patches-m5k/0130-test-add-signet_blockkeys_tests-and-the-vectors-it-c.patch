@@ -1,0 +1,2000 @@
+From 383e425ca8da1fbf2be6d5ec5cae041e4fd04e22 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 09:04:21 -0700
+Subject: [PATCH 130/133] test: add signet_blockkeys_tests and the vectors it
+ checks
+
+signet_blockkeys_tests checks the formats and rules of the block keys of a
+signet: the anchor script, its leaves, their hashes and the control block;
+the forms of the reference PQA1, of PQN1 and of the record PQR1, each with
+the cases to refuse; that the record cannot be spent; the keys in force for
+each height around E, with and without the landing bit; the keys of a block
+from its ancestors alone; that the keys come from the view passed in and
+not from the chain state; the rules of a key change; the -signetblockkeys
+option; and the Ark-0 constants.
+
+src/test/data/signet_blockkeys_vectors.json holds the byte strings the
+test compares with. test/functional/test_framework/signet_keys.py writes
+them (blockkeys_vectors()) and gives the functional tests the same
+formats.
+---
+ src/test/CMakeLists.txt                       |    2 +
+ src/test/data/signet_blockkeys_vectors.json   |   51 +
+ src/test/signet_blockkeys_tests.cpp           | 1442 +++++++++++++++++
+ test/functional/test_framework/signet_keys.py |  437 +++++
+ 4 files changed, 1932 insertions(+)
+ create mode 100644 src/test/data/signet_blockkeys_vectors.json
+ create mode 100644 src/test/signet_blockkeys_tests.cpp
+ create mode 100644 test/functional/test_framework/signet_keys.py
+
+diff --git a/src/test/CMakeLists.txt b/src/test/CMakeLists.txt
+index 84e5679..aecde41 100644
+--- a/src/test/CMakeLists.txt
++++ b/src/test/CMakeLists.txt
+@@ -112,6 +112,7 @@ add_executable(test_bitcoin
+   slhdsa128s_tests.cpp
+   signet_pqblock_tests.cpp
+   signet_slhblock_tests.cpp
++  signet_blockkeys_tests.cpp
+   sigopcount_tests.cpp
+   skiplist_tests.cpp
+   sock_tests.cpp
+@@ -171,6 +172,7 @@ target_json_data_sources(test_bitcoin
+   data/signet_pqblock.json
+   data/signet_pqblock_noble.json
+   data/signet_slhblock_p2mr_ts.json
++  data/signet_blockkeys_vectors.json
+   data/script_tests.json
+   data/sighash.json
+   data/slhdsa128s_acvp_siggen.json
+diff --git a/src/test/data/signet_blockkeys_vectors.json b/src/test/data/signet_blockkeys_vectors.json
+new file mode 100644
+index 0000000..6167492
+--- /dev/null
++++ b/src/test/data/signet_blockkeys_vectors.json
+@@ -0,0 +1,51 @@
++[
++ "Block key rule vectors (doc/signet-blockkeys.md), from blockkeys_vectors() in test/functional/test_framework/signet_keys.py, written with json.dumps(..., indent=1, sort_keys=True)",
++ {
++  "anchor": {
++   "cold_leaf": "208f26397181fae98fd0543ff3cab9aa81ee77e068c31c2e84e6efe0032974da0ff1",
++   "cold_leaf_hash": "9c134798cbc1bdc8f1b56db1d2a325ab38b928c2d9c8de9a1f8b4e145372fa53",
++   "cold_pubkey": "8f26397181fae98fd0543ff3cab9aa81ee77e068c31c2e84e6efe0032974da0f",
++   "control_block": "c125bc54f98b336877911590292a2aef6cd9b8fbffdca10c44dbd016c2dd95b3eb",
++   "marker_leaf": "6a1041726b2d3020626c6f636b206b657973",
++   "marker_leaf_hash": "25bc54f98b336877911590292a2aef6cd9b8fbffdca10c44dbd016c2dd95b3eb",
++   "merkle_root": "9a26bc4b505d722089c99d639c08bfe547bf0441ac4ec7f2f844549cbde5f40a",
++   "script": "52209a26bc4b505d722089c99d639c08bfe547bf0441ac4ec7f2f844549cbde5f40a"
++  },
++  "key_sets": {
++   "N": {
++    "mldsa44": "8140cb5a0dd9e89b9a2ea0635b6ccf61bcef5b44795fe138432efe066b8b2cfcb3daaa5a277b4f57eb24d1ffa7844021c594f4b9e6be916983297ae8bac8c5a6bec65c01c3846255158f8249be0548fdc8d8220c4db105db3beeec90b10d084079fd6acba724d1f4d26b2751c4245b883031b58a820376dc05eb5f67cba5fd93d927f291d83f03fe5da0ed8beba5019efb4f1765f65b065af2509c9c0e2e931e6978cd184c397b8e9f4a2ab27995800f724214c987f00edd4cef94064dee245a7a15d4057f233f8f8b2338a7e0e5b6b1183bf25ba245b061a007e363d12f194588d3779af27067a1444c4350928b6efe47f2d72a69e88425c3e86cbde220729777da028b60a04416eff8b9930264ea5f9cf1dfa6240b0e61501078afaea7222a296ad15ebeff281c7ece658e03969a391ed5950e5c9a4c0237b3c6b1155015f4513dbc0657508ed2a6988789a4d39c9e6dcf693d69b6b3d5a30fc372e9c2193bfc0681041b4cb987eb6aec0ce979f8b0d0bc19dbed646de265bdf3a665acda7a015f2b967e949efbe62a3a03f543fe9b687f4df8ac9f027a53019c76356d3282a93232247e9869f836bb9117bd305e43c3b33babfaeb15f9d3767005c266e6db4bfa61f8fef297b6956113319d5465bc78a8f1035772d8889801277a08af2069d7ad7b72fb6fec4674dd88e890968d77ed6669568b1a2ed79f0282d59f2f908c5d2ae2848a85c992083aa4432d4daa540122037a71a590b9877ca26bede3e8ef46ba3c3597e3dae7f29b02c7e53672eeed8196451c64987b455be74e1174c5e7aafc9f6d9e98a3bf952f62ad244e30289d22e9ad910df9baa1b4c07628ac736587976650bf5b9d7062d33838e750d3908490904a1e6701818163de58ebb0ba77b5cc8f6d3e9db6ad6ef870a559ecdd908c75e5adcfb864d8524ed9c7731447ff155600c86af2acb1a18d00eeacce0c1924794f7cd3a08d0b78b18f851eed8e11d0495ddcb685870f78abe12a09071c61065fadafeda5d1bfa184cb7c489b337324a374d4320187571c386c02f39f38abc6ccef6c21a1f8e61ac2eab06a7ec2f8f599ec31f126ed456cbde6fa59ad22126c481ba753d2d347fe07944e379bec9a0ab0fc42e10360828e152dc00b1d5d35f7ccff0a02b8bc2e26b3bf0a089f5cac59f908329fdb47ae7c55c5ad1d53a0b2edfb353524b988f00b2cdde9156cbfebf4adb803c7d2a524f80457e1032a98e9f8436851ab415ab3470a46506d58fe298faa1fc66507f2a984b89a5ca5fd10f9791e698f99bbda87302f05c2c17c30bd1340b50181b7df129b8c7aa056507114e3c20aaf8d540bd83fc4c24831f3f172c998f293e2e8a186ebf329de4004b869c4b12113098353a85328cb792485cc72b083d6c5e7da886bc07e161c48535f9be4669b18e1956db4bf6fedce51475db6313f7ea306fe1d424e031ff8232da0753b81945bb7932a693cc6e5a73371547a0c940dfc73a77f42b76745e07aa8e72b6d07a3b4ab7f39162ae99b5fcfbd410cd5770ebbf6dbd681daf6d5d6b37dc9fe0921198ee3b08bd33a310a6e7f58cd05a72613cc5b2fb95f65236cb307aa5b83991fa356f54b03e11ea3de8e77389ae86b25d7981f05163aef4c397d1430b62d3e12f3ac2cedfec713ff88e40de4e67db31a62fd614b2c43965bd21eeb77fe00144dc5ba3723ae6f21e1dea6728adaa1eba8e27a12d17cbdcb7ff8d99b248d8c10f53e530cb48a3263cab74ff146a1b8c7a13feee51614a5052fc137f062d3662682ab33114766491fb29b4f7a9392b60391d8a9bd4e2b002cbec089bca77cdb3a9dcd7943c5404923bedf659f6d403a",
++    "serialized": "020101018140cb5a0dd9e89b9a2ea0635b6ccf61bcef5b44795fe138432efe066b8b2cfcb3daaa5a277b4f57eb24d1ffa7844021c594f4b9e6be916983297ae8bac8c5a6bec65c01c3846255158f8249be0548fdc8d8220c4db105db3beeec90b10d084079fd6acba724d1f4d26b2751c4245b883031b58a820376dc05eb5f67cba5fd93d927f291d83f03fe5da0ed8beba5019efb4f1765f65b065af2509c9c0e2e931e6978cd184c397b8e9f4a2ab27995800f724214c987f00edd4cef94064dee245a7a15d4057f233f8f8b2338a7e0e5b6b1183bf25ba245b061a007e363d12f194588d3779af27067a1444c4350928b6efe47f2d72a69e88425c3e86cbde220729777da028b60a04416eff8b9930264ea5f9cf1dfa6240b0e61501078afaea7222a296ad15ebeff281c7ece658e03969a391ed5950e5c9a4c0237b3c6b1155015f4513dbc0657508ed2a6988789a4d39c9e6dcf693d69b6b3d5a30fc372e9c2193bfc0681041b4cb987eb6aec0ce979f8b0d0bc19dbed646de265bdf3a665acda7a015f2b967e949efbe62a3a03f543fe9b687f4df8ac9f027a53019c76356d3282a93232247e9869f836bb9117bd305e43c3b33babfaeb15f9d3767005c266e6db4bfa61f8fef297b6956113319d5465bc78a8f1035772d8889801277a08af2069d7ad7b72fb6fec4674dd88e890968d77ed6669568b1a2ed79f0282d59f2f908c5d2ae2848a85c992083aa4432d4daa540122037a71a590b9877ca26bede3e8ef46ba3c3597e3dae7f29b02c7e53672eeed8196451c64987b455be74e1174c5e7aafc9f6d9e98a3bf952f62ad244e30289d22e9ad910df9baa1b4c07628ac736587976650bf5b9d7062d33838e750d3908490904a1e6701818163de58ebb0ba77b5cc8f6d3e9db6ad6ef870a559ecdd908c75e5adcfb864d8524ed9c7731447ff155600c86af2acb1a18d00eeacce0c1924794f7cd3a08d0b78b18f851eed8e11d0495ddcb685870f78abe12a09071c61065fadafeda5d1bfa184cb7c489b337324a374d4320187571c386c02f39f38abc6ccef6c21a1f8e61ac2eab06a7ec2f8f599ec31f126ed456cbde6fa59ad22126c481ba753d2d347fe07944e379bec9a0ab0fc42e10360828e152dc00b1d5d35f7ccff0a02b8bc2e26b3bf0a089f5cac59f908329fdb47ae7c55c5ad1d53a0b2edfb353524b988f00b2cdde9156cbfebf4adb803c7d2a524f80457e1032a98e9f8436851ab415ab3470a46506d58fe298faa1fc66507f2a984b89a5ca5fd10f9791e698f99bbda87302f05c2c17c30bd1340b50181b7df129b8c7aa056507114e3c20aaf8d540bd83fc4c24831f3f172c998f293e2e8a186ebf329de4004b869c4b12113098353a85328cb792485cc72b083d6c5e7da886bc07e161c48535f9be4669b18e1956db4bf6fedce51475db6313f7ea306fe1d424e031ff8232da0753b81945bb7932a693cc6e5a73371547a0c940dfc73a77f42b76745e07aa8e72b6d07a3b4ab7f39162ae99b5fcfbd410cd5770ebbf6dbd681daf6d5d6b37dc9fe0921198ee3b08bd33a310a6e7f58cd05a72613cc5b2fb95f65236cb307aa5b83991fa356f54b03e11ea3de8e77389ae86b25d7981f05163aef4c397d1430b62d3e12f3ac2cedfec713ff88e40de4e67db31a62fd614b2c43965bd21eeb77fe00144dc5ba3723ae6f21e1dea6728adaa1eba8e27a12d17cbdcb7ff8d99b248d8c10f53e530cb48a3263cab74ff146a1b8c7a13feee51614a5052fc137f062d3662682ab33114766491fb29b4f7a9392b60391d8a9bd4e2b002cbec089bca77cdb3a9dcd7943c5404923bedf659f6d403a0201010dc4f9832b7270e95962de1f7113cf1ba3f7bc397cb1279dce3f99aac52988b9",
++    "slhdsa128s": "0dc4f9832b7270e95962de1f7113cf1ba3f7bc397cb1279dce3f99aac52988b9"
++   },
++   "P": {
++    "mldsa44": "ea27db31fe471ecf7a3093a41329aa92431dbd5b89849a920a065faaa52cab43db8becfb22d45c115c95daa888ad0d98ca70211bac848b94ead04bff4676b738ce9cff8beedc12240d379638829f13e5b976c066428fb8333d99745de5c9385e42e6d0b46da858b3776cf121c3d625556d92b021df1744e435dbfcfb901d08a2a3c523e1c661f63950032d3af1eb015fe35f2a38175d97cf03b615108ff8046804b8e6ebaac5d41f8efe7566329f23fdee4ba35002da923aeac0f430392e84e88e2548cfd32cc6015bb3655696f564aa5f99d6b1a265c5955d1d4d86b6442627c8f089229511bd5527e4414db98a9030591ec854f53e94a0232424b9f9e96b4cd0d5e125b77b852ad0c3dcd011bdc741c11b83d58df4e19c72d61536457e8ab91b1a50910f42a78087528804d900220b4e4264ee0e4405f03994838fe5c475da35e9c09439581f2bf4a13117537e28dab1ba170b4adac9fe21149296757d73b270ea2efe5e5afef12cd2c972fdd24bb75637490e540800b3832c3607bb8f4096dec5f1e776aea59c11f2041af30958147c703a1519ac47e7b8c0a83a2f28cc14d532cc59881db8884c313d0bbfcf1ad92cfa2320122e4adc4541e4a0c50cdb009c5b659e3e028bbad6aa5c5a5007629381602f2d51ef399d768f76548f76e5ce168cff5e4875ac081d3e9fa9e121a0b6f54d9fb3c89bb8f4b40348f468f97031761386ad8535a65f1690e31abb34312c50b81fdf3b0099a0b5ee4d388bf02d526ab93f1f0d336f0d7767000432cbd6da262c78ec0c7b4fb403f8e6d2b400c8728896e36ac63dcf8deeff71702448edcaa905447c2224bcfa8eb6e301a521febfcb322653f6e77dc77d4caac106043875da64fcd79d6364984e3557e2e97c9928ee185f8ddfc2519331ae2f7fdc451d4eb00a4922a4082dcb3cc14e0410324016048ffd6d5f58846a18a23d574696dfbbe694f1dcff3510195fc9d77c8079ccda89ef4de527aa0c7aad7943f3f4b0e2b9e10daa0aa70e0bb22bd5b301ed5be2289c8f96db65c9e5846b69f44d167bfd043052dab285df8b7a3327deaf34df05887e692b8394312697205a5edc40dc8670c0b2143634e4377caf77b8e74b27777d46cc28fb7d03156424d536c15bf607566938e103710873e7b874a6a1849e248e790a1a0b9f1291da231841021f169eda2bc904016b0c145a63a694fa5c69551641a8f6e4f4e24caa852cea72acc3037945bc6837649437f9f95aa25bd1dc85e83f958ad135fecf82fc66ad28fa641bff6d3730f3f4586c9770b679a8f7aaeff4a19c0df4f7c0e31c967d2eaf9c07c6de0a62e30b4015899a38cf4fddc94dfb48888f28be3ffd17624b76128360a63c6eb5db58053ee72d2ce00a35b6707edb896871835a0caf5e9d838be7bf47424065ebc5cbbc50f147f2a266bba5f9b089de40f227251412cb740500f45f1ad393b1de0909fb4db2d18145db2bde115e6b57005abe758ff90f79b9d2808382254f0fd6db348fc40609779470325f8cdfab44119ebf72840076587b05ecdb39ceef40c9d29cbc3559182868e1c5f25f0771dfe6ad8227efe3a7fbafd6705851baa15d63f2b1d7d447819d8108dd00188ccd12d88ca917bfd23968599251d2317730a5b70f738f35523c273b4f3365a6ccd05e38c9c1394e8ca3906cd6c765e8475c2db7791087b4a9027e83c0bdf2fa18befee1a3226ac1c455e55d3f0ed7a3cfa19e23b60e6fe52d4a80069116f94eb0f05a62b65925e68a32294f41ceaa8106e52aa0a44dc154b5ae8fac027d18438c9773a1fce66b2661e0d46bf89639dfa5dc5821d8645ebf3e0e911a836e62bf9ed09f",
++    "serialized": "02010101ea27db31fe471ecf7a3093a41329aa92431dbd5b89849a920a065faaa52cab43db8becfb22d45c115c95daa888ad0d98ca70211bac848b94ead04bff4676b738ce9cff8beedc12240d379638829f13e5b976c066428fb8333d99745de5c9385e42e6d0b46da858b3776cf121c3d625556d92b021df1744e435dbfcfb901d08a2a3c523e1c661f63950032d3af1eb015fe35f2a38175d97cf03b615108ff8046804b8e6ebaac5d41f8efe7566329f23fdee4ba35002da923aeac0f430392e84e88e2548cfd32cc6015bb3655696f564aa5f99d6b1a265c5955d1d4d86b6442627c8f089229511bd5527e4414db98a9030591ec854f53e94a0232424b9f9e96b4cd0d5e125b77b852ad0c3dcd011bdc741c11b83d58df4e19c72d61536457e8ab91b1a50910f42a78087528804d900220b4e4264ee0e4405f03994838fe5c475da35e9c09439581f2bf4a13117537e28dab1ba170b4adac9fe21149296757d73b270ea2efe5e5afef12cd2c972fdd24bb75637490e540800b3832c3607bb8f4096dec5f1e776aea59c11f2041af30958147c703a1519ac47e7b8c0a83a2f28cc14d532cc59881db8884c313d0bbfcf1ad92cfa2320122e4adc4541e4a0c50cdb009c5b659e3e028bbad6aa5c5a5007629381602f2d51ef399d768f76548f76e5ce168cff5e4875ac081d3e9fa9e121a0b6f54d9fb3c89bb8f4b40348f468f97031761386ad8535a65f1690e31abb34312c50b81fdf3b0099a0b5ee4d388bf02d526ab93f1f0d336f0d7767000432cbd6da262c78ec0c7b4fb403f8e6d2b400c8728896e36ac63dcf8deeff71702448edcaa905447c2224bcfa8eb6e301a521febfcb322653f6e77dc77d4caac106043875da64fcd79d6364984e3557e2e97c9928ee185f8ddfc2519331ae2f7fdc451d4eb00a4922a4082dcb3cc14e0410324016048ffd6d5f58846a18a23d574696dfbbe694f1dcff3510195fc9d77c8079ccda89ef4de527aa0c7aad7943f3f4b0e2b9e10daa0aa70e0bb22bd5b301ed5be2289c8f96db65c9e5846b69f44d167bfd043052dab285df8b7a3327deaf34df05887e692b8394312697205a5edc40dc8670c0b2143634e4377caf77b8e74b27777d46cc28fb7d03156424d536c15bf607566938e103710873e7b874a6a1849e248e790a1a0b9f1291da231841021f169eda2bc904016b0c145a63a694fa5c69551641a8f6e4f4e24caa852cea72acc3037945bc6837649437f9f95aa25bd1dc85e83f958ad135fecf82fc66ad28fa641bff6d3730f3f4586c9770b679a8f7aaeff4a19c0df4f7c0e31c967d2eaf9c07c6de0a62e30b4015899a38cf4fddc94dfb48888f28be3ffd17624b76128360a63c6eb5db58053ee72d2ce00a35b6707edb896871835a0caf5e9d838be7bf47424065ebc5cbbc50f147f2a266bba5f9b089de40f227251412cb740500f45f1ad393b1de0909fb4db2d18145db2bde115e6b57005abe758ff90f79b9d2808382254f0fd6db348fc40609779470325f8cdfab44119ebf72840076587b05ecdb39ceef40c9d29cbc3559182868e1c5f25f0771dfe6ad8227efe3a7fbafd6705851baa15d63f2b1d7d447819d8108dd00188ccd12d88ca917bfd23968599251d2317730a5b70f738f35523c273b4f3365a6ccd05e38c9c1394e8ca3906cd6c765e8475c2db7791087b4a9027e83c0bdf2fa18befee1a3226ac1c455e55d3f0ed7a3cfa19e23b60e6fe52d4a80069116f94eb0f05a62b65925e68a32294f41ceaa8106e52aa0a44dc154b5ae8fac027d18438c9773a1fce66b2661e0d46bf89639dfa5dc5821d8645ebf3e0e911a836e62bf9ed09f020101498a01c90ce1b489a35dab69b7dcdd11fdc44656739792e9daee74ab9774d9b5",
++    "slhdsa128s": "498a01c90ce1b489a35dab69b7dcdd11fdc44656739792e9daee74ab9774d9b5"
++   }
++  },
++  "next": {
++   "script": "6a4d4c0550514e3101020101018140cb5a0dd9e89b9a2ea0635b6ccf61bcef5b44795fe138432efe066b8b2cfcb3daaa5a277b4f57eb24d1ffa7844021c594f4b9e6be916983297ae8bac8c5a6bec65c01c3846255158f8249be0548fdc8d8220c4db105db3beeec90b10d084079fd6acba724d1f4d26b2751c4245b883031b58a820376dc05eb5f67cba5fd93d927f291d83f03fe5da0ed8beba5019efb4f1765f65b065af2509c9c0e2e931e6978cd184c397b8e9f4a2ab27995800f724214c987f00edd4cef94064dee245a7a15d4057f233f8f8b2338a7e0e5b6b1183bf25ba245b061a007e363d12f194588d3779af27067a1444c4350928b6efe47f2d72a69e88425c3e86cbde220729777da028b60a04416eff8b9930264ea5f9cf1dfa6240b0e61501078afaea7222a296ad15ebeff281c7ece658e03969a391ed5950e5c9a4c0237b3c6b1155015f4513dbc0657508ed2a6988789a4d39c9e6dcf693d69b6b3d5a30fc372e9c2193bfc0681041b4cb987eb6aec0ce979f8b0d0bc19dbed646de265bdf3a665acda7a015f2b967e949efbe62a3a03f543fe9b687f4df8ac9f027a53019c76356d3282a93232247e9869f836bb9117bd305e43c3b33babfaeb15f9d3767005c266e6db4bfa61f8fef297b6956113319d5465bc78a8f1035772d8889801277a08af2069d7ad7b72fb6fec4674dd88e890968d77ed6669568b1a2ed79f0282d59f2f908c5d2ae2848a85c992083aa4432d4daa540122037a71a590b9877ca26bede3e8ef46ba3c3597e3dae7f29b02c7e53672eeed8196451c64987b455be74e1174c5e7aafc9f6d9e98a3bf952f62ad244e30289d22e9ad910df9baa1b4c07628ac736587976650bf5b9d7062d33838e750d3908490904a1e6701818163de58ebb0ba77b5cc8f6d3e9db6ad6ef870a559ecdd908c75e5adcfb864d8524ed9c7731447ff155600c86af2acb1a18d00eeacce0c1924794f7cd3a08d0b78b18f851eed8e11d0495ddcb685870f78abe12a09071c61065fadafeda5d1bfa184cb7c489b337324a374d4320187571c386c02f39f38abc6ccef6c21a1f8e61ac2eab06a7ec2f8f599ec31f126ed456cbde6fa59ad22126c481ba753d2d347fe07944e379bec9a0ab0fc42e10360828e152dc00b1d5d35f7ccff0a02b8bc2e26b3bf0a089f5cac59f908329fdb47ae7c55c5ad1d53a0b2edfb353524b988f00b2cdde9156cbfebf4adb803c7d2a524f80457e1032a98e9f8436851ab415ab3470a46506d58fe298faa1fc66507f2a984b89a5ca5fd10f9791e698f99bbda87302f05c2c17c30bd1340b50181b7df129b8c7aa056507114e3c20aaf8d540bd83fc4c24831f3f172c998f293e2e8a186ebf329de4004b869c4b12113098353a85328cb792485cc72b083d6c5e7da886bc07e161c48535f9be4669b18e1956db4bf6fedce51475db6313f7ea306fe1d424e031ff8232da0753b81945bb7932a693cc6e5a73371547a0c940dfc73a77f42b76745e07aa8e72b6d07a3b4ab7f39162ae99b5fcfbd410cd5770ebbf6dbd681daf6d5d6b37dc9fe0921198ee3b08bd33a310a6e7f58cd05a72613cc5b2fb95f65236cb307aa5b83991fa356f54b03e11ea3de8e77389ae86b25d7981f05163aef4c397d1430b62d3e12f3ac2cedfec713ff88e40de4e67db31a62fd614b2c43965bd21eeb77fe00144dc5ba3723ae6f21e1dea6728adaa1eba8e27a12d17cbdcb7ff8d99b248d8c10f53e530cb48a3263cab74ff146a1b8c7a13feee51614a5052fc137f062d3662682ab33114766491fb29b4f7a9392b60391d8a9bd4e2b002cbec089bca77cdb3a9dcd7943c5404923bedf659f6d403a0201010dc4f9832b7270e95962de1f7113cf1ba3f7bc397cb1279dce3f99aac52988b9"
++  },
++  "records": [
++   {
++    "challenge": "5121026fc5d8e79a9fbc8bc3dea07d82641d16717ce0b000c13c512d8e8c1788c6e5da51ae",
++    "effective_height": 80000,
++    "name": "Ark-0",
++    "network": "afd1fcbb77d445f14e06eb1a7dff52807c71d7765c311e6181e698734337b38e",
++    "script": "4db70a5051523101afd1fcbb77d445f14e06eb1a7dff52807c71d7765c311e6181e698734337b38e8038010002010101ea27db31fe471ecf7a3093a41329aa92431dbd5b89849a920a065faaa52cab43db8becfb22d45c115c95daa888ad0d98ca70211bac848b94ead04bff4676b738ce9cff8beedc12240d379638829f13e5b976c066428fb8333d99745de5c9385e42e6d0b46da858b3776cf121c3d625556d92b021df1744e435dbfcfb901d08a2a3c523e1c661f63950032d3af1eb015fe35f2a38175d97cf03b615108ff8046804b8e6ebaac5d41f8efe7566329f23fdee4ba35002da923aeac0f430392e84e88e2548cfd32cc6015bb3655696f564aa5f99d6b1a265c5955d1d4d86b6442627c8f089229511bd5527e4414db98a9030591ec854f53e94a0232424b9f9e96b4cd0d5e125b77b852ad0c3dcd011bdc741c11b83d58df4e19c72d61536457e8ab91b1a50910f42a78087528804d900220b4e4264ee0e4405f03994838fe5c475da35e9c09439581f2bf4a13117537e28dab1ba170b4adac9fe21149296757d73b270ea2efe5e5afef12cd2c972fdd24bb75637490e540800b3832c3607bb8f4096dec5f1e776aea59c11f2041af30958147c703a1519ac47e7b8c0a83a2f28cc14d532cc59881db8884c313d0bbfcf1ad92cfa2320122e4adc4541e4a0c50cdb009c5b659e3e028bbad6aa5c5a5007629381602f2d51ef399d768f76548f76e5ce168cff5e4875ac081d3e9fa9e121a0b6f54d9fb3c89bb8f4b40348f468f97031761386ad8535a65f1690e31abb34312c50b81fdf3b0099a0b5ee4d388bf02d526ab93f1f0d336f0d7767000432cbd6da262c78ec0c7b4fb403f8e6d2b400c8728896e36ac63dcf8deeff71702448edcaa905447c2224bcfa8eb6e301a521febfcb322653f6e77dc77d4caac106043875da64fcd79d6364984e3557e2e97c9928ee185f8ddfc2519331ae2f7fdc451d4eb00a4922a4082dcb3cc14e0410324016048ffd6d5f58846a18a23d574696dfbbe694f1dcff3510195fc9d77c8079ccda89ef4de527aa0c7aad7943f3f4b0e2b9e10daa0aa70e0bb22bd5b301ed5be2289c8f96db65c9e5846b69f44d167bfd043052dab285df8b7a3327deaf34df05887e692b8394312697205a5edc40dc8670c0b2143634e4377caf77b8e74b27777d46cc28fb7d03156424d536c15bf607566938e103710873e7b874a6a1849e248e790a1a0b9f1291da231841021f169eda2bc904016b0c145a63a694fa5c69551641a8f6e4f4e24caa852cea72acc3037945bc6837649437f9f95aa25bd1dc85e83f958ad135fecf82fc66ad28fa641bff6d3730f3f4586c9770b679a8f7aaeff4a19c0df4f7c0e31c967d2eaf9c07c6de0a62e30b4015899a38cf4fddc94dfb48888f28be3ffd17624b76128360a63c6eb5db58053ee72d2ce00a35b6707edb896871835a0caf5e9d838be7bf47424065ebc5cbbc50f147f2a266bba5f9b089de40f227251412cb740500f45f1ad393b1de0909fb4db2d18145db2bde115e6b57005abe758ff90f79b9d2808382254f0fd6db348fc40609779470325f8cdfab44119ebf72840076587b05ecdb39ceef40c9d29cbc3559182868e1c5f25f0771dfe6ad8227efe3a7fbafd6705851baa15d63f2b1d7d447819d8108dd00188ccd12d88ca917bfd23968599251d2317730a5b70f738f35523c273b4f3365a6ccd05e38c9c1394e8ca3906cd6c765e8475c2db7791087b4a9027e83c0bdf2fa18befee1a3226ac1c455e55d3f0ed7a3cfa19e23b60e6fe52d4a80069116f94eb0f05a62b65925e68a32294f41ceaa8106e52aa0a44dc154b5ae8fac027d18438c9773a1fce66b2661e0d46bf89639dfa5dc5821d8645ebf3e0e911a836e62bf9ed09f020101498a01c90ce1b489a35dab69b7dcdd11fdc44656739792e9daee74ab9774d9b5020101018140cb5a0dd9e89b9a2ea0635b6ccf61bcef5b44795fe138432efe066b8b2cfcb3daaa5a277b4f57eb24d1ffa7844021c594f4b9e6be916983297ae8bac8c5a6bec65c01c3846255158f8249be0548fdc8d8220c4db105db3beeec90b10d084079fd6acba724d1f4d26b2751c4245b883031b58a820376dc05eb5f67cba5fd93d927f291d83f03fe5da0ed8beba5019efb4f1765f65b065af2509c9c0e2e931e6978cd184c397b8e9f4a2ab27995800f724214c987f00edd4cef94064dee245a7a15d4057f233f8f8b2338a7e0e5b6b1183bf25ba245b061a007e363d12f194588d3779af27067a1444c4350928b6efe47f2d72a69e88425c3e86cbde220729777da028b60a04416eff8b9930264ea5f9cf1dfa6240b0e61501078afaea7222a296ad15ebeff281c7ece658e03969a391ed5950e5c9a4c0237b3c6b1155015f4513dbc0657508ed2a6988789a4d39c9e6dcf693d69b6b3d5a30fc372e9c2193bfc0681041b4cb987eb6aec0ce979f8b0d0bc19dbed646de265bdf3a665acda7a015f2b967e949efbe62a3a03f543fe9b687f4df8ac9f027a53019c76356d3282a93232247e9869f836bb9117bd305e43c3b33babfaeb15f9d3767005c266e6db4bfa61f8fef297b6956113319d5465bc78a8f1035772d8889801277a08af2069d7ad7b72fb6fec4674dd88e890968d77ed6669568b1a2ed79f0282d59f2f908c5d2ae2848a85c992083aa4432d4daa540122037a71a590b9877ca26bede3e8ef46ba3c3597e3dae7f29b02c7e53672eeed8196451c64987b455be74e1174c5e7aafc9f6d9e98a3bf952f62ad244e30289d22e9ad910df9baa1b4c07628ac736587976650bf5b9d7062d33838e750d3908490904a1e6701818163de58ebb0ba77b5cc8f6d3e9db6ad6ef870a559ecdd908c75e5adcfb864d8524ed9c7731447ff155600c86af2acb1a18d00eeacce0c1924794f7cd3a08d0b78b18f851eed8e11d0495ddcb685870f78abe12a09071c61065fadafeda5d1bfa184cb7c489b337324a374d4320187571c386c02f39f38abc6ccef6c21a1f8e61ac2eab06a7ec2f8f599ec31f126ed456cbde6fa59ad22126c481ba753d2d347fe07944e379bec9a0ab0fc42e10360828e152dc00b1d5d35f7ccff0a02b8bc2e26b3bf0a089f5cac59f908329fdb47ae7c55c5ad1d53a0b2edfb353524b988f00b2cdde9156cbfebf4adb803c7d2a524f80457e1032a98e9f8436851ab415ab3470a46506d58fe298faa1fc66507f2a984b89a5ca5fd10f9791e698f99bbda87302f05c2c17c30bd1340b50181b7df129b8c7aa056507114e3c20aaf8d540bd83fc4c24831f3f172c998f293e2e8a186ebf329de4004b869c4b12113098353a85328cb792485cc72b083d6c5e7da886bc07e161c48535f9be4669b18e1956db4bf6fedce51475db6313f7ea306fe1d424e031ff8232da0753b81945bb7932a693cc6e5a73371547a0c940dfc73a77f42b76745e07aa8e72b6d07a3b4ab7f39162ae99b5fcfbd410cd5770ebbf6dbd681daf6d5d6b37dc9fe0921198ee3b08bd33a310a6e7f58cd05a72613cc5b2fb95f65236cb307aa5b83991fa356f54b03e11ea3de8e77389ae86b25d7981f05163aef4c397d1430b62d3e12f3ac2cedfec713ff88e40de4e67db31a62fd614b2c43965bd21eeb77fe00144dc5ba3723ae6f21e1dea6728adaa1eba8e27a12d17cbdcb7ff8d99b248d8c10f53e530cb48a3263cab74ff146a1b8c7a13feee51614a5052fc137f062d3662682ab33114766491fb29b4f7a9392b60391d8a9bd4e2b002cbec089bca77cdb3a9dcd7943c5404923bedf659f6d403a0201010dc4f9832b7270e95962de1f7113cf1ba3f7bc397cb1279dce3f99aac52988b96a"
++   },
++   {
++    "challenge": "51",
++    "effective_height": 80000,
++    "name": "OP_TRUE",
++    "network": "4ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260",
++    "script": "4db70a50515231014ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc332608038010002010101ea27db31fe471ecf7a3093a41329aa92431dbd5b89849a920a065faaa52cab43db8becfb22d45c115c95daa888ad0d98ca70211bac848b94ead04bff4676b738ce9cff8beedc12240d379638829f13e5b976c066428fb8333d99745de5c9385e42e6d0b46da858b3776cf121c3d625556d92b021df1744e435dbfcfb901d08a2a3c523e1c661f63950032d3af1eb015fe35f2a38175d97cf03b615108ff8046804b8e6ebaac5d41f8efe7566329f23fdee4ba35002da923aeac0f430392e84e88e2548cfd32cc6015bb3655696f564aa5f99d6b1a265c5955d1d4d86b6442627c8f089229511bd5527e4414db98a9030591ec854f53e94a0232424b9f9e96b4cd0d5e125b77b852ad0c3dcd011bdc741c11b83d58df4e19c72d61536457e8ab91b1a50910f42a78087528804d900220b4e4264ee0e4405f03994838fe5c475da35e9c09439581f2bf4a13117537e28dab1ba170b4adac9fe21149296757d73b270ea2efe5e5afef12cd2c972fdd24bb75637490e540800b3832c3607bb8f4096dec5f1e776aea59c11f2041af30958147c703a1519ac47e7b8c0a83a2f28cc14d532cc59881db8884c313d0bbfcf1ad92cfa2320122e4adc4541e4a0c50cdb009c5b659e3e028bbad6aa5c5a5007629381602f2d51ef399d768f76548f76e5ce168cff5e4875ac081d3e9fa9e121a0b6f54d9fb3c89bb8f4b40348f468f97031761386ad8535a65f1690e31abb34312c50b81fdf3b0099a0b5ee4d388bf02d526ab93f1f0d336f0d7767000432cbd6da262c78ec0c7b4fb403f8e6d2b400c8728896e36ac63dcf8deeff71702448edcaa905447c2224bcfa8eb6e301a521febfcb322653f6e77dc77d4caac106043875da64fcd79d6364984e3557e2e97c9928ee185f8ddfc2519331ae2f7fdc451d4eb00a4922a4082dcb3cc14e0410324016048ffd6d5f58846a18a23d574696dfbbe694f1dcff3510195fc9d77c8079ccda89ef4de527aa0c7aad7943f3f4b0e2b9e10daa0aa70e0bb22bd5b301ed5be2289c8f96db65c9e5846b69f44d167bfd043052dab285df8b7a3327deaf34df05887e692b8394312697205a5edc40dc8670c0b2143634e4377caf77b8e74b27777d46cc28fb7d03156424d536c15bf607566938e103710873e7b874a6a1849e248e790a1a0b9f1291da231841021f169eda2bc904016b0c145a63a694fa5c69551641a8f6e4f4e24caa852cea72acc3037945bc6837649437f9f95aa25bd1dc85e83f958ad135fecf82fc66ad28fa641bff6d3730f3f4586c9770b679a8f7aaeff4a19c0df4f7c0e31c967d2eaf9c07c6de0a62e30b4015899a38cf4fddc94dfb48888f28be3ffd17624b76128360a63c6eb5db58053ee72d2ce00a35b6707edb896871835a0caf5e9d838be7bf47424065ebc5cbbc50f147f2a266bba5f9b089de40f227251412cb740500f45f1ad393b1de0909fb4db2d18145db2bde115e6b57005abe758ff90f79b9d2808382254f0fd6db348fc40609779470325f8cdfab44119ebf72840076587b05ecdb39ceef40c9d29cbc3559182868e1c5f25f0771dfe6ad8227efe3a7fbafd6705851baa15d63f2b1d7d447819d8108dd00188ccd12d88ca917bfd23968599251d2317730a5b70f738f35523c273b4f3365a6ccd05e38c9c1394e8ca3906cd6c765e8475c2db7791087b4a9027e83c0bdf2fa18befee1a3226ac1c455e55d3f0ed7a3cfa19e23b60e6fe52d4a80069116f94eb0f05a62b65925e68a32294f41ceaa8106e52aa0a44dc154b5ae8fac027d18438c9773a1fce66b2661e0d46bf89639dfa5dc5821d8645ebf3e0e911a836e62bf9ed09f020101498a01c90ce1b489a35dab69b7dcdd11fdc44656739792e9daee74ab9774d9b5020101018140cb5a0dd9e89b9a2ea0635b6ccf61bcef5b44795fe138432efe066b8b2cfcb3daaa5a277b4f57eb24d1ffa7844021c594f4b9e6be916983297ae8bac8c5a6bec65c01c3846255158f8249be0548fdc8d8220c4db105db3beeec90b10d084079fd6acba724d1f4d26b2751c4245b883031b58a820376dc05eb5f67cba5fd93d927f291d83f03fe5da0ed8beba5019efb4f1765f65b065af2509c9c0e2e931e6978cd184c397b8e9f4a2ab27995800f724214c987f00edd4cef94064dee245a7a15d4057f233f8f8b2338a7e0e5b6b1183bf25ba245b061a007e363d12f194588d3779af27067a1444c4350928b6efe47f2d72a69e88425c3e86cbde220729777da028b60a04416eff8b9930264ea5f9cf1dfa6240b0e61501078afaea7222a296ad15ebeff281c7ece658e03969a391ed5950e5c9a4c0237b3c6b1155015f4513dbc0657508ed2a6988789a4d39c9e6dcf693d69b6b3d5a30fc372e9c2193bfc0681041b4cb987eb6aec0ce979f8b0d0bc19dbed646de265bdf3a665acda7a015f2b967e949efbe62a3a03f543fe9b687f4df8ac9f027a53019c76356d3282a93232247e9869f836bb9117bd305e43c3b33babfaeb15f9d3767005c266e6db4bfa61f8fef297b6956113319d5465bc78a8f1035772d8889801277a08af2069d7ad7b72fb6fec4674dd88e890968d77ed6669568b1a2ed79f0282d59f2f908c5d2ae2848a85c992083aa4432d4daa540122037a71a590b9877ca26bede3e8ef46ba3c3597e3dae7f29b02c7e53672eeed8196451c64987b455be74e1174c5e7aafc9f6d9e98a3bf952f62ad244e30289d22e9ad910df9baa1b4c07628ac736587976650bf5b9d7062d33838e750d3908490904a1e6701818163de58ebb0ba77b5cc8f6d3e9db6ad6ef870a559ecdd908c75e5adcfb864d8524ed9c7731447ff155600c86af2acb1a18d00eeacce0c1924794f7cd3a08d0b78b18f851eed8e11d0495ddcb685870f78abe12a09071c61065fadafeda5d1bfa184cb7c489b337324a374d4320187571c386c02f39f38abc6ccef6c21a1f8e61ac2eab06a7ec2f8f599ec31f126ed456cbde6fa59ad22126c481ba753d2d347fe07944e379bec9a0ab0fc42e10360828e152dc00b1d5d35f7ccff0a02b8bc2e26b3bf0a089f5cac59f908329fdb47ae7c55c5ad1d53a0b2edfb353524b988f00b2cdde9156cbfebf4adb803c7d2a524f80457e1032a98e9f8436851ab415ab3470a46506d58fe298faa1fc66507f2a984b89a5ca5fd10f9791e698f99bbda87302f05c2c17c30bd1340b50181b7df129b8c7aa056507114e3c20aaf8d540bd83fc4c24831f3f172c998f293e2e8a186ebf329de4004b869c4b12113098353a85328cb792485cc72b083d6c5e7da886bc07e161c48535f9be4669b18e1956db4bf6fedce51475db6313f7ea306fe1d424e031ff8232da0753b81945bb7932a693cc6e5a73371547a0c940dfc73a77f42b76745e07aa8e72b6d07a3b4ab7f39162ae99b5fcfbd410cd5770ebbf6dbd681daf6d5d6b37dc9fe0921198ee3b08bd33a310a6e7f58cd05a72613cc5b2fb95f65236cb307aa5b83991fa356f54b03e11ea3de8e77389ae86b25d7981f05163aef4c397d1430b62d3e12f3ac2cedfec713ff88e40de4e67db31a62fd614b2c43965bd21eeb77fe00144dc5ba3723ae6f21e1dea6728adaa1eba8e27a12d17cbdcb7ff8d99b248d8c10f53e530cb48a3263cab74ff146a1b8c7a13feee51614a5052fc137f062d3662682ab33114766491fb29b4f7a9392b60391d8a9bd4e2b002cbec089bca77cdb3a9dcd7943c5404923bedf659f6d403a0201010dc4f9832b7270e95962de1f7113cf1ba3f7bc397cb1279dce3f99aac52988b96a"
++   }
++  ],
++  "reference": {
++   "script": "6a295051413101ecd3ef2356d7f8c2e903d1a941feb8d228e862bf93d681d4fcca5256d860524304030201",
++   "txid": "435260d85652cafcd481d693bf62e828d2b8fe41a9d103e9c2f8d75623efd3ec",
++   "vout": 16909060
++  }
++ }
++]
+diff --git a/src/test/signet_blockkeys_tests.cpp b/src/test/signet_blockkeys_tests.cpp
+new file mode 100644
+index 0000000..747bfb9
+--- /dev/null
++++ b/src/test/signet_blockkeys_tests.cpp
+@@ -0,0 +1,1442 @@
++// Copyright (c) 2026 duncan0k
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <test/data/signet_blockkeys_vectors.json.h>
++
++#include <chain.h>
++#include <chainparams.h>
++#include <coins.h>
++#include <common/args.h>
++#include <common/settings.h>
++#include <consensus/amount.h>
++#include <consensus/merkle.h>
++#include <consensus/params.h>
++#include <consensus/validation.h>
++#include <crypto/mldsa44.h>
++#include <crypto/sha256.h>
++#include <crypto/slhdsa128s.h>
++#include <kernel/chainparams.h>
++#include <policy/policy.h>
++#include <primitives/block.h>
++#include <primitives/transaction.h>
++#include <script/interpreter.h>
++#include <script/script.h>
++#include <script/script_error.h>
++#include <signet_keys.h>
++#include <test/util/common.h>
++#include <test/util/json.h>
++#include <test/util/logging.h>
++#include <test/util/setup_common.h>
++#include <tinyformat.h>
++#include <uint256.h>
++#include <util/chaintype.h>
++#include <util/strencodings.h>
++
++#include <univalue.h>
++
++#include <boost/test/unit_test.hpp>
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <limits>
++#include <map>
++#include <memory>
++#include <optional>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace {
++constexpr std::string_view ARK0_CHALLENGE{"5121026fc5d8e79a9fbc8bc3dea07d82641d16717ce0b000c13c512d8e8c1788c6e5da51ae"};
++constexpr std::string_view DEFAULT_CHALLENGE{"512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae"};
++
++//! The custom signet these tests run: the ML-DSA-44 and SLH-DSA block signatures, OP_CHECKSLHDSA128S and
++//! the block key rules from these heights, with key changes landing 5 to 50 blocks after their block.
++constexpr int PQ_BLOCK_HEIGHT{10};
++constexpr int SLH_BLOCK_HEIGHT{20};
++constexpr int CHECKSLH_HEIGHT{30};
++constexpr int RULES_HEIGHT{100};
++constexpr int MIN_DELAY{5};
++constexpr int MAX_DELAY{50};
++
++//! Its initial key anchor A0, and the amount of every anchor here.
++const COutPoint ANCHOR0{Txid{"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"}, 0};
++constexpr CAmount ANCHOR_VALUE{10'000};
++
++//! Block versions: neither bit, the intent bit (the block at E - 1) and the landing bit (the block at E).
++constexpr int32_t VERSION{0x20000000};
++constexpr int32_t INTENT{VERSION | (1 << Consensus::SIGNET_KEY_INTENT_BIT)};
++constexpr int32_t LAND{VERSION | (1 << Consensus::SIGNET_KEY_LAND_BIT)};
++static_assert(INTENT == 0x20000040 && LAND == 0x20000020);
++
++//! A witness stack.
++using Stack = std::vector<std::vector<unsigned char>>;
++
++//! The vectors test/functional/test_framework/signet_keys.py makes on its own, from the byte layouts.
++const UniValue& Vectors()
++{
++    static const UniValue file{read_json(json_tests::signet_blockkeys_vectors)};
++    return file[1];
++}
++
++std::vector<unsigned char> Hex(const UniValue& field)
++{
++    const auto bytes{TryParseHex<unsigned char>(field.get_str())};
++    BOOST_REQUIRE_MESSAGE(bytes.has_value(), "not hex: " << field.get_str().substr(0, 40));
++    return *bytes;
++}
++
++CScript Raw(const std::vector<unsigned char>& bytes) { return CScript(bytes.begin(), bytes.end()); }
++
++std::vector<unsigned char> Bytes(const CScript& script) { return {script.begin(), script.end()}; }
++
++std::vector<unsigned char> Concat(std::vector<unsigned char> a, const std::vector<unsigned char>& b)
++{
++    a.insert(a.end(), b.begin(), b.end());
++    return a;
++}
++
++SignetKeySet KeySet(const UniValue& set)
++{
++    return SignetKeySet{.mldsa44 = Hex(set["mldsa44"]), .slhdsa128s = Hex(set["slhdsa128s"])};
++}
++
++//! The vectors' key sets P and N. P is also the initial key set of the custom signet.
++const SignetKeySet& KeysP()
++{
++    static const SignetKeySet keys{KeySet(Vectors()["key_sets"]["P"])};
++    return keys;
++}
++
++const SignetKeySet& KeysN()
++{
++    static const SignetKeySet keys{KeySet(Vectors()["key_sets"]["N"])};
++    return keys;
++}
++
++//! A key set that differs from `keys` in the first byte of both keys.
++SignetKeySet Tweaked(SignetKeySet keys, unsigned char by = 1)
++{
++    keys.mldsa44.at(0) ^= by;
++    keys.slhdsa128s.at(0) ^= by;
++    return keys;
++}
++
++//! The bytes of a key set with its two algorithms in the other order: the same size, not the layout.
++std::vector<unsigned char> SwappedSet(const SignetKeySet& keys)
++{
++    std::vector<unsigned char> set{0x02, SIGNET_KEYS_ALG_SLHDSA128S, 0x01, 0x01};
++    set.insert(set.end(), keys.slhdsa128s.begin(), keys.slhdsa128s.end());
++    set.insert(set.end(), {SIGNET_KEYS_ALG_MLDSA44, 0x01, 0x01});
++    set.insert(set.end(), keys.mldsa44.begin(), keys.mldsa44.end());
++    return set;
++}
++
++//! The bytes of a key set whose ML-DSA-44 key is one byte shorter and SLH-DSA key one byte longer, or the
++//! other way round: the same size, keys of the wrong lengths.
++std::vector<unsigned char> ShiftedSet(const SignetKeySet& keys, bool longer_mldsa)
++{
++    std::vector<unsigned char> mldsa{keys.mldsa44};
++    std::vector<unsigned char> slh{keys.slhdsa128s};
++    if (longer_mldsa) {
++        mldsa.push_back(slh.back());
++        slh.pop_back();
++    } else {
++        slh.insert(slh.begin(), mldsa.back());
++        mldsa.pop_back();
++    }
++    std::vector<unsigned char> set{0x02, SIGNET_KEYS_ALG_MLDSA44, 0x01, 0x01};
++    set.insert(set.end(), mldsa.begin(), mldsa.end());
++    set.insert(set.end(), {SIGNET_KEYS_ALG_SLHDSA128S, 0x01, 0x01});
++    set.insert(set.end(), slh.begin(), slh.end());
++    return set;
++}
++
++std::array<unsigned char, 32> ColdKey()
++{
++    const auto bytes{Hex(Vectors()["anchor"]["cold_pubkey"])};
++    BOOST_REQUIRE_EQUAL(bytes.size(), 32U);
++    std::array<unsigned char, 32> key;
++    std::copy(bytes.begin(), bytes.end(), key.begin());
++    return key;
++}
++
++//! The outpoint of the vectors' PQA1.
++COutPoint RefOutpoint()
++{
++    const UniValue& reference{Vectors()["reference"]};
++    const auto txid{Txid::FromHex(reference["txid"].get_str())};
++    BOOST_REQUIRE(txid);
++    return COutPoint{*txid, reference["vout"].getInt<uint32_t>()};
++}
++
++uint256 Ark0Network() { return SignetKeysNetwork(Hex(Vectors()["records"][0]["challenge"])); }
++
++CScript RecordScript(const uint256& network, uint32_t effective_height, const SignetKeySet& current, const SignetKeySet& next)
++{
++    return SignetKeyRecordScript(SignetKeyRecord{.network = network, .effective_height = effective_height, .current = current, .next = next});
++}
++
++using Options = std::vector<std::pair<std::string, std::string>>;
++
++//! The -signetblockkeys value for the rules from `height`, with ANCHOR0, the vectors' cold key and the
++//! delays when given.
++std::string BlockKeysArg(int height, std::optional<std::pair<int, int>> delays = std::nullopt)
++{
++    std::string value{strprintf("%d@%s:%u,%s", height, ANCHOR0.hash.GetHex(), ANCHOR0.n, HexStr(ColdKey()))};
++    if (delays) value += strprintf(",%d,%d", delays->first, delays->second);
++    return value;
++}
++
++//! What -signetblockkeys needs: an OP_TRUE challenge, both block signatures by the keys of P from
++//! PQ_BLOCK_HEIGHT and SLH_BLOCK_HEIGHT, OP_CHECKSLHDSA128S from CHECKSLH_HEIGHT.
++Options BaseOptions()
++{
++    return {
++        {"-signetchallenge", "51"},
++        {"-signetpqblock", strprintf("%s@%d", HexStr(KeysP().mldsa44), PQ_BLOCK_HEIGHT)},
++        {"-signetslhblock", strprintf("%s@%d", HexStr(KeysP().slhdsa128s), SLH_BLOCK_HEIGHT)},
++        {"-signetslhdsa128s", strprintf("%d", CHECKSLH_HEIGHT)},
++    };
++}
++
++Options With(Options options, const std::string& name, const std::string& value)
++{
++    options.emplace_back(name, value);
++    return options;
++}
++
++std::unique_ptr<const CChainParams> MakeParams(const Options& options)
++{
++    ArgsManager args;
++    for (const auto& [name, value] : options) args.ForceSetArg(name, value);
++    return CreateChainParams(args, ChainType::SIGNET);
++}
++
++//! The options with -signetblockkeys given more than once.
++std::unique_ptr<const CChainParams> MakeParamsMulti(const Options& options, const std::vector<std::string>& block_keys)
++{
++    ArgsManager args;
++    for (const auto& [name, value] : options) args.ForceSetArg(name, value);
++    args.LockSettings([&](common::Settings& settings) {
++        UniValue values{UniValue::VARR};
++        for (const std::string& value : block_keys) values.push_back(value);
++        settings.forced_settings["signetblockkeys"] = values;
++    });
++    return CreateChainParams(args, ChainType::SIGNET);
++}
++
++void Fails(const Options& options, const std::string& message)
++{
++    BOOST_CHECK_EXCEPTION(MakeParams(options), std::runtime_error, HasReason{message});
++}
++
++//! The custom signet with the block key rules from RULES_HEIGHT, A0 and delays MIN_DELAY to MAX_DELAY.
++std::unique_ptr<const CChainParams> KeysParams()
++{
++    return MakeParams(With(BaseOptions(), "-signetblockkeys", BlockKeysArg(RULES_HEIGHT, std::pair{MIN_DELAY, MAX_DELAY})));
++}
++
++//! The witness commitment output's script: OP_RETURN and the 36-byte commitment push (nothing here checks the hash).
++CScript CommitmentScript()
++{
++    std::vector<unsigned char> commitment{0xaa, 0x21, 0xa9, 0xed};
++    commitment.resize(36, 0x11);
++    return CScript() << OP_RETURN << commitment;
++}
++
++//! The SLH output as a block producer inserts it before signing (signet_slh.py).
++CScript SLHPlaceholder()
++{
++    return CScript() << OP_RETURN << std::vector<unsigned char>{0x50, 0x51, 0x48, 0x31, 0x01};
++}
++
++//! A block of version `version` whose coinbase holds a payout, PQN1 for `next` if given, PQA1 for `anchor`,
++//! the SLH output and the witness commitment, as a block producer leaves them: PQN1 at c - 3, PQA1 at c - 2.
++CBlock MakeBlock(const COutPoint& anchor, const std::optional<SignetKeySet>& next = std::nullopt, int32_t version = VERSION)
++{
++    CMutableTransaction coinbase;
++    coinbase.vin.resize(1);
++    coinbase.vin[0].scriptSig = CScript() << RULES_HEIGHT << OP_0;
++    coinbase.vout.emplace_back(50 * COIN, CScript() << OP_TRUE);
++    if (next) coinbase.vout.emplace_back(0, SignetKeyNextScript(*next));
++    coinbase.vout.emplace_back(0, SignetKeyRefScript(anchor));
++    coinbase.vout.emplace_back(0, SLHPlaceholder());
++    coinbase.vout.emplace_back(0, CommitmentScript());
++    CBlock block;
++    block.nVersion = version;
++    block.vtx = {MakeTransactionRef(std::move(coinbase))};
++    block.hashMerkleRoot = BlockMerkleRoot(block);
++    return block;
++}
++
++CBlock WithCoinbase(const CBlock& block, const std::function<void(CMutableTransaction&)>& change)
++{
++    CBlock copy{block};
++    CMutableTransaction coinbase{*copy.vtx[0]};
++    change(coinbase);
++    copy.vtx[0] = MakeTransactionRef(std::move(coinbase));
++    copy.hashMerkleRoot = BlockMerkleRoot(copy);
++    return copy;
++}
++
++//! Block headers linked by pprev, with skip pointers, from height 0 up: a tree of them, which owns them.
++class HeaderTree
++{
++public:
++    //! Extends `parent` (nullptr: a new chain from height 0) up to `tip_height`, every block of version
++    //! VERSION but those `versions` gives by height. Returns the tip.
++    CBlockIndex* Extend(CBlockIndex* parent, int tip_height, const std::map<int, int32_t>& versions = {})
++    {
++        CBlockIndex* prev{parent};
++        for (int height{parent ? parent->nHeight + 1 : 0}; height <= tip_height; ++height) {
++            auto block{std::make_unique<CBlockIndex>()};
++            block->pprev = prev;
++            block->nHeight = height;
++            const auto version{versions.find(height)};
++            block->nVersion = version == versions.end() ? VERSION : version->second;
++            block->BuildSkip();
++            prev = m_blocks.emplace_back(std::move(block)).get();
++        }
++        return prev;
++    }
++
++private:
++    std::vector<std::unique_ptr<CBlockIndex>> m_blocks;
++};
++
++//! The witness of a key change: sixteen chunks where the signature goes (nothing here checks it: K-9 is the
++//! script's), 520 bytes each and the last 56, the cold key leaf and the control block.
++Stack KeyChangeWitness()
++{
++    Stack stack;
++    for (unsigned char i{0}; i < 15; ++i) stack.emplace_back(MAX_SCRIPT_ELEMENT_SIZE, i);
++    stack.emplace_back(SLHDSA128S_SIGNATURE_SIZE - 15 * MAX_SCRIPT_ELEMENT_SIZE, 0x0f);
++    const CScript leaf{SignetKeyAnchorColdLeaf(ColdKey())};
++    stack.emplace_back(leaf.begin(), leaf.end());
++    stack.push_back(SignetKeyAnchorControlBlock());
++    return stack;
++}
++
++//! A key change that spends `anchor`, worth `value`, and leaves `record`: the shape K-4 to K-6 require.
++CMutableTransaction KeyChange(const COutPoint& anchor, CAmount value, const CScript& record)
++{
++    CMutableTransaction tx;
++    tx.version = 2;
++    tx.nLockTime = RULES_HEIGHT;
++    tx.vin.emplace_back(anchor, CScript{}, CTxIn::MAX_SEQUENCE_NONFINAL);
++    tx.vin[0].scriptWitness.stack = KeyChangeWitness();
++    tx.vout.emplace_back(value, SignetKeyAnchorScript(ColdKey()));
++    tx.vout.emplace_back(0, record);
++    return tx;
++}
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(signet_blockkeys_tests, BasicTestingSetup)
++
++// Every format against the vectors of the Python reference, which builds them from the byte layouts
++// on its own (test/functional/test_framework/signet_keys.py, blockkeys_vectors()).
++BOOST_AUTO_TEST_CASE(anchor_script)
++{
++    const UniValue& vectors{Vectors()};
++    const UniValue& anchor{vectors["anchor"]};
++    const auto cold{ColdKey()};
++
++    // The two leaves, their hashes, the root, the control block and the anchor script.
++    const CScript cold_leaf{SignetKeyAnchorColdLeaf(cold)};
++    const CScript marker_leaf{SignetKeyAnchorMarkerLeaf()};
++    BOOST_CHECK_EQUAL(HexStr(cold_leaf), anchor["cold_leaf"].get_str());
++    BOOST_CHECK_EQUAL(HexStr(marker_leaf), anchor["marker_leaf"].get_str());
++    BOOST_CHECK_EQUAL(cold_leaf.size(), 34U);
++    BOOST_CHECK_EQUAL(HexStr(marker_leaf), "6a1041726b2d3020626c6f636b206b657973");
++    const uint256 cold_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, cold_leaf)};
++    const uint256 marker_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, marker_leaf)};
++    BOOST_CHECK_EQUAL(HexStr(cold_hash), anchor["cold_leaf_hash"].get_str());
++    BOOST_CHECK_EQUAL(HexStr(marker_hash), anchor["marker_leaf_hash"].get_str());
++    const uint256 root{ComputeTapbranchHash(cold_hash, marker_hash)};
++    BOOST_CHECK_EQUAL(HexStr(root), anchor["merkle_root"].get_str());
++    const std::vector<unsigned char> control{SignetKeyAnchorControlBlock()};
++    BOOST_CHECK_EQUAL(HexStr(control), anchor["control_block"].get_str());
++    BOOST_CHECK_EQUAL(control.size(), 33U);
++    // The interpreter's root for the cold key leaf spent with that control block.
++    BOOST_CHECK(ComputeP2MRMerkleRoot(control, cold_hash) == root);
++    const CScript script{SignetKeyAnchorScript(cold)};
++    BOOST_CHECK_EQUAL(HexStr(script), anchor["script"].get_str());
++    int witness_version{-1};
++    std::vector<unsigned char> program;
++    BOOST_REQUIRE(script.IsWitnessProgram(witness_version, program));
++    BOOST_CHECK_EQUAL(witness_version, 2);
++    BOOST_CHECK(program == std::vector<unsigned char>(root.begin(), root.end()));
++    // Not the SLH1 address of the same key, whose other leaf is OP_RETURN alone; another cold key, another script.
++    const uint256 slh1_root{ComputeTapbranchHash(cold_hash, ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, CScript() << OP_RETURN))};
++    BOOST_CHECK(script != CScript() << OP_2 << std::vector<unsigned char>(slh1_root.begin(), slh1_root.end()));
++    auto other{cold};
++    other[31] ^= 1;
++    BOOST_CHECK(SignetKeyAnchorScript(other) != script);
++
++    // The key sets P and N.
++    for (const char* name : {"P", "N"}) {
++        const UniValue& set{vectors["key_sets"][name]};
++        const SignetKeySet keys{KeySet(set)};
++        const std::vector<unsigned char> serialized{SerializeSignetKeySet(keys)};
++        BOOST_CHECK_EQUAL(HexStr(serialized), set["serialized"].get_str());
++        BOOST_CHECK_EQUAL(serialized.size(), SIGNET_KEY_SET_SIZE);
++        BOOST_CHECK(ParseSignetKeySet(serialized) == keys);
++    }
++    BOOST_CHECK(KeysP() != KeysN());
++
++    // The network ids and the records (80000, P, N) of two networks: Ark-0 and an OP_TRUE challenge.
++    const UniValue& records{vectors["records"]};
++    BOOST_REQUIRE_EQUAL(records.size(), 2U);
++    BOOST_CHECK_EQUAL(records[0]["challenge"].get_str(), std::string{ARK0_CHALLENGE});
++    BOOST_CHECK(IsArk0SignetChallenge(Hex(records[0]["challenge"])));
++    BOOST_CHECK_EQUAL(records[1]["challenge"].get_str(), "51");
++    for (const UniValue& test : records.getValues()) {
++        BOOST_TEST_MESSAGE(test["name"].get_str());
++        const uint256 network{SignetKeysNetwork(Hex(test["challenge"]))};
++        BOOST_CHECK_EQUAL(HexStr(network), test["network"].get_str());
++        const SignetKeyRecord record{.network = network, .effective_height = test["effective_height"].getInt<uint32_t>(), .current = KeysP(), .next = KeysN()};
++        const CScript record_script{SignetKeyRecordScript(record)};
++        BOOST_CHECK_EQUAL(HexStr(record_script), test["script"].get_str());
++        BOOST_CHECK_EQUAL(record_script.size(), SIGNET_KEYRECORD_SCRIPT_SIZE);
++        const auto parsed{ParseSignetKeyRecord(record_script, network)};
++        BOOST_REQUIRE(parsed);
++        BOOST_CHECK(*parsed == record);
++    }
++    BOOST_CHECK(records[0]["network"].get_str() != records[1]["network"].get_str());
++    BOOST_CHECK(!ParseSignetKeyRecord(Raw(Hex(records[0]["script"])), SignetKeysNetwork(Hex(records[1]["challenge"]))));
++    BOOST_CHECK(!ParseSignetKeyRecord(Raw(Hex(records[1]["script"])), SignetKeysNetwork(Hex(records[0]["challenge"]))));
++
++    // PQA1 for a fixed outpoint (the txid in serialization order, the index little-endian), and PQN1 for N.
++    const CScript ref_script{SignetKeyRefScript(RefOutpoint())};
++    BOOST_CHECK_EQUAL(HexStr(ref_script), vectors["reference"]["script"].get_str());
++    BOOST_CHECK_EQUAL(ref_script.size(), SIGNET_KEYREF_SCRIPT_SIZE);
++    const CScript next_script{SignetKeyNextScript(KeysN())};
++    BOOST_CHECK_EQUAL(HexStr(next_script), vectors["next"]["script"].get_str());
++    BOOST_CHECK_EQUAL(next_script.size(), SIGNET_KEYNEXT_SCRIPT_SIZE);
++}
++
++// The reference to the key anchor: one PQA1 output, at c - 2 where c >= 2 is the witness commitment's
++// index, amount 0, 43 bytes; no other output starts with its prefix. Only bytes at fixed offsets count.
++BOOST_AUTO_TEST_CASE(ref_form)
++{
++    const COutPoint anchor{RefOutpoint()};
++    const CBlock block{MakeBlock(anchor)};
++    // The payout, PQA1, the SLH output and the commitment: c = 3.
++    BOOST_REQUIRE_EQUAL(GetWitnessCommitmentIndex(block), 3);
++    BOOST_CHECK(SignetKeyRef(block) == anchor);
++    // After PQN1 in an intent block; as the first output (c = 2); whatever the outpoint.
++    BOOST_CHECK(SignetKeyRef(MakeBlock(anchor, KeysN(), INTENT)) == anchor);
++    BOOST_CHECK(SignetKeyRef(WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout.erase(tx.vout.begin()); })) == anchor);
++    BOOST_CHECK(SignetKeyRef(MakeBlock(ANCHOR0)) == ANCHOR0);
++    BOOST_CHECK(SignetKeyRef(MakeBlock(COutPoint{})) == COutPoint{});
++
++    const auto rejects{[](const std::string& name, const CBlock& variant) {
++        BOOST_CHECK_MESSAGE(!SignetKeyRef(variant), name);
++    }};
++    const std::vector<unsigned char> valid{Bytes(SignetKeyRefScript(anchor))};
++    const auto with_ref{[&](const std::vector<unsigned char>& bytes) {
++        return WithCoinbase(block, [&](CMutableTransaction& tx) { tx.vout.at(1).scriptPubKey = Raw(bytes); });
++    }};
++    const auto changed{[&](size_t pos, unsigned char value) {
++        auto bytes{valid};
++        bytes.at(pos) = value;
++        return bytes;
++    }};
++
++    // Missing, or not at c - 2.
++    rejects("missing", WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout.erase(tx.vout.begin() + 1); }));
++    rejects("at c - 1", WithCoinbase(block, [](CMutableTransaction& tx) { std::swap(tx.vout[1], tx.vout[2]); }));
++    rejects("at c - 3", WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout.insert(tx.vout.begin() + 2, CTxOut{0, CScript() << OP_RETURN}); }));
++    rejects("after the commitment", WithCoinbase(block, [](CMutableTransaction& tx) {
++        const CTxOut ref{tx.vout[1]};
++        tx.vout.erase(tx.vout.begin() + 1);
++        tx.vout.push_back(ref);
++    }));
++    rejects("c = 1", WithCoinbase(block, [](CMutableTransaction& tx) {
++        tx.vout.erase(tx.vout.begin() + 2);
++        tx.vout.erase(tx.vout.begin());
++    }));
++    rejects("c = 0", WithCoinbase(block, [](CMutableTransaction& tx) {
++        const CTxOut commitment{tx.vout.back()};
++        tx.vout.pop_back();
++        tx.vout.insert(tx.vout.begin(), commitment);
++    }));
++    rejects("no witness commitment", WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout.pop_back(); }));
++    rejects("no transaction", CBlock{});
++    // The encoding.
++    rejects("42 bytes", with_ref(std::vector<unsigned char>(valid.begin(), valid.end() - 1)));
++    rejects("44 bytes", with_ref(Concat(valid, {0x00})));
++    rejects("a push of 40 bytes", with_ref(Bytes(CScript() << OP_RETURN << std::vector<unsigned char>(valid.begin() + 2, valid.end() - 1))));
++    rejects("a push of 42 bytes", with_ref(Bytes(CScript() << OP_RETURN << Concat(std::vector<unsigned char>(valid.begin() + 2, valid.end()), {0x00}))));
++    rejects("OP_PUSHDATA1", with_ref(Concat({OP_RETURN, OP_PUSHDATA1, 0x29}, std::vector<unsigned char>(valid.begin() + 2, valid.end()))));
++    rejects("no OP_RETURN", with_ref(changed(0, OP_NOP)));
++    rejects("header PQA2", with_ref(changed(5, '2')));
++    rejects("header PQB1", with_ref(changed(4, 'B')));
++    rejects("version 0", with_ref(changed(6, 0x00)));
++    rejects("version 2", with_ref(changed(6, 0x02)));
++    rejects("amount 1", WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout[1].nValue = 1; }));
++    rejects("amount -1", WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout[1].nValue = -1; }));
++    // No other output starts with the six bytes of the prefix, whatever follows.
++    rejects("two PQA1", WithCoinbase(block, [&](CMutableTransaction& tx) { tx.vout.insert(tx.vout.begin(), CTxOut{0, SignetKeyRefScript(anchor)}); }));
++    rejects("another output with the prefix", WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout[0].scriptPubKey = Raw({0x6a, 0x29, 0x50, 0x51, 0x41, 0x31}); }));
++    rejects("the prefix with another version", WithCoinbase(block, [&](CMutableTransaction& tx) { tx.vout[0].scriptPubKey = Raw(changed(6, 0x07)); }));
++    rejects("the prefix after the commitment", WithCoinbase(block, [&](CMutableTransaction& tx) { tx.vout.emplace_back(0, SignetKeyRefScript(anchor)); }));
++    // Five bytes of it elsewhere are allowed.
++    BOOST_CHECK(SignetKeyRef(WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout[0].scriptPubKey = Raw({0x6a, 0x29, 0x50, 0x51, 0x41}); })) == anchor);
++}
++
++// Rule L-1N, its form: a block that sets the intent bit has exactly one PQN1, at c - 3 where c >= 3; a
++// block that does not has none; no other output starts with its prefix.
++BOOST_AUTO_TEST_CASE(pqn1_form)
++{
++    const COutPoint anchor{RefOutpoint()};
++    const CBlock block{MakeBlock(anchor, KeysN(), INTENT)};
++    // The payout, PQN1, PQA1, the SLH output and the commitment: c = 4.
++    BOOST_REQUIRE_EQUAL(GetWitnessCommitmentIndex(block), 4);
++    BOOST_CHECK(SignetKeyIntentBit(block.nVersion));
++    BOOST_CHECK(SignetKeyNext(block) == KeysN());
++    BOOST_CHECK(CheckSignetKeyNextForm(block));
++    // As the first output (c = 3).
++    const CBlock first{WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout.erase(tx.vout.begin()); })};
++    BOOST_CHECK(SignetKeyNext(first) == KeysN());
++    BOOST_CHECK(CheckSignetKeyNextForm(first));
++    // Neither the intent bit nor PQN1; the landing bit alone, which needs no PQN1.
++    const CBlock plain{MakeBlock(anchor)};
++    BOOST_CHECK(CheckSignetKeyNextForm(plain));
++    BOOST_CHECK(!SignetKeyNext(plain));
++    BOOST_CHECK(CheckSignetKeyNextForm(MakeBlock(anchor, std::nullopt, LAND)));
++    // SignetKeyNext does not look at the bit: PQN1 without it is read, and refused by the form.
++    const CBlock unannounced{MakeBlock(anchor, KeysN())};
++    BOOST_CHECK(SignetKeyNext(unannounced) == KeysN());
++
++    const auto rejects{[](const std::string& name, const CBlock& variant) {
++        BOOST_CHECK_MESSAGE(!CheckSignetKeyNextForm(variant), name);
++    }};
++    const std::vector<unsigned char> valid{Bytes(SignetKeyNextScript(KeysN()))};
++    const auto with_next{[&](const std::vector<unsigned char>& bytes) {
++        return WithCoinbase(block, [&](CMutableTransaction& tx) { tx.vout.at(1).scriptPubKey = Raw(bytes); });
++    }};
++    const auto changed{[&](size_t pos, unsigned char value) {
++        auto bytes{valid};
++        bytes.at(pos) = value;
++        return bytes;
++    }};
++    // Offsets in PQN1: the prefix (8 bytes), the version, the key set; its SLH-DSA entry.
++    constexpr size_t AT_VERSION{SIGNET_KEYNEXT_PREFIX.size()};
++    constexpr size_t AT_SET{AT_VERSION + 1};
++    constexpr size_t AT_SLH_ENTRY{AT_SET + 1 + 3 + MLDSA44_PUBKEY_SIZE};
++    BOOST_REQUIRE(ParseSignetKeySet(std::span{valid}.subspan(AT_SET)) == KeysN());
++
++    // The bit and the output go together.
++    rejects("PQN1 without the intent bit", unannounced);
++    rejects("PQN1 with the landing bit", MakeBlock(anchor, KeysN(), LAND));
++    CBlock intent_only{plain};
++    intent_only.nVersion = INTENT;
++    rejects("the intent bit without PQN1", intent_only);
++    // Not at c - 3.
++    rejects("at c - 2", WithCoinbase(block, [](CMutableTransaction& tx) { std::swap(tx.vout[1], tx.vout[2]); }));
++    rejects("at c - 4", WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout.insert(tx.vout.begin() + 2, CTxOut{0, CScript() << OP_RETURN}); }));
++    rejects("c = 2", WithCoinbase(block, [](CMutableTransaction& tx) {
++        tx.vout.erase(tx.vout.begin() + 3);
++        tx.vout.erase(tx.vout.begin());
++    }));
++    rejects("no witness commitment", WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout.pop_back(); }));
++    rejects("no transaction", CBlock{});
++    // The length, the header, the version.
++    rejects("1359 bytes", with_next(std::vector<unsigned char>(valid.begin(), valid.end() - 1)));
++    rejects("1361 bytes", with_next(Concat(valid, {0x00})));
++    rejects("push length 1355", with_next(changed(2, 0x4b)));
++    rejects("OP_PUSHDATA4", with_next(Concat({OP_RETURN, OP_PUSHDATA4, 0x4c, 0x05, 0x00, 0x00}, std::vector<unsigned char>(valid.begin() + 4, valid.end()))));
++    rejects("header PQN2", with_next(changed(7, '2')));
++    rejects("header PQA1", with_next(changed(6, 'A')));
++    rejects("version 0", with_next(changed(AT_VERSION, 0x00)));
++    rejects("version 2", with_next(changed(AT_VERSION, 0x02)));
++    // The layout of the key set.
++    rejects("one algorithm", with_next(changed(AT_SET, 0x01)));
++    rejects("three algorithms", with_next(changed(AT_SET, 0x03)));
++    rejects("ML-DSA-44 entry of algorithm 2", with_next(changed(AT_SET + 1, SIGNET_KEYS_ALG_SLHDSA128S)));
++    rejects("ML-DSA-44 entry k = 2", with_next(changed(AT_SET + 2, 0x02)));
++    rejects("ML-DSA-44 entry n = 2", with_next(changed(AT_SET + 3, 0x02)));
++    rejects("SLH-DSA entry of algorithm 3", with_next(changed(AT_SLH_ENTRY, 0x03)));
++    rejects("SLH-DSA entry k = 2", with_next(changed(AT_SLH_ENTRY + 1, 0x02)));
++    rejects("SLH-DSA entry n = 0", with_next(changed(AT_SLH_ENTRY + 2, 0x00)));
++    const std::vector<unsigned char> head(valid.begin(), valid.begin() + AT_SET);
++    rejects("the algorithms swapped", with_next(Concat(head, SwappedSet(KeysN()))));
++    rejects("an ML-DSA-44 key of 1311 bytes", with_next(Concat(head, ShiftedSet(KeysN(), false))));
++    rejects("an ML-DSA-44 key of 1313 bytes", with_next(Concat(head, ShiftedSet(KeysN(), true))));
++    rejects("amount 1", WithCoinbase(block, [](CMutableTransaction& tx) { tx.vout[1].nValue = 1; }));
++    // No other output starts with the eight bytes of the prefix, whatever follows, with or without the bit.
++    const std::vector<unsigned char> prefix(SIGNET_KEYNEXT_PREFIX.begin(), SIGNET_KEYNEXT_PREFIX.end());
++    rejects("two PQN1", WithCoinbase(block, [](CMutableTransaction& tx) {
++        const CTxOut next{tx.vout[1]};
++        tx.vout.insert(tx.vout.begin(), next);
++    }));
++    rejects("another output with the prefix", WithCoinbase(block, [&](CMutableTransaction& tx) { tx.vout[0].scriptPubKey = Raw(prefix); }));
++    rejects("another output with the prefix, no intent bit", WithCoinbase(plain, [&](CMutableTransaction& tx) { tx.vout[0].scriptPubKey = Raw(prefix); }));
++    rejects("the prefix after the commitment", WithCoinbase(block, [&](CMutableTransaction& tx) { tx.vout.emplace_back(0, Raw(Concat(prefix, {0x07}))); }));
++    // Seven bytes of it elsewhere are allowed.
++    const std::vector<unsigned char> seven(prefix.begin(), prefix.end() - 1);
++    BOOST_CHECK(CheckSignetKeyNextForm(WithCoinbase(block, [&](CMutableTransaction& tx) { tx.vout[0].scriptPubKey = Raw(seven); })));
++    BOOST_CHECK(CheckSignetKeyNextForm(WithCoinbase(plain, [&](CMutableTransaction& tx) { tx.vout[0].scriptPubKey = Raw(seven); })));
++}
++
++// The record: exactly 2747 bytes, OP_PUSHDATA2 2743, "PQR1", version 1, the network, E, P and N in the
++// one layout, OP_RETURN; for the network asked for.
++BOOST_AUTO_TEST_CASE(record_form)
++{
++    const uint256 network{SignetKeysNetwork(std::vector<unsigned char>{0x51})};
++    const SignetKeyRecord record{.network = network, .effective_height = 80000, .current = KeysP(), .next = KeysN()};
++    const std::vector<unsigned char> valid{Bytes(SignetKeyRecordScript(record))};
++    BOOST_CHECK_EQUAL(HexStr(valid), Vectors()["records"][1]["script"].get_str());
++    BOOST_CHECK(ParseSignetKeyRecord(Raw(valid), network) == record);
++    // E is any 32-bit value, read as unsigned; N == P is a record too (a cancellation).
++    for (const uint32_t effective_height : {uint32_t{0}, uint32_t{0x7fffffff}, uint32_t{0x80000000}, uint32_t{0xffffffff}}) {
++        SignetKeyRecord other{record};
++        other.effective_height = effective_height;
++        BOOST_CHECK(ParseSignetKeyRecord(SignetKeyRecordScript(other), network) == other);
++    }
++    SignetKeyRecord cancel{record};
++    cancel.next = cancel.current;
++    BOOST_CHECK(ParseSignetKeyRecord(SignetKeyRecordScript(cancel), network) == cancel);
++
++    const auto parses{[&](const std::vector<unsigned char>& bytes) { return ParseSignetKeyRecord(Raw(bytes), network).has_value(); }};
++    const auto changed{[&](size_t pos, unsigned char value) {
++        auto bytes{valid};
++        bytes.at(pos) = value;
++        return bytes;
++    }};
++    const auto with_set{[&](size_t at, const std::vector<unsigned char>& set) {
++        BOOST_REQUIRE_EQUAL(set.size(), SIGNET_KEY_SET_SIZE);
++        auto bytes{valid};
++        std::copy(set.begin(), set.end(), bytes.begin() + at);
++        return bytes;
++    }};
++    // Offsets: OP_PUSHDATA2 and the length, the header, the version, the network, E, P, N and OP_RETURN.
++    constexpr size_t AT_HEADER{3}, AT_VERSION{7}, AT_NETWORK{8}, AT_P{44}, AT_N{AT_P + SIGNET_KEY_SET_SIZE}, AT_LAST{SIGNET_KEYRECORD_SCRIPT_SIZE - 1};
++    static_assert(AT_N + SIGNET_KEY_SET_SIZE == AT_LAST);
++    BOOST_REQUIRE(std::equal(SIGNET_KEYRECORD_HEADER.begin(), SIGNET_KEYRECORD_HEADER.end(), valid.begin() + AT_HEADER));
++    BOOST_REQUIRE(std::equal(network.begin(), network.end(), valid.begin() + AT_NETWORK));
++    const std::vector<unsigned char> length{OP_PUSHDATA2, 0xb7, 0x0a};
++    BOOST_REQUIRE(std::equal(length.begin(), length.end(), valid.begin()));
++
++    // L other than 2743: the length bytes alone, or a payload one byte shorter or longer with its own length.
++    BOOST_CHECK(!parses(changed(1, 0xb6)));
++    BOOST_CHECK(!parses(changed(1, 0xb8)));
++    BOOST_CHECK(!parses(changed(2, 0x0b)));
++    {
++        auto shorter{valid};
++        shorter.erase(shorter.begin() + AT_LAST - 1);
++        shorter[1] = 0xb6;
++        BOOST_CHECK(!parses(shorter));
++        auto longer{valid};
++        longer.insert(longer.begin() + AT_LAST, 0x00);
++        longer[1] = 0xb8;
++        BOOST_CHECK(!parses(longer));
++    }
++    // The first and the last byte.
++    BOOST_CHECK(!parses(changed(0, OP_PUSHDATA1)));
++    BOOST_CHECK(!parses(changed(0, OP_PUSHDATA4)));
++    BOOST_CHECK(!parses(changed(0, OP_RETURN)));
++    BOOST_CHECK(!parses(changed(AT_LAST, OP_0)));
++    BOOST_CHECK(!parses(changed(AT_LAST, OP_VERIFY)));
++    // The header and the version.
++    BOOST_CHECK(!parses(changed(AT_HEADER + 3, '2')));
++    BOOST_CHECK(!parses(changed(AT_HEADER + 2, 'N')));
++    BOOST_CHECK(!parses(changed(AT_VERSION, 0x00)));
++    BOOST_CHECK(!parses(changed(AT_VERSION, 0x02)));
++    // The network field of another network, or one bit of it changed.
++    BOOST_CHECK(!ParseSignetKeyRecord(Raw(valid), Ark0Network()));
++    BOOST_CHECK(!parses(changed(AT_NETWORK + 31, valid[AT_NETWORK + 31] ^ 1)));
++    // The layout of P and of N: the count of algorithms, their order, k and n, the lengths of the keys.
++    for (const size_t at : {AT_P, AT_N}) {
++        const size_t slh{at + 1 + 3 + MLDSA44_PUBKEY_SIZE};
++        BOOST_CHECK(!parses(changed(at, 0x01)));
++        BOOST_CHECK(!parses(changed(at, 0x03)));
++        BOOST_CHECK(!parses(changed(at + 1, SIGNET_KEYS_ALG_SLHDSA128S)));
++        BOOST_CHECK(!parses(changed(at + 2, 0x02)));
++        BOOST_CHECK(!parses(changed(at + 3, 0x02)));
++        BOOST_CHECK(!parses(changed(at + 3, 0x00)));
++        BOOST_CHECK(!parses(changed(slh, SIGNET_KEYS_ALG_MLDSA44)));
++        BOOST_CHECK(!parses(changed(slh + 1, 0x02)));
++        BOOST_CHECK(!parses(changed(slh + 2, 0x02)));
++        BOOST_CHECK(!parses(with_set(at, SwappedSet(KeysP()))));
++        BOOST_CHECK(!parses(with_set(at, ShiftedSet(KeysP(), false))));
++        BOOST_CHECK(!parses(with_set(at, ShiftedSet(KeysP(), true))));
++        // A byte of a key is the key's: the record parses, with that key.
++        BOOST_CHECK(parses(changed(at + 4, valid[at + 4] ^ 1)));
++        BOOST_CHECK(parses(changed(slh + 3, valid[slh + 3] ^ 1)));
++    }
++    // A trailing byte, after OP_RETURN.
++    BOOST_CHECK(!parses(Concat(valid, {0x00})));
++    BOOST_CHECK(!parses(Concat(valid, {OP_RETURN})));
++    // Nothing else is one.
++    BOOST_CHECK(!parses({}));
++    BOOST_CHECK(!parses({OP_RETURN}));
++    BOOST_CHECK(!parses(Bytes(SignetKeyNextScript(KeysN()))));
++}
++
++// The record stays in the UTXO set and nothing can spend it: its first push exceeds MAX_SCRIPT_ELEMENT_SIZE.
++BOOST_AUTO_TEST_CASE(record_unspendable)
++{
++    for (const UniValue& test : Vectors()["records"].getValues()) {
++        BOOST_TEST_MESSAGE(test["name"].get_str());
++        const CScript record{Raw(Hex(test["script"]))};
++        BOOST_CHECK_EQUAL(record.size(), SIGNET_KEYRECORD_SCRIPT_SIZE);
++        BOOST_CHECK_LE(record.size(), static_cast<size_t>(MAX_SCRIPT_SIZE));
++        BOOST_CHECK(!record.IsUnspendable());
++        // A cache keeps the coin, which AddCoin would drop for an unspendable script.
++        CCoinsView empty;
++        CCoinsViewCache view{&empty};
++        const COutPoint outpoint{Txid{"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"}, 1};
++        view.AddCoin(outpoint, Coin{CTxOut{0, record}, RULES_HEIGHT, false}, /*possible_overwrite=*/false);
++        BOOST_CHECK(view.HaveCoin(outpoint));
++        // Not a P2SH, witness or P2MR output template.
++        int witness_version{-1};
++        std::vector<unsigned char> program;
++        BOOST_CHECK(!record.IsWitnessProgram(witness_version, program));
++        BOOST_CHECK(!record.IsPayToScriptHash());
++        // Whatever the scriptSig, under either set of flags, the script fails at its first push.
++        for (const CScript& script_sig : {CScript{}, CScript() << OP_1, CScript() << OP_0 << OP_0,
++                                          CScript() << std::vector<unsigned char>(MAX_SCRIPT_ELEMENT_SIZE, 0x01)}) {
++            for (const script_verify_flags flags : {SCRIPT_VERIFY_NONE, STANDARD_SCRIPT_VERIFY_FLAGS}) {
++                ScriptError error{SCRIPT_ERR_OK};
++                BOOST_CHECK(!VerifyScript(script_sig, record, nullptr, flags, BaseSignatureChecker{}, &error));
++                BOOST_CHECK_MESSAGE(error == SCRIPT_ERR_PUSH_SIZE, ScriptErrorString(error));
++            }
++        }
++        for (const Stack& initial : {Stack{}, Stack{std::vector<unsigned char>{0x01}}}) {
++            Stack stack(initial);
++            ScriptError error{SCRIPT_ERR_OK};
++            BOOST_CHECK(!EvalScript(stack, record, SCRIPT_VERIFY_NONE, BaseSignatureChecker{}, SigVersion::BASE, &error));
++            BOOST_CHECK_MESSAGE(error == SCRIPT_ERR_PUSH_SIZE, ScriptErrorString(error));
++        }
++    }
++}
++
++// InForce: the keys a block is checked against, from the anchor its reference resolves to, the record
++// there and the landing bit of the block at E on its branch.
++BOOST_AUTO_TEST_CASE(in_force)
++{
++    const auto params{KeysParams()};
++    const Consensus::Params& consensus{params->GetConsensus()};
++    const SignetKeySet& initial{KeysP()};
++    BOOST_REQUIRE(InitialSignetKeySet(consensus) == initial);
++    // A change from Q, the set in force where it was made, to N, landing at E.
++    const SignetKeySet q{Tweaked(KeysP())};
++    const int E{RULES_HEIGHT + 50};
++    const SignetKeyRecord record{.network = SignetKeysNetwork(consensus.signet_challenge), .effective_height = static_cast<uint32_t>(E), .current = q, .next = KeysN()};
++    const COutPoint anchor1{Txid{"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"}, 0};
++    const SignetKeyAnchorState a0{.anchor = ANCHOR0, .value = ANCHOR_VALUE, .height = CHECKSLH_HEIGHT, .record = std::nullopt};
++    const SignetKeyAnchorState changed{.anchor = anchor1, .value = ANCHOR_VALUE, .height = E - MIN_DELAY, .record = record};
++
++    // Two branches of one tree from E - 2: on one the block at E - 1 sets the intent bit and the block at E
++    // the landing bit, on the other the block at E does not (the change lapses).
++    HeaderTree tree;
++    CBlockIndex* fork_point{tree.Extend(nullptr, E - 2)};
++    const CBlockIndex* landed{tree.Extend(fork_point, E + 20, {{E - 1, INTENT}, {E, LAND}})};
++    const CBlockIndex* lapsed{tree.Extend(fork_point, E + 20, {{E - 1, INTENT}})};
++    const auto parent{[](const CBlockIndex* tip, int height) { return tip->GetAncestor(height - 1); }};
++
++    // The initial key anchor stands for the initial set, whatever the height and the bits.
++    for (const int h : {RULES_HEIGHT, E - 1, E, E + 1, E + 20}) {
++        for (const int32_t version : {VERSION, INTENT, LAND}) {
++            BOOST_CHECK(SignetKeysInForce(a0, h, version, parent(landed, h), consensus) == initial);
++        }
++    }
++    // Below E and at E - 1: Q, whatever the bits.
++    for (const int h : {E - MIN_DELAY + 1, E - 2, E - 1}) {
++        for (const int32_t version : {VERSION, INTENT, LAND}) {
++            BOOST_CHECK_MESSAGE(SignetKeysInForce(changed, h, version, parent(landed, h), consensus) == q, "height " << h);
++            BOOST_CHECK(!SignetKeysLanded(record, h, version, parent(landed, h)));
++        }
++    }
++    // At E: N with the landing bit, Q without it.
++    BOOST_CHECK(SignetKeysInForce(changed, E, LAND, parent(landed, E), consensus) == KeysN());
++    BOOST_CHECK(SignetKeysInForce(changed, E, LAND | INTENT, parent(landed, E), consensus) == KeysN());
++    BOOST_CHECK(SignetKeysInForce(changed, E, VERSION, parent(landed, E), consensus) == q);
++    BOOST_CHECK(SignetKeysInForce(changed, E, INTENT, parent(landed, E), consensus) == q);
++    BOOST_CHECK(SignetKeysLanded(record, E, LAND, parent(landed, E)));
++    BOOST_CHECK(!SignetKeysLanded(record, E, VERSION, parent(landed, E)));
++    // Above E: the landing bit of the block at E on the parent's branch, not the block's own bits.
++    for (const int h : {E + 1, E + 2, E + 20}) {
++        for (const int32_t version : {VERSION, INTENT, LAND}) {
++            BOOST_CHECK_MESSAGE(SignetKeysInForce(changed, h, version, parent(landed, h), consensus) == KeysN(), "height " << h);
++            BOOST_CHECK_MESSAGE(SignetKeysInForce(changed, h, version, parent(lapsed, h), consensus) == q, "height " << h);
++        }
++    }
++    // A record with N == P lands nothing, at E with the landing bit or above it.
++    SignetKeyRecord cancel{record};
++    cancel.next = cancel.current;
++    SignetKeyAnchorState cancelled{changed};
++    cancelled.record = cancel;
++    for (const int h : {E - 1, E, E + 1, E + 20}) {
++        for (const int32_t version : {VERSION, INTENT, LAND}) {
++            BOOST_CHECK(SignetKeysInForce(cancelled, h, version, parent(landed, h), consensus) == q);
++            BOOST_CHECK(!SignetKeysLanded(cancel, h, version, parent(landed, h)));
++        }
++    }
++    // E is unsigned: 2^31 and 2^32 - 1 lie above every height, and nothing is read for them.
++    for (const uint32_t beyond : {uint32_t{0x80000000}, uint32_t{0xffffffff}}) {
++        SignetKeyRecord later{record};
++        later.effective_height = beyond;
++        BOOST_CHECK(!SignetKeysLanded(later, std::numeric_limits<int>::max(), LAND, nullptr));
++        BOOST_CHECK(!SignetKeysLanded(later, 0, LAND, nullptr));
++    }
++}
++
++// KeysFor, steps 1 to 3: where the keys of a block come from, by the headers of its branch alone; with
++// and without the cache.
++BOOST_AUTO_TEST_CASE(keys_for)
++{
++    using Kind = SignetKeysSource::Kind;
++    constexpr int H{RULES_HEIGHT};
++    HeaderTree tree;
++    // Below the rules height the bits mean nothing: an intent bit at H - 2 and a landing bit at H - 1.
++    CBlockIndex* base{tree.Extend(nullptr, H + 9, {{H - 2, INTENT}, {H - 1, LAND}})};
++    // A: a change lands at H + 11 (intent at H + 10). B: it lapses (no landing bit). C: a landing bit whose
++    // parent lacks the intent bit.
++    CBlockIndex* a{tree.Extend(base, H + 15, {{H + 10, INTENT}, {H + 11, LAND}})};
++    CBlockIndex* b{tree.Extend(base, H + 15, {{H + 10, INTENT}})};
++    CBlockIndex* c{tree.Extend(base, H + 15, {{H + 11, LAND}})};
++    // From A at H + 12: D, a second change lands at H + 14; E2, it lapses, and a landing bit at H + 15
++    // follows a block without the intent bit.
++    CBlockIndex* d{tree.Extend(a->GetAncestor(H + 12), H + 15, {{H + 13, INTENT}, {H + 14, LAND}})};
++    CBlockIndex* e2{tree.Extend(a->GetAncestor(H + 12), H + 15, {{H + 13, INTENT}, {H + 15, LAND}})};
++    // F, another chain: a landing bit at H whose parent, with the intent bit, is below the rules height.
++    CBlockIndex* f{tree.Extend(nullptr, H + 3, {{H - 1, INTENT}, {H, LAND}})};
++    const auto at{[](const CBlockIndex* tip, int height) { return tip->GetAncestor(height); }};
++
++    struct Expected {
++        const CBlockIndex* block;
++        Kind kind;
++        const CBlockIndex* intent;
++    };
++    const std::vector<Expected> expected{
++        {at(base, H - 2), Kind::INITIAL, nullptr},
++        {at(base, H - 1), Kind::INITIAL, nullptr},
++        {at(base, H), Kind::INITIAL, nullptr},
++        {base, Kind::INITIAL, nullptr},
++        // The intent block itself is still under the old keys; its child, the landing block, under its N.
++        {at(a, H + 10), Kind::INITIAL, nullptr},
++        {at(a, H + 11), Kind::ANNOUNCED, at(a, H + 10)},
++        {at(a, H + 12), Kind::ANNOUNCED, at(a, H + 10)},
++        {a, Kind::ANNOUNCED, at(a, H + 10)},
++        {at(b, H + 11), Kind::INITIAL, nullptr},
++        {b, Kind::INITIAL, nullptr},
++        {at(c, H + 11), Kind::INVALID, nullptr},
++        {c, Kind::INVALID, nullptr},
++        {at(d, H + 13), Kind::ANNOUNCED, at(a, H + 10)},
++        {at(d, H + 14), Kind::ANNOUNCED, at(d, H + 13)},
++        {d, Kind::ANNOUNCED, at(d, H + 13)},
++        {at(e2, H + 14), Kind::ANNOUNCED, at(a, H + 10)},
++        {e2, Kind::INVALID, nullptr},
++        {at(f, H - 1), Kind::INITIAL, nullptr},
++        {at(f, H), Kind::INVALID, nullptr},
++        {f, Kind::INVALID, nullptr},
++    };
++    // Tips first, then from the bottom up, each with a cache of its own: every answer is the one without it.
++    for (const bool tips_first : {true, false}) {
++        SignetLandingCache cache;
++        for (size_t i{0}; i < expected.size(); ++i) {
++            const Expected& test{expected[tips_first ? expected.size() - 1 - i : i]};
++            const SignetKeysSource plain{GetSignetKeysSource(*test.block, H)};
++            BOOST_CHECK_MESSAGE(plain.kind == test.kind, "height " << test.block->nHeight << ", case " << i);
++            BOOST_CHECK_MESSAGE(plain.intent == test.intent, "height " << test.block->nHeight << ", case " << i);
++            const SignetKeysSource cached{GetSignetKeysSource(*test.block, H, &cache)};
++            BOOST_CHECK(cached.kind == plain.kind);
++            BOOST_CHECK(cached.intent == plain.intent);
++            // Asked again, the answer comes from the cache.
++            const SignetKeysSource again{GetSignetKeysSource(*test.block, H, &cache)};
++            BOOST_CHECK(again.kind == plain.kind && again.intent == plain.intent);
++        }
++        // The cache holds the nearest landing block of each block looked up, or nullptr for none.
++        BOOST_CHECK(cache.at(a) == at(a, H + 11));
++        BOOST_CHECK(cache.at(b) == nullptr);
++        BOOST_CHECK(cache.at(d) == at(d, H + 14));
++    }
++    // Two branches of one tree, at the same height, each get their own answer.
++    BOOST_CHECK(GetSignetKeysSource(*a, H).kind == Kind::ANNOUNCED);
++    BOOST_CHECK(GetSignetKeysSource(*b, H).kind == Kind::INITIAL);
++    BOOST_CHECK(GetSignetKeysSource(*c, H).kind == Kind::INVALID);
++    BOOST_CHECK(GetSignetKeysSource(*d, H).intent != GetSignetKeysSource(*e2->GetAncestor(H + 14), H).intent);
++
++    // On a legal chain the keys from the headers (and the sets the intent blocks announce) are those InForce
++    // gives from the records: four changes, made at c and landing at E; the first lands, the second lapses
++    // after its intent block, the third lapses without one, the fourth lands.
++    const auto params{KeysParams()};
++    const Consensus::Params& consensus{params->GetConsensus()};
++    const uint256 network{SignetKeysNetwork(consensus.signet_challenge)};
++    struct Change {
++        int c;
++        int e;
++        SignetKeySet next;
++        bool intent;
++        bool land;
++    };
++    const std::vector<Change> changes{
++        {H + 5, H + 15, Tweaked(KeysN(), 1), true, true},
++        {H + 20, H + 30, Tweaked(KeysN(), 2), true, false},
++        {H + 35, H + 45, Tweaked(KeysN(), 3), false, false},
++        {H + 50, H + 60, Tweaked(KeysN(), 4), true, true},
++    };
++    std::map<int, int32_t> versions;
++    for (const Change& change : changes) {
++        BOOST_REQUIRE(change.c + MIN_DELAY <= change.e && change.e <= change.c + MAX_DELAY);
++        if (change.intent) versions[change.e - 1] = INTENT;
++        if (change.land) versions[change.e] = LAND;
++    }
++    HeaderTree legal_tree;
++    const CBlockIndex* tip{legal_tree.Extend(nullptr, H + 70, versions)};
++    std::map<const CBlockIndex*, SignetKeySet> announced;
++    for (const Change& change : changes) {
++        if (change.intent) announced.emplace(tip->GetAncestor(change.e - 1), change.next);
++    }
++    for (int h{H}; h <= H + 70; ++h) {
++        const CBlockIndex* block{tip->GetAncestor(h)};
++        const SignetKeysSource source{GetSignetKeysSource(*block, H)};
++        BOOST_REQUIRE(source.kind != Kind::INVALID);
++        BOOST_REQUIRE(source.kind == Kind::INITIAL || announced.contains(source.intent));
++        const SignetKeySet from_headers{source.kind == Kind::INITIAL ? InitialSignetKeySet(consensus) : announced.at(source.intent)};
++        // The anchor the parent's view has: that of the last change in a block below h, whose P is the set in
++        // force for its own block.
++        SignetKeyAnchorState state{.anchor = ANCHOR0, .value = ANCHOR_VALUE, .height = CHECKSLH_HEIGHT, .record = std::nullopt};
++        for (const Change& change : changes) {
++            if (change.c >= h) break;
++            const CBlockIndex* made{tip->GetAncestor(change.c)};
++            const SignetKeySet current{SignetKeysInForce(state, change.c, made->nVersion, made->pprev, consensus)};
++            state = SignetKeyAnchorState{
++                .anchor = COutPoint{Txid::FromUint256(uint256{static_cast<uint8_t>(change.c)}), 0},
++                .value = ANCHOR_VALUE,
++                .height = change.c,
++                .record = SignetKeyRecord{.network = network, .effective_height = static_cast<uint32_t>(change.e), .current = current, .next = change.next},
++            };
++        }
++        BOOST_CHECK_MESSAGE(SignetKeysInForce(state, h, block->nVersion, block->pprev, consensus) == from_headers, "height " << h);
++    }
++}
++
++// The anchor a reference names comes from the view given, never from the active chain state (as in
++// p2mr_tripwire_tests.cpp): the same references resolve differently in views that hold different states.
++BOOST_AUTO_TEST_CASE(state_from_view)
++{
++    const auto params{KeysParams()};
++    const Consensus::Params& consensus{params->GetConsensus()};
++    const CScript anchor_script{SignetKeyAnchorScript(ColdKey())};
++    const uint256 network{SignetKeysNetwork(consensus.signet_challenge)};
++    // A key change in the block at c spends A0 and creates a new anchor and its record.
++    const int c{RULES_HEIGHT + 10};
++    const COutPoint anchor1{Txid{"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"}, 0};
++    const COutPoint record1{anchor1.hash, 1};
++    const SignetKeyRecord record{.network = network, .effective_height = static_cast<uint32_t>(c + MIN_DELAY), .current = KeysP(), .next = KeysN()};
++    const auto anchor_coin{[&](int height) { return Coin{CTxOut{ANCHOR_VALUE, anchor_script}, height, false}; }};
++    const auto record_coin{[](const CScript& script, int height) { return Coin{CTxOut{0, script}, height, false}; }};
++
++    CCoinsView empty;
++    // The view before the change: A0 unspent.
++    CCoinsViewCache before{&empty};
++    before.AddCoin(ANCHOR0, anchor_coin(CHECKSLH_HEIGHT), false);
++    // On top of it, the view after the change: A0 spent, the new anchor and its record.
++    CCoinsViewCache after{&before};
++    BOOST_REQUIRE(after.SpendCoin(ANCHOR0));
++    after.AddCoin(anchor1, anchor_coin(c), false);
++    after.AddCoin(record1, record_coin(SignetKeyRecordScript(record), c), false);
++    // And a view with the new anchor but without its record.
++    CCoinsViewCache no_record{&before};
++    BOOST_REQUIRE(no_record.SpendCoin(ANCHOR0));
++    no_record.AddCoin(anchor1, anchor_coin(c), false);
++
++    const auto initial{GetSignetKeyAnchorState(before, ANCHOR0, consensus)};
++    BOOST_REQUIRE(initial);
++    BOOST_CHECK(initial->anchor == ANCHOR0);
++    BOOST_CHECK_EQUAL(initial->value, ANCHOR_VALUE);
++    BOOST_CHECK_EQUAL(initial->height, CHECKSLH_HEIGHT);
++    BOOST_CHECK(!initial->record);
++    const auto changed{GetSignetKeyAnchorState(after, anchor1, consensus)};
++    BOOST_REQUIRE(changed);
++    BOOST_CHECK(changed->anchor == anchor1);
++    BOOST_CHECK_EQUAL(changed->value, ANCHOR_VALUE);
++    BOOST_CHECK_EQUAL(changed->height, c);
++    BOOST_CHECK(changed->record == record);
++    // Each reference resolves in its own view only.
++    BOOST_CHECK(!GetSignetKeyAnchorState(after, ANCHOR0, consensus));
++    BOOST_CHECK(!GetSignetKeyAnchorState(no_record, ANCHOR0, consensus));
++    BOOST_CHECK(!GetSignetKeyAnchorState(before, anchor1, consensus));
++    BOOST_CHECK(!GetSignetKeyAnchorState(no_record, anchor1, consensus));
++    BOOST_CHECK(!GetSignetKeyAnchorState(after, record1, consensus));
++    // And so do the keys in force: at E with the landing bit, the initial set in one view, N in the other.
++    const int E{c + MIN_DELAY};
++    BOOST_CHECK(SignetKeysInForce(*initial, E, LAND, nullptr, consensus) == KeysP());
++    BOOST_CHECK(SignetKeysInForce(*changed, E, LAND, nullptr, consensus) == KeysN());
++
++    // A0 counts only when created where OP_CHECKSLHDSA128S runs and below the rules height, a record next to
++    // it or not, and only paying to the anchor script.
++    for (const int height : {CHECKSLH_HEIGHT - 1, CHECKSLH_HEIGHT, RULES_HEIGHT - 1, RULES_HEIGHT, RULES_HEIGHT + 1}) {
++        for (const bool with_record : {false, true}) {
++            CCoinsViewCache view{&empty};
++            view.AddCoin(ANCHOR0, anchor_coin(height), false);
++            if (with_record) view.AddCoin(COutPoint{ANCHOR0.hash, 1}, record_coin(SignetKeyRecordScript(record), height), false);
++            BOOST_CHECK_MESSAGE(GetSignetKeyAnchorState(view, ANCHOR0, consensus).has_value() == (height >= CHECKSLH_HEIGHT && height < RULES_HEIGHT),
++                                "A0 at height " << height);
++        }
++    }
++    {
++        CCoinsViewCache view{&empty};
++        view.AddCoin(ANCHOR0, Coin{CTxOut{ANCHOR_VALUE, CScript() << OP_TRUE}, CHECKSLH_HEIGHT, false}, false);
++        BOOST_CHECK(!GetSignetKeyAnchorState(view, ANCHOR0, consensus));
++    }
++    // Any other output to the anchor script counts only from the rules height on, with a record of this
++    // network at output 1 of its transaction.
++    for (const int height : {CHECKSLH_HEIGHT, RULES_HEIGHT - 1, RULES_HEIGHT, RULES_HEIGHT + 1}) {
++        CCoinsViewCache view{&empty};
++        view.AddCoin(anchor1, anchor_coin(height), false);
++        view.AddCoin(record1, record_coin(SignetKeyRecordScript(record), height), false);
++        BOOST_CHECK_MESSAGE(GetSignetKeyAnchorState(view, anchor1, consensus).has_value() == (height >= RULES_HEIGHT), "anchor at height " << height);
++    }
++    SignetKeyRecord other_network{record};
++    other_network.network = Ark0Network();
++    CScript other_version{SignetKeyRecordScript(record)};
++    other_version[7] = 0x02;
++    for (const auto& [name, script] : std::vector<std::pair<std::string, CScript>>{
++             {"a record of another network", SignetKeyRecordScript(other_network)},
++             {"a record of another version", other_version},
++             {"no record but an output to OP_TRUE", CScript() << OP_TRUE},
++         }) {
++        CCoinsViewCache view{&empty};
++        view.AddCoin(anchor1, anchor_coin(c), false);
++        view.AddCoin(record1, record_coin(script, c), false);
++        BOOST_CHECK_MESSAGE(!GetSignetKeyAnchorState(view, anchor1, consensus), name);
++    }
++    {
++        // The record at output 2, not 1; the new anchor paying elsewhere.
++        CCoinsViewCache view{&empty};
++        view.AddCoin(anchor1, anchor_coin(c), false);
++        view.AddCoin(COutPoint{anchor1.hash, 2}, record_coin(SignetKeyRecordScript(record), c), false);
++        BOOST_CHECK(!GetSignetKeyAnchorState(view, anchor1, consensus));
++        CCoinsViewCache elsewhere{&empty};
++        elsewhere.AddCoin(anchor1, Coin{CTxOut{ANCHOR_VALUE, CScript() << OP_TRUE}, c, false}, false);
++        elsewhere.AddCoin(record1, record_coin(SignetKeyRecordScript(record), c), false);
++        BOOST_CHECK(!GetSignetKeyAnchorState(elsewhere, anchor1, consensus));
++    }
++    // Nothing at all.
++    BOOST_CHECK(!GetSignetKeyAnchorState(CCoinsViewCache{&empty}, anchor1, consensus));
++}
++
++// Rules K-1 to K-7: a well-formed key change passes (the cold key's signature, K-9, is left to the script
++// checks), and one counterexample a rule fails with its reject reason.
++BOOST_AUTO_TEST_CASE(rotation_rules)
++{
++    const auto params{KeysParams()};
++    const Consensus::Params& consensus{params->GetConsensus()};
++    const auto cold{ColdKey()};
++    const CScript anchor_script{SignetKeyAnchorScript(cold)};
++    const uint256 network{SignetKeysNetwork(consensus.signet_challenge)};
++    const SignetKeySet& in_force{KeysP()};
++    BOOST_REQUIRE(InitialSignetKeySet(consensus) == in_force);
++    // The block at c, which refers to A0 and is checked against P.
++    const int c{RULES_HEIGHT + 20};
++
++    // The parent's view: A0, an ordinary coin, and two other outputs to the anchor script, created at the
++    // rules height and below it.
++    const COutPoint ordinary{Txid{"b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"}, 0};
++    const COutPoint later{Txid{"a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"}, 0};
++    const COutPoint earlier{Txid{"a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"}, 0};
++    CCoinsView empty;
++    CCoinsViewCache view{&empty};
++    view.AddCoin(ANCHOR0, Coin{CTxOut{ANCHOR_VALUE, anchor_script}, CHECKSLH_HEIGHT, false}, false);
++    view.AddCoin(ordinary, Coin{CTxOut{COIN, CScript() << OP_TRUE}, 50, false}, false);
++    view.AddCoin(later, Coin{CTxOut{ANCHOR_VALUE, anchor_script}, RULES_HEIGHT, false}, false);
++    view.AddCoin(earlier, Coin{CTxOut{ANCHOR_VALUE, anchor_script}, RULES_HEIGHT - 1, false}, false);
++    const auto anchor{GetSignetKeyAnchorState(view, ANCHOR0, consensus)};
++    BOOST_REQUIRE(anchor);
++
++    std::string reason;
++    std::string debug;
++    const auto check{[&](const CMutableTransaction& tx, int height, const SignetKeyAnchorState* ref, bool& seen) {
++        reason.clear();
++        debug.clear();
++        return CheckSignetKeyChange(CTransaction{tx}, view, height, ref, in_force, consensus, seen, reason, debug);
++    }};
++    //! Passes as the first key change, or as no key change, of the block at c.
++    const auto passes{[&](const std::string& name, const CMutableTransaction& tx) {
++        bool seen{false};
++        BOOST_CHECK_MESSAGE(check(tx, c, &*anchor, seen), name << ": " << reason << " (" << debug << ")");
++    }};
++    //! Fails there with `expected`.
++    const auto fails_with{[&](const std::string& name, const CMutableTransaction& tx, const std::string& expected) {
++        bool seen{false};
++        const bool ok{check(tx, c, &*anchor, seen)};
++        BOOST_CHECK_MESSAGE(!ok && reason == expected, name << ": expected " << expected << ", got " << (ok ? std::string{"a pass"} : reason + " (" + debug + ")"));
++    }};
++    const auto record{[&](int64_t effective_height, const SignetKeySet& current, const SignetKeySet& next) {
++        return RecordScript(network, static_cast<uint32_t>(effective_height), current, next);
++    }};
++    const CMutableTransaction change{KeyChange(ANCHOR0, ANCHOR_VALUE, record(c + MIN_DELAY, KeysP(), KeysN()))};
++    const auto with_change{[&](const std::function<void(CMutableTransaction&)>& edit) {
++        CMutableTransaction tx{change};
++        edit(tx);
++        return tx;
++    }};
++    const auto with_witness{[&](const std::function<void(Stack&)>& edit) {
++        return with_change([&](CMutableTransaction& tx) { edit(tx.vin[0].scriptWitness.stack); });
++    }};
++
++    // The well-formed key change, and a cancellation (N == P), which is one too.
++    {
++        bool seen{false};
++        BOOST_CHECK_MESSAGE(check(change, c, &*anchor, seen), reason << " (" << debug << ")");
++        BOOST_CHECK(seen);
++        BOOST_CHECK(reason.empty());
++        // K-3: one key change a block.
++        BOOST_CHECK(!check(change, c, &*anchor, seen));
++        BOOST_CHECK_EQUAL(reason, "bad-keyrot-multiple");
++    }
++    passes("a cancellation", KeyChange(ANCHOR0, ANCHOR_VALUE, record(c + MIN_DELAY, KeysP(), KeysP())));
++
++    // K-1: outside a key change no output pays to the anchor script, the coinbase's included, in a block
++    // with a reference or without one.
++    CMutableTransaction coinbase;
++    coinbase.vin.resize(1);
++    coinbase.vin[0].scriptSig = CScript() << c << OP_0;
++    coinbase.vout.emplace_back(50 * COIN, CScript() << OP_TRUE);
++    BOOST_REQUIRE(CTransaction{coinbase}.IsCoinBase());
++    passes("a coinbase", coinbase);
++    CMutableTransaction coinbase_to_anchor{coinbase};
++    coinbase_to_anchor.vout.emplace_back(0, anchor_script);
++    fails_with("a coinbase paying to the anchor script", coinbase_to_anchor, "bad-keyanchor-output");
++    CMutableTransaction spend;
++    spend.vin.emplace_back(ordinary);
++    spend.vout.emplace_back(COIN - 1000, CScript() << OP_TRUE);
++    passes("an ordinary transaction", spend);
++    CMutableTransaction spend_to_anchor{spend};
++    spend_to_anchor.vout.emplace_back(500, anchor_script);
++    fails_with("an ordinary transaction paying to the anchor script", spend_to_anchor, "bad-keyanchor-output");
++    {
++        bool seen{false};
++        BOOST_CHECK(!check(spend_to_anchor, c, nullptr, seen));
++        BOOST_CHECK_EQUAL(reason, "bad-keyanchor-output");
++        BOOST_CHECK(check(spend, c, nullptr, seen));
++        BOOST_CHECK(!seen);
++    }
++
++    // K-2: a spend of an anchor coin is a key change: A0 whatever its outputs, or another output to the anchor
++    // script created at or above the rules height (here not the anchor the block refers to: K-4). One created
++    // below it is an ordinary coin: the same transaction is no key change, and its new anchor breaks K-1.
++    {
++        CMutableTransaction a0_spend;
++        a0_spend.vin.emplace_back(ANCHOR0);
++        a0_spend.vout.emplace_back(ANCHOR_VALUE, CScript() << OP_TRUE);
++        bool seen{false};
++        BOOST_CHECK(!check(a0_spend, c, &*anchor, seen));
++        BOOST_CHECK(seen);
++        BOOST_CHECK_EQUAL(reason, "bad-keyrot-outputs");
++    }
++    fails_with("a spend of an anchor coin the block does not refer to", KeyChange(later, ANCHOR_VALUE, record(c + MIN_DELAY, KeysP(), KeysN())), "bad-keyrot-input");
++    fails_with("a key change's shape on an older output to the anchor script", KeyChange(earlier, ANCHOR_VALUE, record(c + MIN_DELAY, KeysP(), KeysN())), "bad-keyanchor-output");
++    {
++        CMutableTransaction tx;
++        tx.vin.emplace_back(earlier);
++        tx.vout.emplace_back(ANCHOR_VALUE, CScript() << OP_TRUE);
++        bool seen{false};
++        BOOST_CHECK(check(tx, c, &*anchor, seen));
++        BOOST_CHECK(!seen);
++    }
++
++    // K-4: one input, the anchor the block refers to; no key change in a block without a reference.
++    {
++        bool seen{false};
++        BOOST_CHECK(!check(change, c, nullptr, seen));
++        BOOST_CHECK_EQUAL(reason, "bad-keyrot-input");
++        SignetKeyAnchorState other{*anchor};
++        other.anchor = later;
++        seen = false;
++        BOOST_CHECK(!check(change, c, &other, seen));
++        BOOST_CHECK_EQUAL(reason, "bad-keyrot-input");
++    }
++    fails_with("a second input", with_change([&](CMutableTransaction& tx) { tx.vin.emplace_back(ordinary); }), "bad-keyrot-input");
++    fails_with("the anchor as the second input", with_change([&](CMutableTransaction& tx) { tx.vin.insert(tx.vin.begin(), CTxIn{ordinary}); }), "bad-keyrot-input");
++
++    // K-5: two outputs, the new anchor with the amount of the old one, the record of 2747 bytes with amount 0.
++    fails_with("the new anchor one sat short", with_change([](CMutableTransaction& tx) { tx.vout[0].nValue -= 1; }), "bad-keyrot-outputs");
++    fails_with("the new anchor one sat more", with_change([](CMutableTransaction& tx) { tx.vout[0].nValue += 1; }), "bad-keyrot-outputs");
++    fails_with("the new anchor to OP_TRUE", with_change([](CMutableTransaction& tx) { tx.vout[0].scriptPubKey = CScript() << OP_TRUE; }), "bad-keyrot-outputs");
++    fails_with("the new anchor to another cold key", with_change([&](CMutableTransaction& tx) {
++        auto other{cold};
++        other[0] ^= 1;
++        tx.vout[0].scriptPubKey = SignetKeyAnchorScript(other);
++    }), "bad-keyrot-outputs");
++    fails_with("the record with amount 1", with_change([](CMutableTransaction& tx) { tx.vout[1].nValue = 1; }), "bad-keyrot-outputs");
++    fails_with("a record of 2746 bytes", with_change([](CMutableTransaction& tx) {
++        const CScript script{tx.vout[1].scriptPubKey};
++        tx.vout[1].scriptPubKey = CScript(script.begin(), script.end() - 1);
++    }), "bad-keyrot-outputs");
++    fails_with("a record of 2748 bytes", with_change([](CMutableTransaction& tx) { tx.vout[1].scriptPubKey << OP_RETURN; }), "bad-keyrot-outputs");
++    fails_with("a third output", with_change([](CMutableTransaction& tx) { tx.vout.emplace_back(0, CScript() << OP_RETURN); }), "bad-keyrot-outputs");
++    fails_with("no record", with_change([](CMutableTransaction& tx) { tx.vout.pop_back(); }), "bad-keyrot-outputs");
++    fails_with("the outputs swapped", with_change([](CMutableTransaction& tx) { std::swap(tx.vout[0], tx.vout[1]); }), "bad-keyrot-outputs");
++
++    // K-6: a spend of the cold key leaf with SIGHASH_DEFAULT: 18 elements, the last chunk 56 bytes, the leaf,
++    // c1 and h_M; no annex.
++    fails_with("17 elements", with_witness([](Stack& stack) { stack.erase(stack.begin()); }), "bad-keyrot-witness");
++    fails_with("an annex", with_witness([](Stack& stack) { stack.push_back({ANNEX_TAG, 0x00}); }), "bad-keyrot-witness");
++    fails_with("an explicit hash type", with_witness([](Stack& stack) { stack[15].push_back(SIGHASH_ALL); }), "bad-keyrot-witness");
++    fails_with("a last chunk of 55 bytes", with_witness([](Stack& stack) { stack[15].pop_back(); }), "bad-keyrot-witness");
++    fails_with("the leaf of another cold key", with_witness([&](Stack& stack) {
++        auto other{cold};
++        other[0] ^= 1;
++        const CScript leaf{SignetKeyAnchorColdLeaf(other)};
++        stack[16].assign(leaf.begin(), leaf.end());
++    }), "bad-keyrot-witness");
++    fails_with("the marker leaf", with_witness([](Stack& stack) {
++        const CScript leaf{SignetKeyAnchorMarkerLeaf()};
++        stack[16].assign(leaf.begin(), leaf.end());
++    }), "bad-keyrot-witness");
++    fails_with("the control block's low bit clear", with_witness([](Stack& stack) { stack[17][0] = TAPROOT_LEAF_TAPSCRIPT; }), "bad-keyrot-witness");
++    fails_with("a control block one node longer", with_witness([](Stack& stack) { stack[17].resize(1 + 2 * 32, 0x00); }), "bad-keyrot-witness");
++    fails_with("no witness", with_witness([](Stack& stack) { stack.clear(); }), "bad-keyrot-witness");
++    // The sizes of the other chunks are the script's to check: it refuses any stack element over 520 bytes.
++    passes("other chunk sizes", with_witness([](Stack& stack) {
++        stack[0].pop_back();
++        stack[1].push_back(0x00);
++    }));
++
++    // K-7: the record, for this network, from the keys in force, landing within the delays, not landing the
++    // cold key as the SLH-DSA block key.
++    fails_with("a record of another version", with_change([](CMutableTransaction& tx) { tx.vout[1].scriptPubKey[7] = 0x02; }), "bad-keyrot-record");
++    fails_with("a record for another network", KeyChange(ANCHOR0, ANCHOR_VALUE, RecordScript(Ark0Network(), c + MIN_DELAY, KeysP(), KeysN())), "bad-keyrot-record");
++    fails_with("N with three algorithms", with_change([](CMutableTransaction& tx) { tx.vout[1].scriptPubKey[44 + SIGNET_KEY_SET_SIZE] = 0x03; }), "bad-keyrot-record");
++    SignetKeySet p_changed{KeysP()};
++    p_changed.mldsa44.at(100) ^= 1;
++    fails_with("P with one byte changed", KeyChange(ANCHOR0, ANCHOR_VALUE, record(c + MIN_DELAY, p_changed, KeysN())), "bad-keyrot-record");
++    {
++        // The same key change, checked against other keys in force.
++        bool seen{false};
++        BOOST_CHECK(!CheckSignetKeyChange(CTransaction{change}, view, c, &*anchor, KeysN(), consensus, seen, reason, debug));
++        BOOST_CHECK_EQUAL(reason, "bad-keyrot-record");
++    }
++    SignetKeySet n_cold{KeysN()};
++    std::copy(cold.begin(), cold.end(), n_cold.slhdsa128s.begin());
++    fails_with("N's SLH-DSA key the cold key", KeyChange(ANCHOR0, ANCHOR_VALUE, record(c + MIN_DELAY, KeysP(), n_cold)), "bad-keyrot-record");
++    // E: c + min_delay <= E <= c + max_delay, read as unsigned and compared in 64 bits.
++    struct Landing {
++        int64_t height;
++        bool valid;
++    };
++    for (const Landing& landing : std::vector<Landing>{
++             {c + MIN_DELAY - 1, false}, {c + MIN_DELAY, true}, {c + MIN_DELAY + 1, true},
++             {c + MAX_DELAY - 1, true}, {c + MAX_DELAY, true}, {c + MAX_DELAY + 1, false},
++             {0, false}, {c, false}, {int64_t{1} << 31, false}, {(int64_t{1} << 32) - 1, false}}) {
++        bool seen{false};
++        const bool ok{check(KeyChange(ANCHOR0, ANCHOR_VALUE, record(landing.height, KeysP(), KeysN())), c, &*anchor, seen)};
++        BOOST_CHECK_MESSAGE(ok == landing.valid, "E = " << landing.height << ": " << reason << " (" << debug << ")");
++        if (!landing.valid) {
++            BOOST_CHECK_EQUAL(reason, "bad-keyrot-record");
++            const std::string expected{strprintf("key record lands at height %d, outside %d to %d", landing.height, c + MIN_DELAY, c + MAX_DELAY)};
++            BOOST_CHECK_MESSAGE(debug.starts_with(expected), debug);
++        }
++    }
++    // E is fixed in the record: the same key change a block later lands too early.
++    {
++        bool seen{false};
++        BOOST_CHECK(!check(change, c + 1, &*anchor, seen));
++        BOOST_CHECK_EQUAL(reason, "bad-keyrot-record");
++    }
++    // The design puts the exact form of PQR1 beyond its size under K-5 (bad-keyrot-outputs) and its version,
++    // network and layouts under K-7; these fail, whichever reason they get.
++    struct Malformed {
++        std::string name;
++        size_t pos;
++        unsigned char value;
++    };
++    for (const Malformed& malformed : std::vector<Malformed>{
++             {"header PQR2", 6, '2'}, {"OP_PUSHDATA4 first", 0, OP_PUSHDATA4}, {"no OP_RETURN last", SIGNET_KEYRECORD_SCRIPT_SIZE - 1, OP_0}}) {
++        const CMutableTransaction tx{with_change([&](CMutableTransaction& edited) { edited.vout[1].scriptPubKey[malformed.pos] = malformed.value; })};
++        bool seen{false};
++        BOOST_CHECK_MESSAGE(!check(tx, c, &*anchor, seen), malformed.name);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(option)
++{
++    const auto cold{ColdKey()};
++    const std::string cold_hex{HexStr(cold)};
++    const std::string anchor{strprintf("%s:%u", ANCHOR0.hash.GetHex(), ANCHOR0.n)};
++    const std::string txid{ANCHOR0.hash.GetHex()};
++    const Options base{BaseOptions()};
++    const auto keys{[&](const std::string& value) { return With(base, "-signetblockkeys", value); }};
++
++    // Two fields: the delays of Ark-0. The node logs the rules, for the operators of a network to compare.
++    {
++        std::array<unsigned char, CSHA256::OUTPUT_SIZE> cold_hash;
++        CSHA256().Write(cold.data(), cold.size()).Finalize(cold_hash.data());
++        ASSERT_DEBUG_LOG(strprintf("Signet block keys follow a key anchor from height %d: anchor %s:%u, cold key SHA256 %s, anchor script %s, "
++                                   "change delay 1920 to 20160 blocks, announce bit 6, landing bit 5",
++                                   RULES_HEIGHT, ANCHOR0.hash.ToString(), ANCHOR0.n, HexStr(cold_hash), Vectors()["anchor"]["script"].get_str()));
++        const auto params{MakeParams(keys(BlockKeysArg(RULES_HEIGHT)))};
++        const auto& rule{params->GetConsensus().signet_block_keys};
++        BOOST_REQUIRE(rule);
++        BOOST_CHECK_EQUAL(rule->height, RULES_HEIGHT);
++        BOOST_CHECK(rule->anchor0 == ANCHOR0);
++        BOOST_CHECK(rule->cold_pubkey == cold);
++        BOOST_CHECK_EQUAL(rule->min_delay, 1920);
++        BOOST_CHECK_EQUAL(rule->max_delay, 20160);
++        BOOST_CHECK_EQUAL(rule->min_delay, ARK0_BLOCK_KEYS_MIN_DELAY);
++        BOOST_CHECK_EQUAL(rule->max_delay, ARK0_BLOCK_KEYS_MAX_DELAY);
++    }
++    // Four fields.
++    {
++        const auto params{MakeParams(keys(BlockKeysArg(RULES_HEIGHT, std::pair{MIN_DELAY, MAX_DELAY})))};
++        const auto& rule{params->GetConsensus().signet_block_keys};
++        BOOST_REQUIRE(rule);
++        BOOST_CHECK_EQUAL(rule->height, RULES_HEIGHT);
++        BOOST_CHECK(rule->anchor0 == ANCHOR0);
++        BOOST_CHECK(rule->cold_pubkey == cold);
++        BOOST_CHECK_EQUAL(rule->min_delay, MIN_DELAY);
++        BOOST_CHECK_EQUAL(rule->max_delay, MAX_DELAY);
++    }
++    // The edges: equal delays, the greatest max_delay, the height of OP_CHECKSLHDSA128S (above that of the SLH-DSA
++    // block signature), the greatest height, the greatest output index.
++    BOOST_CHECK_EQUAL(MakeParams(keys(BlockKeysArg(RULES_HEIGHT, std::pair{7, 7})))->GetConsensus().signet_block_keys->min_delay, 7);
++    BOOST_CHECK_EQUAL(MakeParams(keys(BlockKeysArg(RULES_HEIGHT, std::pair{1, 1'000'000})))->GetConsensus().signet_block_keys->max_delay, 1'000'000);
++    BOOST_CHECK_EQUAL(MakeParams(keys(BlockKeysArg(CHECKSLH_HEIGHT)))->GetConsensus().signet_block_keys->height, CHECKSLH_HEIGHT);
++    const int highest{std::numeric_limits<int>::max() - MAX_DELAY};
++    BOOST_CHECK_EQUAL(MakeParams(keys(BlockKeysArg(highest, std::pair{MIN_DELAY, MAX_DELAY})))->GetConsensus().signet_block_keys->height, highest);
++    BOOST_CHECK_EQUAL(MakeParams(keys(strprintf("%d@%s:4294967295,%s", RULES_HEIGHT, txid, cold_hex)))->GetConsensus().signet_block_keys->anchor0.n, 4294967295U);
++
++    // What it needs, and where it is refused.
++    const std::string value{BlockKeysArg(RULES_HEIGHT)};
++    Fails({{"-signetblockkeys", value}}, "-signetblockkeys requires -signetchallenge.");
++    Fails({{"-signetchallenge", std::string{ARK0_CHALLENGE}}, {"-signetblockkeys", value}},
++          "-signetblockkeys cannot be used on the Ark-0 signet, whose rules are fixed in the code.");
++    Fails({{"-signetchallenge", std::string{DEFAULT_CHALLENGE}}, {"-signetblockkeys", value}},
++          "-signetblockkeys cannot be used on the default signet, whose rules are fixed in the code.");
++    Fails({base[0], {"-signetblockkeys", value}}, "-signetblockkeys requires -signetpqblock.");
++    Fails({base[0], base[1], base[3], {"-signetblockkeys", value}}, "-signetblockkeys requires -signetslhblock.");
++    Fails({base[0], base[1], base[2], {"-signetblockkeys", value}}, "-signetblockkeys requires -signetslhdsa128s.");
++    Fails(keys(BlockKeysArg(SLH_BLOCK_HEIGHT - 1)),
++          strprintf("-signetblockkeys height must be at or above the -signetslhblock height %d, not %d.", SLH_BLOCK_HEIGHT, SLH_BLOCK_HEIGHT - 1));
++    Fails(keys(BlockKeysArg(CHECKSLH_HEIGHT - 1)),
++          strprintf("-signetblockkeys height must be at or above the -signetslhdsa128s height %d, not %d.", CHECKSLH_HEIGHT, CHECKSLH_HEIGHT - 1));
++
++    // The delays: 0 < min_delay <= max_delay <= 1000000.
++    for (const auto& [min_delay, max_delay] : std::vector<std::pair<int, int>>{
++             {0, 50}, {-1, 50}, {std::numeric_limits<int>::min(), 50}, {0, 0}, {6, 5}, {5, -5}, {5, 1'000'001}, {1, std::numeric_limits<int>::max()}}) {
++        Fails(keys(BlockKeysArg(RULES_HEIGHT, std::pair{min_delay, max_delay})),
++              strprintf("-signetblockkeys delays must satisfy 0 < min_delay <= max_delay <= 1000000, not %d and %d.", min_delay, max_delay));
++    }
++    // The height: at least 1, and height + max_delay within an int, with the delays given or the defaults.
++    const auto height_message{[](int height) {
++        return strprintf("-signetblockkeys height must be at least 1, and max_delay above it must stay below %d, not %d.", std::numeric_limits<int>::max(), height);
++    }};
++    Fails(keys(BlockKeysArg(highest + 1, std::pair{MIN_DELAY, MAX_DELAY})), height_message(highest + 1));
++    Fails(keys(BlockKeysArg(std::numeric_limits<int>::max(), std::pair{1, 1})), height_message(std::numeric_limits<int>::max()));
++    const int highest_default{std::numeric_limits<int>::max() - ARK0_BLOCK_KEYS_MAX_DELAY};
++    BOOST_CHECK_EQUAL(MakeParams(keys(BlockKeysArg(highest_default)))->GetConsensus().signet_block_keys->height, highest_default);
++    Fails(keys(BlockKeysArg(highest_default + 1)), height_message(highest_default + 1));
++    Fails(keys(BlockKeysArg(0)), height_message(0));
++    Fails(keys(BlockKeysArg(-5)), height_message(-5));
++    // The anchor's txid must not be null; the cold key is 32 bytes.
++    const std::string null_txid(64, '0');
++    Fails(keys(strprintf("%d@%s:0,%s", RULES_HEIGHT, null_txid, cold_hex)), "-signetblockkeys names " + null_txid + ":0, whose txid is null: no output has it.");
++    Fails(keys(strprintf("%d@%s,%s", RULES_HEIGHT, anchor, cold_hex.substr(2))), "-signetblockkeys needs a 32-byte SLH-DSA-SHA2-128s cold key, not 31 bytes.");
++    Fails(keys(strprintf("%d@%s,%s00", RULES_HEIGHT, anchor, cold_hex)), "-signetblockkeys needs a 32-byte SLH-DSA-SHA2-128s cold key, not 33 bytes.");
++    Fails(keys(strprintf("%d@%s,", RULES_HEIGHT, anchor)), "-signetblockkeys needs a 32-byte SLH-DSA-SHA2-128s cold key, not 0 bytes.");
++    // Malformed values.
++    for (const std::string& malformed : {
++             std::string{"100"},
++             "@" + anchor + "," + cold_hex,
++             "x@" + anchor + "," + cold_hex,
++             "2147483648@" + anchor + "," + cold_hex,
++             "100@" + anchor,
++             "100@" + anchor + "," + cold_hex + ",5",
++             "100@" + anchor + "," + cold_hex + ",5,50,7",
++             "100@" + anchor + "," + cold_hex + ",5,",
++             "100@" + anchor + "," + cold_hex + ",x,50",
++             "100@" + anchor + "," + cold_hex + ",5,2147483648",
++             "100@" + anchor + ";" + cold_hex,
++             "100@" + anchor + "," + anchor + "," + cold_hex,
++             "100@" + txid + "," + cold_hex,
++             "100@" + txid + ":x," + cold_hex,
++             "100@" + txid + ":4294967296," + cold_hex,
++             "100@zz:0," + cold_hex,
++             "100@" + anchor + ",zz",
++             "100@" + anchor + "," + cold_hex.substr(1),
++         }) {
++        Fails(keys(malformed), "-signetblockkeys must be <height>@<txid>:<vout>,<cold pubkey>[,<min_delay>,<max_delay>], not '" + malformed + "'.");
++    }
++    BOOST_CHECK_EXCEPTION(MakeParamsMulti(base, {value, value}), std::runtime_error, HasReason{"-signetblockkeys cannot be multiple values."});
++
++    // Without the option there are no block key rules, on a custom signet or any other chain.
++    BOOST_CHECK(!MakeParams(base)->GetConsensus().signet_block_keys);
++    for (const ChainType chain : {ChainType::MAIN, ChainType::SIGNET, ChainType::REGTEST}) {
++        BOOST_CHECK(!CreateChainParams(ArgsManager{}, chain)->GetConsensus().signet_block_keys);
++    }
++}
++
++// The constants of the Ark-0 signet, and the two version bits on every signet.
++BOOST_AUTO_TEST_CASE(ark0)
++{
++    static_assert(ARK0_BLOCK_KEYS_HEIGHT == ARK0_H5);
++    static_assert(ARK0_BLOCK_KEYS_HEIGHT > ARK0_H4T);
++    BOOST_CHECK_EQUAL(ARK0_BLOCK_KEYS_HEIGHT, ARK0_H5);
++    BOOST_CHECK_GT(ARK0_BLOCK_KEYS_HEIGHT, ARK0_H4T);
++    BOOST_CHECK_EQUAL(ARK0_BLOCK_KEYS_MIN_DELAY, 1920);
++    BOOST_CHECK_EQUAL(ARK0_BLOCK_KEYS_MAX_DELAY, 20160);
++
++    ArgsManager args;
++    args.ForceSetArg("-signetchallenge", std::string{ARK0_CHALLENGE});
++    const auto params{CreateChainParams(args, ChainType::SIGNET)};
++    const Consensus::Params& consensus{params->GetConsensus()};
++    if constexpr (!ARK0_BLOCK_KEYS_DECIDED) {
++        // Until its initial key anchor is fixed in the code, the Ark-0 signet does not run the rules.
++        BOOST_CHECK(!consensus.signet_block_keys);
++        BOOST_CHECK(!ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT);
++        BOOST_CHECK(ARK0_BLOCK_KEYS_COLD_PUBKEY.empty());
++    } else {
++        BOOST_REQUIRE(consensus.signet_block_keys);
++        const Consensus::SignetBlockKeys& rule{*consensus.signet_block_keys};
++        BOOST_CHECK_EQUAL(rule.height, ARK0_H5);
++        BOOST_CHECK_EQUAL(rule.min_delay, 1920);
++        BOOST_CHECK_EQUAL(rule.max_delay, 20160);
++        BOOST_CHECK_EQUAL(rule.anchor0.hash.GetHex(), std::string{ARK0_BLOCK_KEYS_ANCHOR0_TXID});
++        BOOST_CHECK_EQUAL(rule.anchor0.n, ARK0_BLOCK_KEYS_ANCHOR0_VOUT);
++        BOOST_CHECK_EQUAL(HexStr(rule.cold_pubkey), std::string{ARK0_BLOCK_KEYS_COLD_PUBKEY});
++        // A0 was created where OP_CHECKSLHDSA128S runs and below H5.
++        BOOST_REQUIRE(ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT.has_value());
++        BOOST_CHECK_GE(*ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT, ARK0_SLHDSA128S_HEIGHT);
++        BOOST_CHECK_LT(*ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT, ARK0_H5);
++    }
++
++    // The two bits: within 0 to 27, not bit 2, apart; the versions of an intent block and a landing block.
++    static_assert(Consensus::SIGNET_KEY_INTENT_BIT == 6 && Consensus::SIGNET_KEY_LAND_BIT == 5);
++    for (const int bit : {Consensus::SIGNET_KEY_INTENT_BIT, Consensus::SIGNET_KEY_LAND_BIT}) {
++        BOOST_CHECK_GE(bit, 0);
++        BOOST_CHECK_LE(bit, 27);
++        BOOST_CHECK_NE(bit, 2);
++    }
++    BOOST_CHECK_NE(Consensus::SIGNET_KEY_INTENT_BIT, Consensus::SIGNET_KEY_LAND_BIT);
++    BOOST_CHECK(SignetKeyIntentBit(0x20000040) && !SignetKeyLandBit(0x20000040));
++    BOOST_CHECK(SignetKeyLandBit(0x20000020) && !SignetKeyIntentBit(0x20000020));
++    BOOST_CHECK(!SignetKeyIntentBit(0x20000000) && !SignetKeyLandBit(0x20000000));
++    BOOST_CHECK(SignetKeyIntentBit(std::numeric_limits<int32_t>::min() | 0x40) && !SignetKeyLandBit(std::numeric_limits<int32_t>::min() | 0x40));
++    // No version bits deployment of a signet uses them: the default signet, Ark-0, a custom signet with the rules.
++    std::vector<std::unique_ptr<const CChainParams>> signets;
++    signets.push_back(CreateChainParams(ArgsManager{}, ChainType::SIGNET));
++    signets.push_back(CreateChainParams(args, ChainType::SIGNET));
++    signets.push_back(KeysParams());
++    for (const auto& signet : signets) {
++        for (const auto& deployment : signet->GetConsensus().vDeployments) {
++            BOOST_CHECK_NE(deployment.bit, Consensus::SIGNET_KEY_INTENT_BIT);
++            BOOST_CHECK_NE(deployment.bit, Consensus::SIGNET_KEY_LAND_BIT);
++        }
++    }
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/test/functional/test_framework/signet_keys.py b/test/functional/test_framework/signet_keys.py
+new file mode 100644
+index 0000000..1210ff2
+--- /dev/null
++++ b/test/functional/test_framework/signet_keys.py
+@@ -0,0 +1,437 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 duncan0k
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""The formats of the block key rules of a signet (doc/signet-blockkeys.md), byte for byte as
++src/signet_keys.cpp has them.
++
++A signet given -signetblockkeys checks its ML-DSA-44 and SLH-DSA-SHA2-128s block signatures, from
++the height of the rules on, against the keys in force, which follow a key anchor:
++
++    key anchor  a P2MR output of two leaves of version 0xc0, both at depth one:
++                    cold key leaf  20 <cold key:32> f1          (34 bytes, <pk> OP_CHECKSLHDSA128S)
++                    marker leaf    6a 10 "Ark-0 block keys"     (18 bytes, fails whenever it runs)
++                scriptPubKey 52 20 <root>, root = TapBranch(h_C, h_M); the control block that
++                spends the cold key leaf is c1 <h_M>, whatever the cold key
++    key change  the transaction that spends the anchor: one input, the anchor; vout[0] the anchor
++                script with the anchor's amount; vout[1] the record with amount 0. Its witness is the
++                cold key's signature with SIGHASH_DEFAULT in sixteen chunks (520 bytes each, the last
++                56), the cold key leaf and the control block: 18 elements, no annex
++    PQR1        the record: 4d <LE16 2743> "PQR1" 01 <network:32> <E:LE32> <P> <N> 6a, 2747 bytes,
++                where the network is SHA256 of the signet challenge, E the height the change lands
++                at (unsigned), P the key set in force where the change is made and N the one it lands
++    key set     02 | 01 01 01 <ML-DSA-44 key:1312> | 02 01 01 <SLH-DSA key:32>, 1351 bytes
++    PQA1        every block's reference to the current anchor, at coinbase index c - 2, amount 0:
++                6a 29 "PQA1" 01 <txid:32, serialization order> <vout:LE32>, 43 bytes
++    PQN1        the key set an intent block announces, at coinbase index c - 3, amount 0:
++                6a 4d 4c05 "PQN1" 01 <key set>, 1360 bytes
++
++c is the index of the witness commitment output. Bit 6 of nVersion is the intent bit, set by the
++block at E - 1, which carries PQN1; bit 5 the landing bit, set by the block at E, which is signed
++with N. No other coinbase output may start like PQA1 or PQN1. Only bytes at fixed offsets are
++compared, as the node does.
++
++A block producer sets the bits, inserts PQN1 (intent blocks only), then PQA1, each right before the
++witness commitment output, and then the SLH output (signet_slh.py): PQN1 ends at c - 3, PQA1 at
++c - 2 and the SLH output at c - 1. All of it comes before the signatures, which cover it.
++
++blockkeys_vectors() gives the vectors of src/test/data/signet_blockkeys_vectors.json, against which
++src/test/signet_blockkeys_tests.cpp checks the C++ functions.
++
++Checks that a block producer depends on raise RuntimeError rather than use assert, which python -O
++removes.
++"""
++
++from collections import namedtuple
++import hashlib
++
++from .messages import COutPoint, CTransaction, CTxIn, CTxOut
++from .p2mr import (
++    p2mr_construct,
++    p2mr_control_block,
++    p2mr_root_from_path,
++    p2mr_script_pubkey,
++    p2mr_tapbranch_hash,
++    p2mr_tapleaf_hash,
++)
++from .p2mr_mldsa44 import MLDSA44_PUBKEY_SIZE
++from .p2mr_slhdsa128s import (
++    SLHDSA128S_PUBKEY_SIZE,
++    SLHDSA128S_SIGNATURE_SIZE,
++    slhdsa128s_leaf,
++    slhdsa128s_sig_chunks,
++    slhdsa128s_sighash,
++)
++from .script import CScript, LEAF_VERSION_TAPSCRIPT, OP_PUSHDATA2, OP_RETURN, OP_TRUE
++from .signet_pq import WITNESS_COMMITMENT_SIZE, witness_commitment_index
++from .signet_slh import SIGNET_SLH_PLACEHOLDER, SIGNET_SLH_SCRIPT_PREFIX
++
++SIGNET_KEYS_VERSION = 0x01
++SIGNET_KEYS_ALG_MLDSA44 = 0x01
++SIGNET_KEYS_ALG_SLHDSA128S = 0x02
++# Each algorithm's entry starts with the algorithm, k = 1 and n = 1.
++_MLDSA44_ENTRY = bytes([SIGNET_KEYS_ALG_MLDSA44, 1, 1])
++_SLHDSA128S_ENTRY = bytes([SIGNET_KEYS_ALG_SLHDSA128S, 1, 1])
++_KEY_SET_SLHDSA128S_ENTRY_OFFSET = 1 + len(_MLDSA44_ENTRY) + MLDSA44_PUBKEY_SIZE
++SIGNET_KEY_SET_SIZE = _KEY_SET_SLHDSA128S_ENTRY_OFFSET + len(_SLHDSA128S_ENTRY) + SLHDSA128S_PUBKEY_SIZE
++
++SIGNET_KEYS_ANCHOR_MARKER = b"Ark-0 block keys"
++
++SIGNET_KEYREF_HEADER = b"PQA1"
++# OP_RETURN, a push of 41 bytes and the header: no other coinbase output may start with these.
++SIGNET_KEYREF_PREFIX = bytes([OP_RETURN, 0x29]) + SIGNET_KEYREF_HEADER
++SIGNET_KEYREF_SCRIPT_SIZE = len(SIGNET_KEYREF_PREFIX) + 1 + 36
++
++SIGNET_KEYRECORD_HEADER = b"PQR1"
++SIGNET_KEYRECORD_PAYLOAD_SIZE = len(SIGNET_KEYRECORD_HEADER) + 1 + 32 + 4 + 2 * SIGNET_KEY_SET_SIZE
++SIGNET_KEYRECORD_SCRIPT_SIZE = 1 + 2 + SIGNET_KEYRECORD_PAYLOAD_SIZE + 1
++# Offsets in the record's script: the payload follows OP_PUSHDATA2 and its two length bytes.
++_RECORD_NETWORK_OFFSET = 3 + len(SIGNET_KEYRECORD_HEADER) + 1
++_RECORD_HEIGHT_OFFSET = _RECORD_NETWORK_OFFSET + 32
++_RECORD_CURRENT_OFFSET = _RECORD_HEIGHT_OFFSET + 4
++_RECORD_NEXT_OFFSET = _RECORD_CURRENT_OFFSET + SIGNET_KEY_SET_SIZE
++
++SIGNET_KEYNEXT_HEADER = b"PQN1"
++# OP_RETURN, OP_PUSHDATA2 with the length of the header, version and key set, and the header: no
++# other coinbase output may start with these.
++SIGNET_KEYNEXT_PREFIX = (bytes([OP_RETURN, OP_PUSHDATA2]) + (len(SIGNET_KEYNEXT_HEADER) + 1 + SIGNET_KEY_SET_SIZE).to_bytes(2, "little")
++                         + SIGNET_KEYNEXT_HEADER)
++SIGNET_KEYNEXT_SCRIPT_SIZE = len(SIGNET_KEYNEXT_PREFIX) + 1 + SIGNET_KEY_SET_SIZE
++
++# The two version bits of the landing of a key change; not configurable.
++SIGNET_KEY_INTENT_BIT = 6
++SIGNET_KEY_LAND_BIT = 5
++
++# The nSequence of a key change's input, which the cold key tool sets so that its nLockTime counts.
++SIGNET_KEY_CHANGE_SEQUENCE = 0xfffffffe
++
++# The signet challenge of Ark-0 (ARK0_SIGNET_CHALLENGE in src/kernel/chainparams.cpp).
++ARK0_SIGNET_CHALLENGE = bytes.fromhex("5121026fc5d8e79a9fbc8bc3dea07d82641d16717ce0b000c13c512d8e8c1788c6e5da51ae")
++
++assert SIGNET_KEY_SET_SIZE == 1351
++assert SIGNET_KEYREF_PREFIX.hex() == "6a2950514131" and SIGNET_KEYREF_SCRIPT_SIZE == 43
++assert SIGNET_KEYRECORD_PAYLOAD_SIZE == 2743 and SIGNET_KEYRECORD_SCRIPT_SIZE == 2747
++assert _RECORD_NEXT_OFFSET + SIGNET_KEY_SET_SIZE + 1 == SIGNET_KEYRECORD_SCRIPT_SIZE
++assert SIGNET_KEYNEXT_PREFIX.hex() == "6a4d4c0550514e31" and SIGNET_KEYNEXT_SCRIPT_SIZE == 1360
++
++# The keys of a key set: an ML-DSA-44 key (1312 bytes) and an SLH-DSA-SHA2-128s key (PK.seed ||
++# PK.root, 32 bytes).
++SignetKeySet = namedtuple("SignetKeySet", "mldsa44,slhdsa128s")
++# A record: the network (32 bytes), E (an int), the key set in force where the change was made (P)
++# and the one it lands (N). N == P cancels a pending change and lands nothing.
++SignetKeyRecord = namedtuple("SignetKeyRecord", "network,effective_height,current,next")
++
++
++def _require(condition, message):
++    if not condition:
++        raise RuntimeError(message)
++
++
++def _starts_with(script, prefix):
++    return bytes(script)[:len(prefix)] == prefix
++
++
++def serialize_signet_key_set(keys):
++    """A SignetKeySet in the one layout this version accepts, 1351 bytes."""
++    _require(len(keys.mldsa44) == MLDSA44_PUBKEY_SIZE, "an ML-DSA-44 block key is 1312 bytes")
++    _require(len(keys.slhdsa128s) == SLHDSA128S_PUBKEY_SIZE, "an SLH-DSA-SHA2-128s block key is 32 bytes")
++    data = bytes([2]) + _MLDSA44_ENTRY + bytes(keys.mldsa44) + _SLHDSA128S_ENTRY + bytes(keys.slhdsa128s)
++    _require(len(data) == SIGNET_KEY_SET_SIZE, "a key set is 1351 bytes")
++    return data
++
++
++def parse_signet_key_set(data):
++    """The key set in exactly that layout and nothing after it; None otherwise."""
++    data = bytes(data)
++    slh = _KEY_SET_SLHDSA128S_ENTRY_OFFSET
++    if len(data) != SIGNET_KEY_SET_SIZE or data[0] != 2 or data[1:4] != _MLDSA44_ENTRY or data[slh:slh + 3] != _SLHDSA128S_ENTRY:
++        return None
++    return SignetKeySet(data[4:slh], data[slh + 3:])
++
++
++def signet_key_anchor_cold_leaf(cold_pubkey):
++    """The cold key leaf of the anchor, the SLH1 template of the cold key: 20 <cold key> f1."""
++    _require(len(cold_pubkey) == SLHDSA128S_PUBKEY_SIZE, "the cold key is a 32-byte SLH-DSA-SHA2-128s key")
++    return slhdsa128s_leaf(bytes(cold_pubkey))
++
++
++def signet_key_anchor_marker_leaf():
++    """The marker leaf of the anchor: OP_RETURN and a push of "Ark-0 block keys", 18 bytes."""
++    return CScript([OP_RETURN, SIGNET_KEYS_ANCHOR_MARKER])
++
++
++def signet_key_anchor_control_block():
++    """The control block that spends the cold key leaf: c1 and the hash of the marker leaf, 33 bytes."""
++    return p2mr_control_block(LEAF_VERSION_TAPSCRIPT, p2mr_tapleaf_hash(LEAF_VERSION_TAPSCRIPT, signet_key_anchor_marker_leaf()))
++
++
++def signet_key_anchor_script(cold_pubkey):
++    """The anchor script of a cold key: the P2MR output of the cold key leaf and the marker leaf, both
++    at depth one, 52 20 <root>."""
++    tree = p2mr_construct([("cold", signet_key_anchor_cold_leaf(cold_pubkey)), ("marker", signet_key_anchor_marker_leaf())])
++    _require(tree.leaves["cold"].control_block == signet_key_anchor_control_block(), "the cold key leaf is not at depth one next to the marker leaf")
++    return bytes(tree.scriptPubKey)
++
++
++def signet_keys_network(challenge):
++    """The network field of a record: SHA256 of the raw signet challenge."""
++    return hashlib.sha256(bytes(challenge)).digest()
++
++
++def signet_key_record_script(record):
++    """The script of a SignetKeyRecord, 2747 bytes."""
++    _require(len(record.network) == 32, "the network field is 32 bytes")
++    _require(0 <= record.effective_height < 2**32, "E is an unsigned 32-bit height")
++    payload = (SIGNET_KEYRECORD_HEADER + bytes([SIGNET_KEYS_VERSION]) + bytes(record.network)
++               + record.effective_height.to_bytes(4, "little")
++               + serialize_signet_key_set(record.current) + serialize_signet_key_set(record.next))
++    _require(len(payload) == SIGNET_KEYRECORD_PAYLOAD_SIZE, "a record's payload is 2743 bytes")
++    return bytes([OP_PUSHDATA2]) + len(payload).to_bytes(2, "little") + payload + bytes([OP_RETURN])
++
++
++def parse_signet_key_record(script, network):
++    """The SignetKeyRecord in exactly that form, for network; None otherwise, also when its network
++    field is another network's."""
++    script = bytes(script)
++    if len(script) != SIGNET_KEYRECORD_SCRIPT_SIZE or script[-1] != OP_RETURN:
++        return None
++    if script[:3] != bytes([OP_PUSHDATA2]) + SIGNET_KEYRECORD_PAYLOAD_SIZE.to_bytes(2, "little"):
++        return None
++    if script[3:7] != SIGNET_KEYRECORD_HEADER or script[7] != SIGNET_KEYS_VERSION:
++        return None
++    if script[_RECORD_NETWORK_OFFSET:_RECORD_HEIGHT_OFFSET] != bytes(network):
++        return None
++    current = parse_signet_key_set(script[_RECORD_CURRENT_OFFSET:_RECORD_NEXT_OFFSET])
++    following = parse_signet_key_set(script[_RECORD_NEXT_OFFSET:-1])
++    if current is None or following is None:
++        return None
++    return SignetKeyRecord(bytes(network), int.from_bytes(script[_RECORD_HEIGHT_OFFSET:_RECORD_CURRENT_OFFSET], "little"), current, following)
++
++
++def signet_key_intent_bit(version):
++    """Whether a block version sets the intent bit."""
++    return bool((version >> SIGNET_KEY_INTENT_BIT) & 1)
++
++
++def signet_key_land_bit(version):
++    """Whether a block version sets the landing bit."""
++    return bool((version >> SIGNET_KEY_LAND_BIT) & 1)
++
++
++def signet_key_bits(version, *, intent=False, land=False):
++    """version with the intent bit and the landing bit set as given, and cleared otherwise. A block
++    producer sets them right after it builds the block from the template, which never sets them."""
++    version &= ~((1 << SIGNET_KEY_INTENT_BIT) | (1 << SIGNET_KEY_LAND_BIT))
++    return version | (int(intent) << SIGNET_KEY_INTENT_BIT) | (int(land) << SIGNET_KEY_LAND_BIT)
++
++
++def signet_key_ref_script(anchor):
++    """The PQA1 script that refers to anchor, a COutPoint (messages.py), 43 bytes."""
++    _require(0 <= anchor.n < 2**32, "an output index is 32 bits")
++    return SIGNET_KEYREF_PREFIX + bytes([SIGNET_KEYS_VERSION]) + anchor.serialize()
++
++
++def signet_key_ref(block):
++    """The anchor (a COutPoint) the block refers to, if its coinbase has PQA1 in exactly the required
++    form: at c - 2 with c >= 2, amount 0, 43 bytes that start with the prefix and the version, and no
++    other output that starts with the prefix. None otherwise."""
++    if not block.vtx:
++        return None
++    c = witness_commitment_index(block)
++    if c is None or c < 2:
++        return None
++    outs = block.vtx[0].vout
++    index = c - 2
++    script = bytes(outs[index].scriptPubKey)
++    if outs[index].nValue != 0 or len(script) != SIGNET_KEYREF_SCRIPT_SIZE or not _starts_with(script, SIGNET_KEYREF_PREFIX):
++        return None
++    if script[len(SIGNET_KEYREF_PREFIX)] != SIGNET_KEYS_VERSION:
++        return None
++    if any(i != index and _starts_with(o.scriptPubKey, SIGNET_KEYREF_PREFIX) for i, o in enumerate(outs)):
++        return None
++    outpoint = script[len(SIGNET_KEYREF_PREFIX) + 1:]
++    return COutPoint(int.from_bytes(outpoint[:32], "little"), int.from_bytes(outpoint[32:], "little"))
++
++
++def signet_key_next_script(keys):
++    """The PQN1 script that announces keys, a SignetKeySet, 1360 bytes."""
++    return SIGNET_KEYNEXT_PREFIX + bytes([SIGNET_KEYS_VERSION]) + serialize_signet_key_set(keys)
++
++
++def signet_key_next(block):
++    """The SignetKeySet the block announces, if its coinbase has PQN1 in exactly the required form: at
++    c - 3 with c >= 3, amount 0, 1360 bytes that start with the prefix and the version and end in a
++    key set in its layout, and no other output that starts with the prefix. None otherwise. The intent
++    bit is not looked at."""
++    if not block.vtx:
++        return None
++    c = witness_commitment_index(block)
++    if c is None or c < 3:
++        return None
++    outs = block.vtx[0].vout
++    index = c - 3
++    script = bytes(outs[index].scriptPubKey)
++    if outs[index].nValue != 0 or len(script) != SIGNET_KEYNEXT_SCRIPT_SIZE or not _starts_with(script, SIGNET_KEYNEXT_PREFIX):
++        return None
++    if script[len(SIGNET_KEYNEXT_PREFIX)] != SIGNET_KEYS_VERSION:
++        return None
++    if any(i != index and _starts_with(o.scriptPubKey, SIGNET_KEYNEXT_PREFIX) for i, o in enumerate(outs)):
++        return None
++    return parse_signet_key_set(script[len(SIGNET_KEYNEXT_PREFIX) + 1:])
++
++
++def check_signet_key_next_form(block):
++    """The form of rule L-1N: a block that sets the intent bit has PQN1 in exactly the required form;
++    one that does not has no coinbase output that starts with the PQN1 prefix."""
++    if not block.vtx:
++        return False
++    if signet_key_intent_bit(block.nVersion):
++        return signet_key_next(block) is not None
++    return not any(_starts_with(o.scriptPubKey, SIGNET_KEYNEXT_PREFIX) for o in block.vtx[0].vout)
++
++
++def _insert_before_commitment(block, script, what):
++    """Insert an output of amount 0 with script right before the witness commitment output, which must
++    carry no push yet and no SLH output before it. Returns the index of the new output."""
++    c = witness_commitment_index(block)
++    _require(c is not None, "the block has no witness commitment")
++    outs = block.vtx[0].vout
++    _require(len(bytes(outs[c].scriptPubKey)) == WITNESS_COMMITMENT_SIZE,
++             f"the witness commitment output already carries pushes: {what} goes in before the block is signed")
++    _require(not any(_starts_with(o.scriptPubKey, SIGNET_SLH_SCRIPT_PREFIX[:8]) or bytes(o.scriptPubKey) == SIGNET_SLH_PLACEHOLDER for o in outs),
++             f"the coinbase already has an SLH output: {what} goes in before it")
++    outs.insert(c, CTxOut(0, script))
++    block.hashMerkleRoot = block.calc_merkle_root()
++    _require(witness_commitment_index(block) == c + 1, "the witness commitment output did not move up by one")
++    return c
++
++
++def insert_signet_key_next(block, keys):
++    """For the intent block only, whose intent bit is already set (signet_key_bits): insert PQN1 for
++    keys right before the witness commitment output, before PQA1 and the SLH output go in, which puts
++    it at c - 3. Returns the index it was inserted at."""
++    outs = block.vtx[0].vout
++    _require(signet_key_intent_bit(block.nVersion), "PQN1 goes only into a block that sets the intent bit")
++    _require(not any(_starts_with(o.scriptPubKey, SIGNET_KEYNEXT_PREFIX) for o in outs), "the coinbase already has PQN1")
++    _require(not any(_starts_with(o.scriptPubKey, SIGNET_KEYREF_PREFIX) for o in outs), "PQN1 goes in before PQA1")
++    return _insert_before_commitment(block, signet_key_next_script(keys), "PQN1")
++
++
++def insert_signet_key_ref(block, anchor):
++    """Insert PQA1 for anchor (a COutPoint) right before the witness commitment output, before the SLH
++    output goes in, which puts it at c - 2. Returns the index it was inserted at."""
++    _require(not any(_starts_with(o.scriptPubKey, SIGNET_KEYREF_PREFIX) for o in block.vtx[0].vout), "the coinbase already has PQA1")
++    return _insert_before_commitment(block, signet_key_ref_script(anchor), "PQA1")
++
++
++def signet_key_change_tx(anchor, anchor_value, cold_pubkey, record_script, *, locktime=0, sequence=SIGNET_KEY_CHANGE_SEQUENCE):
++    """The unsigned key change that spends the anchor at anchor (a COutPoint), worth anchor_value:
++    vout[0] the anchor script with the same amount (no fee), vout[1] the record with amount 0."""
++    _require(len(bytes(record_script)) == SIGNET_KEYRECORD_SCRIPT_SIZE, "a record's script is 2747 bytes")
++    tx = CTransaction()
++    tx.version = 2
++    tx.vin = [CTxIn(COutPoint(anchor.hash, anchor.n), b"", sequence)]
++    tx.vout = [CTxOut(anchor_value, signet_key_anchor_script(cold_pubkey)), CTxOut(0, bytes(record_script))]
++    tx.nLockTime = locktime
++    return tx
++
++
++def signet_key_change_sighash(tx, anchor_value, cold_pubkey):
++    """The 32-byte message the cold key signs for the key change tx: SIGHASH_DEFAULT, no annex, key
++    version 2, over the anchor it spends and the cold key leaf."""
++    return slhdsa128s_sighash(tx, [CTxOut(anchor_value, signet_key_anchor_script(cold_pubkey))], 0, signet_key_anchor_cold_leaf(cold_pubkey))
++
++
++def signet_key_change_witness(signature, cold_pubkey):
++    """The witness stack of a key change's input: the 7856-byte signature (SIGHASH_DEFAULT, so no hash
++    type byte) in sixteen chunks, 520 bytes each and the last 56, the cold key leaf and the control
++    block."""
++    _require(len(signature) == SLHDSA128S_SIGNATURE_SIZE, "a key change is signed with SIGHASH_DEFAULT: a 7856-byte signature")
++    witness = slhdsa128s_sig_chunks(bytes(signature)) + [bytes(signet_key_anchor_cold_leaf(cold_pubkey)), signet_key_anchor_control_block()]
++    _require(len(witness) == 18 and len(witness[15]) == 56, "a key change's witness is 18 elements, the last chunk 56 bytes")
++    return witness
++
++
++def _filler(label, size):
++    """size fixed bytes for label: SHA256(label || LE32(i)) for i = 0, 1, ..., cut to size. They stand
++    in for keys and txids in the vectors; nothing is signed with them."""
++    data = b""
++    i = 0
++    while len(data) < size:
++        data += hashlib.sha256(label + i.to_bytes(4, "little")).digest()
++        i += 1
++    return data[:size]
++
++
++def _vector_key_set(name):
++    return SignetKeySet(_filler(b"signet_keys vectors " + name + b" ML-DSA-44 key", MLDSA44_PUBKEY_SIZE),
++                        _filler(b"signet_keys vectors " + name + b" SLH-DSA key", SLHDSA128S_PUBKEY_SIZE))
++
++
++def blockkeys_vectors():
++    """The vectors of src/test/data/signet_blockkeys_vectors.json, from fixed bytes (_filler): the
++    anchor of a cold key (its leaves, their hashes, the root, the control block and the anchor script),
++    two key sets P and N, the network field and the record (E, P, N) for the Ark-0 challenge and for
++    the OP_TRUE challenge, PQA1 for a fixed outpoint and PQN1 for N. Hex strings, byte for byte."""
++    cold = _filler(b"signet_keys vectors cold key", SLHDSA128S_PUBKEY_SIZE)
++    cold_leaf = signet_key_anchor_cold_leaf(cold)
++    marker_leaf = signet_key_anchor_marker_leaf()
++    cold_hash = p2mr_tapleaf_hash(LEAF_VERSION_TAPSCRIPT, cold_leaf)
++    marker_hash = p2mr_tapleaf_hash(LEAF_VERSION_TAPSCRIPT, marker_leaf)
++    root = p2mr_tapbranch_hash(cold_hash, marker_hash)
++    control = signet_key_anchor_control_block()
++    script = signet_key_anchor_script(cold)
++    _require(len(cold_leaf) == 34 and len(marker_leaf) == 18 and len(control) == 33, "the leaves are 34 and 18 bytes, the control block 33")
++    _require(script == bytes(p2mr_script_pubkey(root)), "the anchor script commits to TapBranch(h_C, h_M)")
++    _require(p2mr_root_from_path(cold_hash, [control[1:]]) == root, "the control block leads from the cold key leaf to the root")
++
++    current, following = _vector_key_set(b"P"), _vector_key_set(b"N")
++    effective_height = 80000
++    records = []
++    for name, challenge in (("Ark-0", ARK0_SIGNET_CHALLENGE), ("OP_TRUE", bytes([OP_TRUE]))):
++        network = signet_keys_network(challenge)
++        record = SignetKeyRecord(network, effective_height, current, following)
++        record_script = signet_key_record_script(record)
++        _require(parse_signet_key_record(record_script, network) == record, "the record does not parse back")
++        records.append({
++            "name": name,
++            "challenge": challenge.hex(),
++            "network": network.hex(),
++            "effective_height": effective_height,
++            "script": record_script.hex(),
++        })
++    _require(parse_signet_key_record(bytes.fromhex(records[0]["script"]), bytes.fromhex(records[1]["network"])) is None,
++             "a record parses for another network")
++
++    anchor = COutPoint(int.from_bytes(_filler(b"signet_keys vectors anchor txid", 32), "little"), 0x01020304)
++    next_script = signet_key_next_script(following)
++    _require(parse_signet_key_set(next_script[len(SIGNET_KEYNEXT_PREFIX) + 1:]) == following, "PQN1 does not hold N")
++    return {
++        "anchor": {
++            "cold_pubkey": cold.hex(),
++            "cold_leaf": bytes(cold_leaf).hex(),
++            "marker_leaf": bytes(marker_leaf).hex(),
++            "cold_leaf_hash": cold_hash.hex(),
++            "marker_leaf_hash": marker_hash.hex(),
++            "merkle_root": root.hex(),
++            "control_block": control.hex(),
++            "script": script.hex(),
++        },
++        "key_sets": {
++            name: {
++                "mldsa44": keys.mldsa44.hex(),
++                "slhdsa128s": keys.slhdsa128s.hex(),
++                "serialized": serialize_signet_key_set(keys).hex(),
++            } for name, keys in (("P", current), ("N", following))
++        },
++        "records": records,
++        # The txid as RPCs print it (reversed), and the script, which holds it in serialization order.
++        "reference": {
++            "txid": f"{anchor.hash:064x}",
++            "vout": anchor.n,
++            "script": signet_key_ref_script(anchor).hex(),
++        },
++        "next": {
++            "script": next_script.hex(),
++        },
++    }
+-- 
+2.49.0.windows.1
+

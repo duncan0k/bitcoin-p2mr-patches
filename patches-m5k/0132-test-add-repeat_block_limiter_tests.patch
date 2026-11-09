@@ -1,0 +1,221 @@
+From e2a8bef7bf11d3578e0b8baeba0b485a566bb36d Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 07:08:05 -0700
+Subject: [PATCH 132/133] test: add repeat_block_limiter_tests
+
+repeat_block_limiter_tests checks node::RepeatBlockLimiter on its own:
+its parameters; that it remembers the blocks sent, the last 2048 of them
+always; that 8 repeats are served at once and the ninth waits for the
+token that comes back a minute after the first was taken; that tokens
+come back one a minute up to 8, counted from when a full bucket gave its
+first, and not while the bucket is full or when the clock goes back;
+that a new repeat waits behind older ones even with tokens back; and
+that of 20 deferred requests the last 16 are kept and answered one a
+minute, oldest first.
+---
+ src/test/CMakeLists.txt                 |   1 +
+ src/test/repeat_block_limiter_tests.cpp | 180 ++++++++++++++++++++++++
+ 2 files changed, 181 insertions(+)
+ create mode 100644 src/test/repeat_block_limiter_tests.cpp
+
+diff --git a/src/test/CMakeLists.txt b/src/test/CMakeLists.txt
+index aecde41..fc307c1 100644
+--- a/src/test/CMakeLists.txt
++++ b/src/test/CMakeLists.txt
+@@ -92,6 +92,7 @@ add_executable(test_bitcoin
+   raii_event_tests.cpp
+   random_tests.cpp
+   rbf_tests.cpp
++  repeat_block_limiter_tests.cpp
+   rest_tests.cpp
+   result_tests.cpp
+   reverselock_tests.cpp
+diff --git a/src/test/repeat_block_limiter_tests.cpp b/src/test/repeat_block_limiter_tests.cpp
+new file mode 100644
+index 0000000..0a65131
+--- /dev/null
++++ b/src/test/repeat_block_limiter_tests.cpp
+@@ -0,0 +1,180 @@
++// Copyright (c) 2026 duncan0k
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <node/repeat_block_limiter.h>
++#include <protocol.h>
++#include <test/util/common.h>
++#include <test/util/setup_common.h>
++#include <uint256.h>
++
++#include <boost/test/unit_test.hpp>
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++using node::RepeatBlockLimiter;
++using namespace std::chrono_literals;
++
++namespace {
++
++constexpr std::chrono::microseconds T0{1'000'000'000s};
++
++CInv BlockInv(uint8_t n, uint32_t type = MSG_WITNESS_BLOCK) { return CInv{type, uint256{n}}; }
++
++void CheckInv(const std::optional<CInv>& got, const CInv& want)
++{
++    BOOST_REQUIRE(got.has_value());
++    BOOST_CHECK_EQUAL(got->type, want.type);
++    BOOST_CHECK_EQUAL(got->hash, want.hash);
++}
++
++/** Use up the bucket of a new limiter at time t. */
++void EmptyBucket(RepeatBlockLimiter& limiter, std::chrono::microseconds t)
++{
++    for (int i{0}; i < RepeatBlockLimiter::TOKENS_MAX; ++i) {
++        BOOST_REQUIRE(limiter.ServeRepeat(BlockInv(200), t));
++    }
++    BOOST_REQUIRE_EQUAL(limiter.Tokens(t), 0);
++}
++
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(repeat_block_limiter_tests, BasicTestingSetup)
++
++BOOST_AUTO_TEST_CASE(parameters)
++{
++    BOOST_CHECK_EQUAL(RepeatBlockLimiter::SENT_BLOCKS_REMEMBERED, 2048U);
++    BOOST_CHECK_EQUAL(RepeatBlockLimiter::SENT_BLOCKS_FP_RATE, 0.000001);
++    BOOST_CHECK_EQUAL(RepeatBlockLimiter::TOKENS_MAX, 8);
++    BOOST_CHECK(RepeatBlockLimiter::TOKEN_INTERVAL == 60s);
++    BOOST_CHECK_EQUAL(RepeatBlockLimiter::DEFERRED_MAX, 16U);
++}
++
++BOOST_AUTO_TEST_CASE(blocks_sent)
++{
++    RepeatBlockLimiter limiter;
++    BOOST_CHECK(!limiter.SentBefore(uint256{1}));
++    limiter.SentInFull(uint256{1});
++    BOOST_CHECK(limiter.SentBefore(uint256{1}));
++    BOOST_CHECK(!limiter.SentBefore(uint256{2}));
++
++    // The last SENT_BLOCKS_REMEMBERED blocks sent are always remembered.
++    std::vector<uint256> hashes;
++    for (unsigned int i{0}; i < RepeatBlockLimiter::SENT_BLOCKS_REMEMBERED; ++i) {
++        hashes.push_back(m_rng.rand256());
++        limiter.SentInFull(hashes.back());
++    }
++    for (const uint256& hash : hashes) BOOST_CHECK(limiter.SentBefore(hash));
++}
++
++BOOST_AUTO_TEST_CASE(tokens_then_one_a_minute)
++{
++    RepeatBlockLimiter limiter;
++    BOOST_CHECK_EQUAL(limiter.Tokens(T0), RepeatBlockLimiter::TOKENS_MAX);
++    BOOST_CHECK_EQUAL(limiter.DeferredCount(), 0U);
++
++    // Eight repeats are served right away, each taking a token.
++    for (int i{0}; i < RepeatBlockLimiter::TOKENS_MAX; ++i) {
++        BOOST_CHECK(limiter.ServeRepeat(BlockInv(1), T0));
++        BOOST_CHECK_EQUAL(limiter.Tokens(T0), RepeatBlockLimiter::TOKENS_MAX - 1 - i);
++    }
++    BOOST_CHECK_EQUAL(limiter.DeferredCount(), 0U);
++    BOOST_CHECK(!limiter.NextDeferred(T0 + 1h));
++
++    // The ninth waits for a token, which comes back a minute after the first was taken.
++    BOOST_CHECK(!limiter.ServeRepeat(BlockInv(1, MSG_CMPCT_BLOCK), T0));
++    BOOST_CHECK_EQUAL(limiter.DeferredCount(), 1U);
++    BOOST_CHECK_EQUAL(limiter.Tokens(T0), 0);
++    BOOST_CHECK(!limiter.NextDeferred(T0 + 59s));
++    BOOST_CHECK_EQUAL(limiter.DeferredCount(), 1U);
++    CheckInv(limiter.NextDeferred(T0 + 60s), BlockInv(1, MSG_CMPCT_BLOCK));
++    BOOST_CHECK_EQUAL(limiter.DeferredCount(), 0U);
++    BOOST_CHECK_EQUAL(limiter.Tokens(T0 + 60s), 0);
++    BOOST_CHECK(!limiter.NextDeferred(T0 + 1h));
++
++    // Tokens come back one a minute, up to the size of the bucket.
++    RepeatBlockLimiter other;
++    EmptyBucket(other, T0);
++    BOOST_CHECK_EQUAL(other.Tokens(T0 + 59s), 0);
++    BOOST_CHECK_EQUAL(other.Tokens(T0 + 60s), 1);
++    BOOST_CHECK_EQUAL(other.Tokens(T0 + 179s), 2);
++    BOOST_CHECK_EQUAL(other.Tokens(T0 + 180s), 3);
++    BOOST_CHECK_EQUAL(other.Tokens(T0 + 8min), RepeatBlockLimiter::TOKENS_MAX);
++    BOOST_CHECK_EQUAL(other.Tokens(T0 + 24h), RepeatBlockLimiter::TOKENS_MAX);
++}
++
++BOOST_AUTO_TEST_CASE(partial_use)
++{
++    RepeatBlockLimiter limiter;
++    // A token taken from a full bucket comes back a minute later, counted from then.
++    BOOST_CHECK_EQUAL(limiter.Tokens(T0 - 1h), RepeatBlockLimiter::TOKENS_MAX);
++    BOOST_CHECK(limiter.ServeRepeat(BlockInv(1), T0));
++    BOOST_CHECK(limiter.ServeRepeat(BlockInv(1), T0 + 30s));
++    BOOST_CHECK_EQUAL(limiter.Tokens(T0 + 59s), 6);
++    BOOST_CHECK_EQUAL(limiter.Tokens(T0 + 60s), 7);
++    BOOST_CHECK_EQUAL(limiter.Tokens(T0 + 119s), 7);
++    BOOST_CHECK_EQUAL(limiter.Tokens(T0 + 120s), 8);
++
++    // A full bucket gains nothing while it waits.
++    const auto t1{T0 + 10min};
++    EmptyBucket(limiter, t1);
++    BOOST_CHECK_EQUAL(limiter.Tokens(t1 + 59s), 0);
++    BOOST_CHECK_EQUAL(limiter.Tokens(t1 + 60s), 1);
++
++    // A clock that goes back adds nothing.
++    RepeatBlockLimiter other;
++    EmptyBucket(other, T0);
++    BOOST_CHECK_EQUAL(other.Tokens(T0 - 1h), 0);
++    BOOST_CHECK(!other.ServeRepeat(BlockInv(1), T0 - 1h));
++    BOOST_CHECK(!other.NextDeferred(T0 - 1h));
++    CheckInv(other.NextDeferred(T0 + 60s), BlockInv(1));
++}
++
++BOOST_AUTO_TEST_CASE(deferred_first_in_first_out)
++{
++    RepeatBlockLimiter limiter;
++    EmptyBucket(limiter, T0);
++    BOOST_CHECK(!limiter.ServeRepeat(BlockInv(1), T0));
++    BOOST_CHECK(!limiter.ServeRepeat(BlockInv(2), T0));
++
++    // Two tokens are back, but a new repeat still waits behind the older ones.
++    const auto t1{T0 + 2min};
++    BOOST_CHECK_EQUAL(limiter.Tokens(t1), 2);
++    BOOST_CHECK(!limiter.ServeRepeat(BlockInv(3), t1));
++    BOOST_CHECK_EQUAL(limiter.DeferredCount(), 3U);
++    BOOST_CHECK_EQUAL(limiter.Tokens(t1), 2);
++    CheckInv(limiter.NextDeferred(t1), BlockInv(1));
++    CheckInv(limiter.NextDeferred(t1), BlockInv(2));
++    BOOST_CHECK(!limiter.NextDeferred(t1));
++    BOOST_CHECK_EQUAL(limiter.DeferredCount(), 1U);
++    CheckInv(limiter.NextDeferred(t1 + 1min), BlockInv(3));
++    BOOST_CHECK_EQUAL(limiter.DeferredCount(), 0U);
++
++    // Once the queue is empty and a token is back, a repeat is served right away again.
++    BOOST_CHECK(limiter.ServeRepeat(BlockInv(4), t1 + 2min));
++}
++
++BOOST_AUTO_TEST_CASE(deferred_bounded)
++{
++    RepeatBlockLimiter limiter;
++    EmptyBucket(limiter, T0);
++    // Twenty repeats: the queue keeps the last sixteen, the four oldest are dropped.
++    for (uint8_t i{0}; i < 20; ++i) {
++        BOOST_CHECK(!limiter.ServeRepeat(BlockInv(i), T0));
++        BOOST_CHECK_EQUAL(limiter.DeferredCount(), std::min<size_t>(i + 1, RepeatBlockLimiter::DEFERRED_MAX));
++    }
++    // They are answered one a minute, oldest first.
++    for (uint8_t i{4}; i < 20; ++i) {
++        const auto t{T0 + (i - 3) * 1min};
++        BOOST_CHECK(!limiter.NextDeferred(t - 1s));
++        CheckInv(limiter.NextDeferred(t), BlockInv(i));
++        BOOST_CHECK(!limiter.NextDeferred(t));
++    }
++    BOOST_CHECK_EQUAL(limiter.DeferredCount(), 0U);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+-- 
+2.49.0.windows.1
+

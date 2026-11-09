@@ -1,0 +1,377 @@
+From 71c0cfdf88fb603bcc0f2146bb2c947e4f6db5b0 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 06:29:52 -0700
+Subject: [PATCH 126/133] signet: add the formats of the block key rules: key
+ anchor, reference, record, key sets
+
+The block key rules of a signet (doc/signet-blockkeys.md) let a cold
+key change the keys its ML-DSA-44 and SLH-DSA-SHA2-128s block
+signatures are checked against, with a delay. This commit adds the
+byte formats they rely on, in src/signet_keys.{h,cpp}, which a later
+commit in this series puts to use. Only bytes at fixed offsets are
+compared; nothing parses a script with GetOp.
+
+- The key anchor: a P2MR output of two leaves of version 0xc0 at
+  depth one, the SLH1 template of the cold key, <cold key>
+  OP_CHECKSLHDSA128S, and a marker leaf, OP_RETURN with the 16 bytes
+  "Ark-0 block keys", which fails whenever it runs. The control block
+  that spends the cold key leaf is 0xc1 and the hash of the marker
+  leaf; the root is the one the interpreter computes from it.
+- The reference every block carries to the current anchor, "PQA1":
+  at coinbase index c - 2, where c >= 2 is the witness commitment's
+  index, amount 0, OP_RETURN and a 41-byte push of the header, the
+  version 0x01 and the outpoint (txid in serialization order, index
+  little-endian), 43 bytes; no other coinbase output may start with
+  6a 29 50 51 41 31.
+- The record a key change leaves at its output 1, "PQR1": OP_PUSHDATA2,
+  a payload of 2743 bytes, OP_RETURN, 2747 bytes. The payload holds
+  the header, the version, the network (SHA256 of the challenge), the
+  landing height E (LE32, unsigned) and two key sets, the set in force
+  where the change is made and the set it lands. The script does not
+  start with OP_RETURN, so the output stays in the UTXO set; its first
+  push exceeds 520 bytes, so no script spends it. A record for another
+  network does not parse.
+- A key set: the number of algorithms, then per algorithm its id, k,
+  n and n keys. This version accepts one layout only: ML-DSA-44 then
+  SLH-DSA-SHA2-128s, k = n = 1 each, 1351 bytes.
+
+The file joins bitcoin_common and the kernel library, as the startup
+log of the chain parameters names the anchor script.
+---
+ src/CMakeLists.txt        |   1 +
+ src/kernel/CMakeLists.txt |   1 +
+ src/signet_keys.cpp       | 175 ++++++++++++++++++++++++++++++++++++++
+ src/signet_keys.h         | 115 +++++++++++++++++++++++++
+ 4 files changed, 292 insertions(+)
+ create mode 100644 src/signet_keys.cpp
+ create mode 100644 src/signet_keys.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 5c82552..c77a725 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -141,6 +141,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
+   script/sign.cpp
+   script/signingprovider.cpp
+   script/solver.cpp
++  signet_keys.cpp
+ )
+ target_link_libraries(bitcoin_common
+   PRIVATE
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index 280ccfb..8579377 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -54,6 +54,7 @@ add_library(bitcoinkernel
+   ../script/sigcache.cpp
+   ../script/solver.cpp
+   ../signet.cpp
++  ../signet_keys.cpp
+   ../streams.cpp
+   ../support/lockedpool.cpp
+   ../sync.cpp
+diff --git a/src/signet_keys.cpp b/src/signet_keys.cpp
+new file mode 100644
+index 0000000..7cda653
+--- /dev/null
++++ b/src/signet_keys.cpp
+@@ -0,0 +1,175 @@
++// Copyright (c) 2026 The Bitcoin Core developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#include <signet_keys.h>
++
++#include <consensus/validation.h>
++#include <crypto/common.h>
++#include <crypto/mldsa44.h>
++#include <crypto/sha256.h>
++#include <crypto/slhdsa128s.h>
++#include <script/interpreter.h>
++#include <util/check.h>
++
++#include <algorithm>
++#include <cassert>
++
++static_assert(SIGNET_KEY_SET_SIZE == 1 + 3 + MLDSA44_PUBKEY_SIZE + 3 + SLHDSA128S_PUBKEY_SIZE);
++
++//! The bytes each algorithm's entry starts with: the algorithm, k = 1 and n = 1.
++static constexpr std::array<uint8_t, 3> MLDSA44_ENTRY{SIGNET_KEYS_ALG_MLDSA44, 0x01, 0x01};
++static constexpr std::array<uint8_t, 3> SLHDSA128S_ENTRY{SIGNET_KEYS_ALG_SLHDSA128S, 0x01, 0x01};
++//! Offsets of the two keys in a key set.
++static constexpr size_t KEY_SET_MLDSA44_OFFSET{1 + MLDSA44_ENTRY.size()};
++static constexpr size_t KEY_SET_SLHDSA128S_OFFSET{KEY_SET_MLDSA44_OFFSET + MLDSA44_PUBKEY_SIZE + SLHDSA128S_ENTRY.size()};
++static_assert(KEY_SET_SLHDSA128S_OFFSET + SLHDSA128S_PUBKEY_SIZE == SIGNET_KEY_SET_SIZE);
++
++std::vector<unsigned char> SerializeSignetKeySet(const SignetKeySet& keys)
++{
++    assert(keys.mldsa44.size() == MLDSA44_PUBKEY_SIZE && keys.slhdsa128s.size() == SLHDSA128S_PUBKEY_SIZE);
++    std::vector<unsigned char> out;
++    out.reserve(SIGNET_KEY_SET_SIZE);
++    out.push_back(0x02); // two algorithms
++    out.insert(out.end(), MLDSA44_ENTRY.begin(), MLDSA44_ENTRY.end());
++    out.insert(out.end(), keys.mldsa44.begin(), keys.mldsa44.end());
++    out.insert(out.end(), SLHDSA128S_ENTRY.begin(), SLHDSA128S_ENTRY.end());
++    out.insert(out.end(), keys.slhdsa128s.begin(), keys.slhdsa128s.end());
++    assert(out.size() == SIGNET_KEY_SET_SIZE);
++    return out;
++}
++
++std::optional<SignetKeySet> ParseSignetKeySet(std::span<const unsigned char> bytes)
++{
++    if (bytes.size() != SIGNET_KEY_SET_SIZE || bytes[0] != 0x02) return std::nullopt;
++    if (!std::equal(MLDSA44_ENTRY.begin(), MLDSA44_ENTRY.end(), bytes.begin() + 1)) return std::nullopt;
++    if (!std::equal(SLHDSA128S_ENTRY.begin(), SLHDSA128S_ENTRY.end(), bytes.begin() + KEY_SET_MLDSA44_OFFSET + MLDSA44_PUBKEY_SIZE)) return std::nullopt;
++    return SignetKeySet{
++        .mldsa44 = {bytes.begin() + KEY_SET_MLDSA44_OFFSET, bytes.begin() + KEY_SET_MLDSA44_OFFSET + MLDSA44_PUBKEY_SIZE},
++        .slhdsa128s = {bytes.begin() + KEY_SET_SLHDSA128S_OFFSET, bytes.end()},
++    };
++}
++
++CScript SignetKeyAnchorColdLeaf(std::span<const unsigned char, 32> cold_pubkey)
++{
++    return CScript() << std::vector<unsigned char>(cold_pubkey.begin(), cold_pubkey.end()) << OP_CHECKSLHDSA128S;
++}
++
++CScript SignetKeyAnchorMarkerLeaf()
++{
++    return CScript() << OP_RETURN << std::vector<unsigned char>(SIGNET_KEYS_ANCHOR_MARKER.begin(), SIGNET_KEYS_ANCHOR_MARKER.end());
++}
++
++std::vector<unsigned char> SignetKeyAnchorControlBlock()
++{
++    const CScript marker{SignetKeyAnchorMarkerLeaf()};
++    const uint256 marker_hash{ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, marker)};
++    // The leaf version of the leaf it spends, with the lowest bit set, as P2MR requires; then the one
++    // node on its path, the marker leaf.
++    std::vector<unsigned char> control{static_cast<unsigned char>(TAPROOT_LEAF_TAPSCRIPT | 1)};
++    control.insert(control.end(), marker_hash.begin(), marker_hash.end());
++    return control;
++}
++
++CScript SignetKeyAnchorScript(std::span<const unsigned char, 32> cold_pubkey)
++{
++    const CScript cold_leaf{SignetKeyAnchorColdLeaf(cold_pubkey)};
++    // The root the interpreter computes for the cold key leaf spent with that control block: the
++    // TapBranch of the two leaf hashes, sorted.
++    const uint256 root{ComputeP2MRMerkleRoot(SignetKeyAnchorControlBlock(), ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, cold_leaf))};
++    return CScript() << OP_2 << std::vector<unsigned char>(root.begin(), root.end());
++}
++
++CScript SignetKeyRefScript(const COutPoint& anchor)
++{
++    std::vector<unsigned char> push(SIGNET_KEYREF_HEADER.begin(), SIGNET_KEYREF_HEADER.end());
++    push.push_back(SIGNET_KEYS_VERSION);
++    push.insert(push.end(), anchor.hash.begin(), anchor.hash.end());
++    unsigned char n[4];
++    WriteLE32(n, anchor.n);
++    push.insert(push.end(), n, n + 4);
++    return CScript() << OP_RETURN << push;
++}
++
++std::optional<COutPoint> SignetKeyRef(const CBlock& block)
++{
++    if (block.vtx.empty()) return std::nullopt;
++    const int cidx{GetWitnessCommitmentIndex(block)};
++    if (cidx == NO_WITNESS_COMMITMENT || cidx < 2) return std::nullopt;
++    const std::vector<CTxOut>& outs{block.vtx[0]->vout};
++    const size_t ref_index{static_cast<size_t>(cidx - 2)};
++    const CTxOut& ref{outs[ref_index]};
++    const CScript& script{ref.scriptPubKey};
++    if (ref.nValue != 0 || script.size() != SIGNET_KEYREF_SCRIPT_SIZE) return std::nullopt;
++    if (!std::equal(SIGNET_KEYREF_PREFIX.begin(), SIGNET_KEYREF_PREFIX.end(), script.begin())) return std::nullopt;
++    if (script[SIGNET_KEYREF_PREFIX.size()] != SIGNET_KEYS_VERSION) return std::nullopt;
++    // No other coinbase output may start like a reference, whatever follows.
++    for (size_t i{0}; i < outs.size(); ++i) {
++        if (i == ref_index) continue;
++        const CScript& other{outs[i].scriptPubKey};
++        if (other.size() >= SIGNET_KEYREF_PREFIX.size() && std::equal(SIGNET_KEYREF_PREFIX.begin(), SIGNET_KEYREF_PREFIX.end(), other.begin())) {
++            return std::nullopt;
++        }
++    }
++    const std::span<const unsigned char> outpoint{script.data() + SIGNET_KEYREF_PREFIX.size() + 1, 36};
++    uint256 txid;
++    std::copy_n(outpoint.begin(), 32, txid.begin());
++    return COutPoint{Txid::FromUint256(txid), ReadLE32(outpoint.data() + 32)};
++}
++
++uint256 SignetKeysNetwork(std::span<const unsigned char> challenge)
++{
++    uint256 network;
++    CSHA256().Write(challenge.data(), challenge.size()).Finalize(network.begin());
++    return network;
++}
++
++//! Offsets in a record's script: the payload follows OP_PUSHDATA2 and its two length bytes.
++static constexpr size_t RECORD_PAYLOAD_OFFSET{3};
++static constexpr size_t RECORD_NETWORK_OFFSET{RECORD_PAYLOAD_OFFSET + SIGNET_KEYRECORD_HEADER.size() + 1};
++static constexpr size_t RECORD_HEIGHT_OFFSET{RECORD_NETWORK_OFFSET + 32};
++static constexpr size_t RECORD_CURRENT_OFFSET{RECORD_HEIGHT_OFFSET + 4};
++static constexpr size_t RECORD_NEXT_OFFSET{RECORD_CURRENT_OFFSET + SIGNET_KEY_SET_SIZE};
++static_assert(RECORD_NEXT_OFFSET + SIGNET_KEY_SET_SIZE + 1 == SIGNET_KEYRECORD_SCRIPT_SIZE);
++
++CScript SignetKeyRecordScript(const SignetKeyRecord& record)
++{
++    std::vector<unsigned char> script;
++    script.reserve(SIGNET_KEYRECORD_SCRIPT_SIZE);
++    script.push_back(OP_PUSHDATA2);
++    script.push_back(SIGNET_KEYRECORD_PAYLOAD_SIZE & 0xff);
++    script.push_back(SIGNET_KEYRECORD_PAYLOAD_SIZE >> 8);
++    script.insert(script.end(), SIGNET_KEYRECORD_HEADER.begin(), SIGNET_KEYRECORD_HEADER.end());
++    script.push_back(SIGNET_KEYS_VERSION);
++    script.insert(script.end(), record.network.begin(), record.network.end());
++    unsigned char height[4];
++    WriteLE32(height, record.effective_height);
++    script.insert(script.end(), height, height + 4);
++    const std::vector<unsigned char> current{SerializeSignetKeySet(record.current)};
++    const std::vector<unsigned char> next{SerializeSignetKeySet(record.next)};
++    script.insert(script.end(), current.begin(), current.end());
++    script.insert(script.end(), next.begin(), next.end());
++    script.push_back(OP_RETURN);
++    assert(script.size() == SIGNET_KEYRECORD_SCRIPT_SIZE);
++    return CScript(script.begin(), script.end());
++}
++
++std::optional<SignetKeyRecord> ParseSignetKeyRecord(const CScript& script, const uint256& network)
++{
++    if (script.size() != SIGNET_KEYRECORD_SCRIPT_SIZE) return std::nullopt;
++    const std::span<const unsigned char> bytes{script.data(), script.size()};
++    if (bytes[0] != OP_PUSHDATA2 || bytes[1] != (SIGNET_KEYRECORD_PAYLOAD_SIZE & 0xff) || bytes[2] != (SIGNET_KEYRECORD_PAYLOAD_SIZE >> 8)) return std::nullopt;
++    if (bytes.back() != OP_RETURN) return std::nullopt;
++    if (!std::equal(SIGNET_KEYRECORD_HEADER.begin(), SIGNET_KEYRECORD_HEADER.end(), bytes.begin() + RECORD_PAYLOAD_OFFSET)) return std::nullopt;
++    if (bytes[RECORD_PAYLOAD_OFFSET + SIGNET_KEYRECORD_HEADER.size()] != SIGNET_KEYS_VERSION) return std::nullopt;
++    if (!std::equal(network.begin(), network.end(), bytes.begin() + RECORD_NETWORK_OFFSET)) return std::nullopt;
++    auto current{ParseSignetKeySet(bytes.subspan(RECORD_CURRENT_OFFSET, SIGNET_KEY_SET_SIZE))};
++    auto next{ParseSignetKeySet(bytes.subspan(RECORD_NEXT_OFFSET, SIGNET_KEY_SET_SIZE))};
++    if (!current || !next) return std::nullopt;
++    return SignetKeyRecord{
++        .network = network,
++        .effective_height = ReadLE32(bytes.data() + RECORD_HEIGHT_OFFSET),
++        .current = std::move(*current),
++        .next = std::move(*next),
++    };
++}
+diff --git a/src/signet_keys.h b/src/signet_keys.h
+new file mode 100644
+index 0000000..0fbdaff
+--- /dev/null
++++ b/src/signet_keys.h
+@@ -0,0 +1,115 @@
++// Copyright (c) 2026 The Bitcoin Core developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#ifndef BITCOIN_SIGNET_KEYS_H
++#define BITCOIN_SIGNET_KEYS_H
++
++#include <primitives/block.h>
++#include <primitives/transaction.h>
++#include <script/script.h>
++#include <uint256.h>
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <vector>
++
++/**
++ * The formats of the block key rules of a signet (doc/signet-blockkeys.md): the key anchor, the
++ * key record a key change leaves in the UTXO set, the key sets it holds, and the reference to the
++ * key anchor every block carries. Only bytes at fixed offsets are compared: nothing here parses a
++ * script with GetOp, so no form of these bytes can reach an assertion.
++ */
++
++/** Version byte that follows the header of each of these formats. */
++inline constexpr uint8_t SIGNET_KEYS_VERSION{0x01};
++
++/** Algorithm ids of a key set. */
++inline constexpr uint8_t SIGNET_KEYS_ALG_MLDSA44{0x01};
++inline constexpr uint8_t SIGNET_KEYS_ALG_SLHDSA128S{0x02};
++/** Size of a key set in the one layout this version accepts: two algorithms, ML-DSA-44 then
++ *  SLH-DSA-SHA2-128s, each with k = n = 1: 02 || 01 01 01 || ML-DSA-44 key (1312) || 02 01 01 ||
++ *  SLH-DSA key (32), 1351 bytes. */
++inline constexpr size_t SIGNET_KEY_SET_SIZE{1 + 3 + 1312 + 3 + 32};
++static_assert(SIGNET_KEY_SET_SIZE == 1351);
++
++/** The block keys of one key set: an ML-DSA-44 key (1312 bytes) and an SLH-DSA-SHA2-128s key
++ *  (PK.seed || PK.root, 32 bytes). */
++struct SignetKeySet {
++    std::vector<unsigned char> mldsa44;
++    std::vector<unsigned char> slhdsa128s;
++    bool operator==(const SignetKeySet&) const = default;
++};
++/** The key set in its layout. Both keys must have their sizes. */
++std::vector<unsigned char> SerializeSignetKeySet(const SignetKeySet& keys);
++/** The key set in exactly that layout and nothing after it; nullopt otherwise. */
++std::optional<SignetKeySet> ParseSignetKeySet(std::span<const unsigned char> bytes);
++
++/** The bytes of the marker leaf of the key anchor: OP_RETURN and a push of these 16 bytes. */
++inline constexpr std::array<unsigned char, 16> SIGNET_KEYS_ANCHOR_MARKER{'A', 'r', 'k', '-', '0', ' ', 'b', 'l', 'o', 'c', 'k', ' ', 'k', 'e', 'y', 's'};
++/** The cold key leaf of the key anchor: the SLH1 template of the cold key, <cold key> OP_CHECKSLHDSA128S,
++ *  34 bytes, of leaf version 0xc0. */
++CScript SignetKeyAnchorColdLeaf(std::span<const unsigned char, 32> cold_pubkey);
++/** The marker leaf of the key anchor: OP_RETURN <SIGNET_KEYS_ANCHOR_MARKER>, 18 bytes, of leaf version
++ *  0xc0, which fails whenever it runs. It keeps the anchor script apart from the SLH1 address of the
++ *  same key, and puts the cold key leaf at depth one, where it executes. */
++CScript SignetKeyAnchorMarkerLeaf();
++/** The anchor script of a cold key: a P2MR output of the two leaves above, at depth one each,
++ *  OP_2 <merkle root>. */
++CScript SignetKeyAnchorScript(std::span<const unsigned char, 32> cold_pubkey);
++/** The control block that spends the cold key leaf of the anchor script: 0xc1 and the hash of the
++ *  marker leaf, 33 bytes. It does not depend on the cold key. */
++std::vector<unsigned char> SignetKeyAnchorControlBlock();
++
++/** Header of the key anchor reference in the coinbase: "PQA1". */
++inline constexpr std::array<uint8_t, 4> SIGNET_KEYREF_HEADER{0x50, 0x51, 0x41, 0x31};
++/** The bytes the reference's script starts with, and no other coinbase output may start with:
++ *  OP_RETURN, a push of 41 bytes, and the header. */
++inline constexpr std::array<uint8_t, 6> SIGNET_KEYREF_PREFIX{0x6a, 0x29, 0x50, 0x51, 0x41, 0x31};
++/** Size of the reference's script: the prefix, the version and an outpoint (txid in serialization
++ *  order, then the index, little-endian), 43 bytes. */
++inline constexpr size_t SIGNET_KEYREF_SCRIPT_SIZE{SIGNET_KEYREF_PREFIX.size() + 1 + 36};
++static_assert(SIGNET_KEYREF_SCRIPT_SIZE == 43);
++/** The script of a reference to an anchor. */
++CScript SignetKeyRefScript(const COutPoint& anchor);
++/**
++ * The anchor a block refers to, if its coinbase has the reference in exactly the required form: at
++ * index c - 2, where c >= 2 is the witness commitment's index, with amount 0 and a script of
++ * SIGNET_KEYREF_SCRIPT_SIZE bytes that starts with SIGNET_KEYREF_PREFIX and the version, and no
++ * other output starting with SIGNET_KEYREF_PREFIX. nullopt when the form is not that one.
++ */
++std::optional<COutPoint> SignetKeyRef(const CBlock& block);
++
++/** Header of the key record a key change leaves at its output 1: "PQR1". */
++inline constexpr std::array<uint8_t, 4> SIGNET_KEYRECORD_HEADER{0x50, 0x51, 0x52, 0x31};
++/** Size of the record's payload: header, version, network, landing height and two key sets. */
++inline constexpr size_t SIGNET_KEYRECORD_PAYLOAD_SIZE{SIGNET_KEYRECORD_HEADER.size() + 1 + 32 + 4 + 2 * SIGNET_KEY_SET_SIZE};
++static_assert(SIGNET_KEYRECORD_PAYLOAD_SIZE == 2743);
++/** Size of the record's script: OP_PUSHDATA2, the little-endian length, the payload and OP_RETURN.
++ *  It does not start with OP_RETURN, so the output stays in the UTXO set; its first push exceeds
++ *  MAX_SCRIPT_ELEMENT_SIZE, so no script can spend it. */
++inline constexpr size_t SIGNET_KEYRECORD_SCRIPT_SIZE{1 + 2 + SIGNET_KEYRECORD_PAYLOAD_SIZE + 1};
++static_assert(SIGNET_KEYRECORD_SCRIPT_SIZE == 2747 && SIGNET_KEYRECORD_SCRIPT_SIZE <= MAX_SCRIPT_SIZE);
++
++/** A key record: the network it was signed for, the height the change lands at, the key set in
++ *  force where the change was made (P) and the key set it lands (N). N == P cancels a pending change
++ *  and lands nothing. */
++struct SignetKeyRecord {
++    uint256 network;           //!< SHA256 of the signet challenge, as CSHA256 returns it
++    uint32_t effective_height; //!< E, read as unsigned
++    SignetKeySet current;      //!< P
++    SignetKeySet next;         //!< N
++    bool operator==(const SignetKeyRecord&) const = default;
++};
++/** The network field of this format: SHA256 of the raw challenge, as CSHA256 returns it. */
++uint256 SignetKeysNetwork(std::span<const unsigned char> challenge);
++/** The script of a record. Its keys must have their sizes. */
++CScript SignetKeyRecordScript(const SignetKeyRecord& record);
++/** The record in exactly that form, for `network`; nullopt otherwise, also when its network field
++ *  is another network's. */
++std::optional<SignetKeyRecord> ParseSignetKeyRecord(const CScript& script, const uint256& network);
++
++#endif // BITCOIN_SIGNET_KEYS_H
+-- 
+2.49.0.windows.1
+

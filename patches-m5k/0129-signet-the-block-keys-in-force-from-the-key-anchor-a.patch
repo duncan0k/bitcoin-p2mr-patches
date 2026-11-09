@@ -1,0 +1,269 @@
+From 32680cdb5b1bf1922ac4d961a8170c1ecd9232fa Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 06:40:10 -0700
+Subject: [PATCH 129/133] signet: the block keys in force from the key anchor,
+ and the rules of a key change
+
+What a block is checked against from the height of the block key rules
+(doc/signet-blockkeys.md) follows from the key anchor it refers to, as
+the UTXO set it builds on has it, and from the landing of the change the
+anchor's record holds. This commit adds the functions validation is to
+call, which a later commit in this series does. They read the view they
+are given only, never the active chain state.
+
+- InitialSignetKeySet: the keys of signet_pq_block and signet_slh_block,
+  in force until a key change lands.
+- GetSignetKeyAnchorState resolves a reference: the output must be
+  unspent and pay to the anchor script of the cold key, and be either
+  the initial key anchor, created at or above the height of
+  OP_CHECKSLHDSA128S and below the rules height, or created at or above
+  the rules height with a record for this network at output 1 of its
+  transaction. One anchor exists at a time on a chain validated under
+  these rules, so a reference has one answer.
+- SignetKeysInForce (InForce): the initial key set for the initial key
+  anchor; else N once the record's change has landed for the block, and
+  P before, which SignetKeysLanded decides.
+- CheckSignetKeyChange checks rules K-1 to K-7 for one transaction of a
+  block, before it is applied to the view:
+  K-1 only a key change creates an output to the anchor script, as its
+      output 0 (bad-keyanchor-output);
+  K-2 a transaction that spends a key anchor coin, the initial key
+      anchor or an output to the anchor script created at or above the
+      rules height, is a key change;
+  K-3 one key change a block (bad-keyrot-multiple);
+  K-4 its one input is the anchor the block refers to, and a block
+      without a reference holds none (bad-keyrot-input);
+  K-5 two outputs, the new anchor with the old anchor's amount and the
+      record with amount 0 (bad-keyrot-outputs);
+  K-6 its witness spends the cold key leaf: 18 elements, the last
+      signature chunk 56 bytes (SIGHASH_DEFAULT), the leaf and the
+      control block 0xc1 and the marker leaf's hash, no annex
+      (bad-keyrot-witness);
+  K-7 the record is for this network, its P is the set in force for
+      the block, its landing height E, read as unsigned and compared in
+      64 bits, is within c + min_delay and c + max_delay, and its N does
+      not make the cold key the SLH-DSA block key (bad-keyrot-record).
+  The cold key's signature, K-9, is left to the script checks.
+---
+ src/signet_keys.cpp | 109 ++++++++++++++++++++++++++++++++++++++++++++
+ src/signet_keys.h   |  57 +++++++++++++++++++++++
+ 2 files changed, 166 insertions(+)
+
+diff --git a/src/signet_keys.cpp b/src/signet_keys.cpp
+index 4a75993..1104ab6 100644
+--- a/src/signet_keys.cpp
++++ b/src/signet_keys.cpp
+@@ -5,6 +5,7 @@
+ #include <signet_keys.h>
+ 
+ #include <chain.h>
++#include <coins.h>
+ #include <consensus/params.h>
+ #include <consensus/validation.h>
+ #include <crypto/common.h>
+@@ -12,6 +13,7 @@
+ #include <crypto/sha256.h>
+ #include <crypto/slhdsa128s.h>
+ #include <script/interpreter.h>
++#include <tinyformat.h>
+ #include <util/check.h>
+ 
+ #include <algorithm>
+@@ -274,3 +276,110 @@ SignetKeysSource GetSignetKeysSource(const CBlockIndex& block, int rules_height,
+     }
+     return {.kind = SignetKeysSource::Kind::ANNOUNCED, .intent = intent};
+ }
++
++// The keys in force and the key change rules
++
++SignetKeySet InitialSignetKeySet(const Consensus::Params& params)
++{
++    return SignetKeySet{
++        .mldsa44 = Assert(params.signet_pq_block)->pubkey,
++        .slhdsa128s = Assert(params.signet_slh_block)->pubkey,
++    };
++}
++
++bool IsSignetKeyAnchorCoin(const COutPoint& outpoint, const Coin& coin, const Consensus::Params& params, const CScript& anchor_script)
++{
++    const Consensus::SignetBlockKeys& rule{*Assert(params.signet_block_keys)};
++    if (outpoint == rule.anchor0) return true;
++    return static_cast<int>(coin.nHeight) >= rule.height && coin.out.scriptPubKey == anchor_script;
++}
++
++std::optional<SignetKeyAnchorState> GetSignetKeyAnchorState(const CCoinsView& view, const COutPoint& ref, const Consensus::Params& params)
++{
++    const Consensus::SignetBlockKeys& rule{*Assert(params.signet_block_keys)};
++    const std::optional<Coin> coin{view.GetCoin(ref)};
++    if (!coin || coin->out.scriptPubKey != SignetKeyAnchorScript(rule.cold_pubkey)) return std::nullopt;
++    const int height{static_cast<int>(coin->nHeight)};
++    if (ref == rule.anchor0) {
++        // The initial key anchor, created where OP_CHECKSLHDSA128S already ran its cold key leaf.
++        if (height < params.P2MRSLHDSA128SHeight || height >= rule.height) return std::nullopt;
++        return SignetKeyAnchorState{.anchor = ref, .value = coin->out.nValue, .height = height, .record = std::nullopt};
++    }
++    if (height < rule.height) return std::nullopt;
++    const std::optional<Coin> record_coin{view.GetCoin(COutPoint{ref.hash, 1})};
++    if (!record_coin) return std::nullopt;
++    auto record{ParseSignetKeyRecord(record_coin->out.scriptPubKey, SignetKeysNetwork(params.signet_challenge))};
++    if (!record) return std::nullopt;
++    return SignetKeyAnchorState{.anchor = ref, .value = coin->out.nValue, .height = height, .record = std::move(record)};
++}
++
++SignetKeySet SignetKeysInForce(const SignetKeyAnchorState& state, int height, int32_t version, const CBlockIndex* pindexPrev, const Consensus::Params& params)
++{
++    if (!state.record) return InitialSignetKeySet(params);
++    return SignetKeysLanded(*state.record, height, version, pindexPrev) ? state.record->next : state.record->current;
++}
++
++//! The number of witness elements of a spend of the cold key leaf: sixteen signature chunks, the leaf
++//! and the control block; and the size of the last chunk with SIGHASH_DEFAULT, which adds no byte.
++static constexpr size_t KEY_CHANGE_WITNESS_SIZE{18};
++static constexpr size_t KEY_CHANGE_LAST_CHUNK_SIZE{SLHDSA128S_SIGNATURE_SIZE - 15 * MAX_SCRIPT_ELEMENT_SIZE};
++static_assert(KEY_CHANGE_LAST_CHUNK_SIZE == 56);
++
++bool CheckSignetKeyChange(const CTransaction& tx, const CCoinsView& view, int height, const SignetKeyAnchorState* anchor,
++                          const SignetKeySet& in_force, const Consensus::Params& params, bool& change_seen,
++                          std::string& reason, std::string& debug)
++{
++    const Consensus::SignetBlockKeys& rule{*Assert(params.signet_block_keys)};
++    const CScript anchor_script{SignetKeyAnchorScript(rule.cold_pubkey)};
++    const auto fail{[&](const char* why, std::string detail) {
++        reason = why;
++        debug = strprintf("%s in transaction %s", detail, tx.GetHash().ToString());
++        return false;
++    }};
++
++    // K-2: a transaction that spends a key anchor coin is a key change.
++    bool change{false};
++    if (!tx.IsCoinBase()) {
++        for (const CTxIn& in : tx.vin) {
++            const std::optional<Coin> coin{view.GetCoin(in.prevout)};
++            if (coin && IsSignetKeyAnchorCoin(in.prevout, *coin, params, anchor_script)) change = true;
++        }
++    }
++    if (!change) {
++        // K-1: no other transaction, the coinbase included, creates an output to the anchor script.
++        for (const CTxOut& out : tx.vout) {
++            if (out.scriptPubKey == anchor_script) return fail("bad-keyanchor-output", "output to the key anchor script outside a key change");
++        }
++        return true;
++    }
++    // K-3: one key change a block.
++    if (change_seen) return fail("bad-keyrot-multiple", "second key change in the block");
++    change_seen = true;
++    // K-4: one input, the key anchor the block refers to.
++    if (!anchor) return fail("bad-keyrot-input", "key change in a block without a key anchor reference");
++    if (tx.vin.size() != 1 || tx.vin[0].prevout != anchor->anchor) return fail("bad-keyrot-input", "key change that does not spend exactly the current key anchor");
++    // K-5: the new anchor at output 0 with the amount of the old one, the record at output 1 with amount 0.
++    if (tx.vout.size() != 2 || tx.vout[0].scriptPubKey != anchor_script || tx.vout[0].nValue != anchor->value ||
++        tx.vout[1].nValue != 0 || tx.vout[1].scriptPubKey.size() != SIGNET_KEYRECORD_SCRIPT_SIZE) {
++        return fail("bad-keyrot-outputs", "key change outputs not the new key anchor and a record");
++    }
++    // K-6: a spend of the cold key leaf with SIGHASH_DEFAULT and no annex.
++    const std::vector<std::vector<unsigned char>>& stack{tx.vin[0].scriptWitness.stack};
++    const CScript cold_leaf{SignetKeyAnchorColdLeaf(rule.cold_pubkey)};
++    if (stack.size() != KEY_CHANGE_WITNESS_SIZE || stack[15].size() != KEY_CHANGE_LAST_CHUNK_SIZE ||
++        !std::equal(stack[16].begin(), stack[16].end(), cold_leaf.begin(), cold_leaf.end()) || stack[17] != SignetKeyAnchorControlBlock()) {
++        return fail("bad-keyrot-witness", "key change witness not a spend of the cold key leaf with SIGHASH_DEFAULT");
++    }
++    // K-7: the record, for this network, from the keys in force, landing within the delays, and not
++    // landing the cold key as the SLH-DSA block key.
++    const std::optional<SignetKeyRecord> record{ParseSignetKeyRecord(tx.vout[1].scriptPubKey, SignetKeysNetwork(params.signet_challenge))};
++    if (!record) return fail("bad-keyrot-record", "key record not in the required form for this network");
++    if (record->current != in_force) return fail("bad-keyrot-record", "key record does not start from the keys in force");
++    const int64_t landing{record->effective_height};
++    if (landing < int64_t{height} + rule.min_delay || landing > int64_t{height} + rule.max_delay) {
++        return fail("bad-keyrot-record", strprintf("key record lands at height %d, outside %d to %d", landing,
++                                                   int64_t{height} + rule.min_delay, int64_t{height} + rule.max_delay));
++    }
++    if (std::ranges::equal(record->next.slhdsa128s, rule.cold_pubkey)) return fail("bad-keyrot-record", "key record lands the cold key");
++    return true;
++}
+diff --git a/src/signet_keys.h b/src/signet_keys.h
+index 5e643a9..a84cb50 100644
+--- a/src/signet_keys.h
++++ b/src/signet_keys.h
+@@ -5,6 +5,7 @@
+ #ifndef BITCOIN_SIGNET_KEYS_H
+ #define BITCOIN_SIGNET_KEYS_H
+ 
++#include <consensus/amount.h>
+ #include <primitives/block.h>
+ #include <primitives/transaction.h>
+ #include <script/script.h>
+@@ -15,10 +16,16 @@
+ #include <cstdint>
+ #include <optional>
+ #include <span>
++#include <string>
+ #include <unordered_map>
+ #include <vector>
+ 
+ class CBlockIndex;
++class CCoinsView;
++class Coin;
++namespace Consensus {
++struct Params;
++} // namespace Consensus
+ 
+ /**
+  * The formats of the block key rules of a signet (doc/signet-blockkeys.md): the key anchor, the
+@@ -178,4 +185,54 @@ using SignetLandingCache = std::unordered_map<const CBlockIndex*, const CBlockIn
+  *  headers. With a cache, fills it for the blocks it walks. */
+ SignetKeysSource GetSignetKeysSource(const CBlockIndex& block, int rules_height, SignetLandingCache* cache = nullptr);
+ 
++/**
++ * The keys in force and the key change rules (doc/signet-blockkeys.md): what a block is checked
++ * against follows from the key anchor it refers to, as the UTXO set it builds on has it, and from the
++ * landing of the change the anchor's record holds.
++ */
++
++/** The initial key set of a signet with block key rules: the keys of signet_pq_block and
++ *  signet_slh_block, which must both be set. */
++SignetKeySet InitialSignetKeySet(const Consensus::Params& params);
++
++/** The key anchor a block refers to, as the UTXO set the block builds on has it. */
++struct SignetKeyAnchorState {
++    COutPoint anchor;
++    CAmount value;
++    int height; //!< the height of the block that created it
++    //! The record at output 1 of the transaction that created it; nullopt for the initial key anchor,
++    //! which stands for the initial key set.
++    std::optional<SignetKeyRecord> record;
++};
++
++/** Whether an unspent output is a key anchor coin, whose spend is a key change (rule K-2): the initial
++ *  key anchor, or an output to the anchor script created at or above the rules height. */
++bool IsSignetKeyAnchorCoin(const COutPoint& outpoint, const Coin& coin, const Consensus::Params& params, const CScript& anchor_script);
++
++/**
++ * The key anchor `ref` names in `view` (the reference's target, doc/signet-blockkeys.md): an unspent
++ * output to the anchor script of the cold key that is either the initial key anchor, created at or
++ * above the height of OP_CHECKSLHDSA128S and below the rules height, or was created at or above the
++ * rules height with a record for this network at output 1 of its transaction. nullopt otherwise. Reads
++ * `view` only, never the active chain state.
++ */
++std::optional<SignetKeyAnchorState> GetSignetKeyAnchorState(const CCoinsView& view, const COutPoint& ref, const Consensus::Params& params);
++
++/** The keys in force for a block at `height` with version `version` and parent `pindexPrev` whose
++ *  reference resolved to `state` (InForce): the initial key set for the initial key anchor; else N once
++ *  the record's change has landed for this block (SignetKeysLanded), P before. */
++SignetKeySet SignetKeysInForce(const SignetKeyAnchorState& state, int height, int32_t version, const CBlockIndex* pindexPrev, const Consensus::Params& params);
++
++/**
++ * Rules K-1 to K-7 for `tx`, a transaction of a block at `height`, at or above the rules height, before
++ * it is applied to `view`, which has its inputs. `anchor` is the key anchor the block refers to, nullptr
++ * for a block without a reference (a block template, which may hold no key change); `in_force` the keys
++ * the block is checked against; `change_seen` whether an earlier transaction of the block was a key
++ * change, set when this one is. The cold key's signature (K-9) is left to the script checks. On failure
++ * `reason` is the reject reason and `debug` says why.
++ */
++bool CheckSignetKeyChange(const CTransaction& tx, const CCoinsView& view, int height, const SignetKeyAnchorState* anchor,
++                          const SignetKeySet& in_force, const Consensus::Params& params, bool& change_seen,
++                          std::string& reason, std::string& debug);
++
+ #endif // BITCOIN_SIGNET_KEYS_H
+-- 
+2.49.0.windows.1
+

@@ -1,0 +1,241 @@
+From fda223d9abb9a370ac41fc6a9634dabc52f3066e Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 06:38:42 -0700
+Subject: [PATCH 128/133] signet: land a block key change in two steps: the
+ intent and landing bits, PQN1, keys from the headers
+
+A key change lands in two steps, each signed by the block producer
+(doc/signet-blockkeys.md, "Landing"). The block at E - 1, signed with
+the keys in force P, may set the intent bit (bit 6 of nVersion) and
+announce the new key set N in a PQN1 output; the block at E may then
+set the landing bit (bit 5) and be signed with N. Without both, the
+change lapses and P stays in force. This commit adds what depends on
+the two bits and on PQN1, apart from the rest, which a later commit
+in this series puts to use:
+
+- SignetKeyIntentBit and SignetKeyLandBit read the two bits.
+- PQN1: at coinbase index c - 3, where c >= 3 is the witness
+  commitment's index, amount 0, OP_RETURN OP_PUSHDATA2 0x054c "PQN1"
+  0x01 and a key set, 1360 bytes; no other coinbase output may start
+  with 6a 4d 4c 05 50 51 4e 31. SignetKeyNext reads the set in that
+  form; CheckSignetKeyNextForm requires it in a block that sets the
+  intent bit and forbids the prefix in every other block.
+- SignetKeysLanded tells whether the change of a record has landed for
+  a block (rules L-3 to L-5): never when N == P or below E, at E when
+  the block sets the landing bit, above E when the block at E on its
+  branch set it.
+- GetSignetKeysSource finds where the keys of a block come from by
+  headers alone, before the block is stored: the nearest landing block
+  at or above the rules height, the block itself included, whose parent
+  must set the intent bit and be at or above that height, else the
+  block is invalid whatever the UTXO set; without a landing block, the
+  initial key set. A cache of the nearest landing block per block
+  makes a block whose parent was looked up cost one step.
+---
+ src/signet_keys.cpp | 101 ++++++++++++++++++++++++++++++++++++++++++++
+ src/signet_keys.h   |  66 +++++++++++++++++++++++++++++
+ 2 files changed, 167 insertions(+)
+
+diff --git a/src/signet_keys.cpp b/src/signet_keys.cpp
+index 7cda653..4a75993 100644
+--- a/src/signet_keys.cpp
++++ b/src/signet_keys.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include <signet_keys.h>
+ 
++#include <chain.h>
++#include <consensus/params.h>
+ #include <consensus/validation.h>
+ #include <crypto/common.h>
+ #include <crypto/mldsa44.h>
+@@ -173,3 +175,102 @@ std::optional<SignetKeyRecord> ParseSignetKeyRecord(const CScript& script, const
+         .next = std::move(*next),
+     };
+ }
++
++// Two-step landing (doc/signet-blockkeys.md, "Landing")
++
++bool SignetKeyIntentBit(int32_t version)
++{
++    return (static_cast<uint32_t>(version) >> Consensus::SIGNET_KEY_INTENT_BIT) & 1;
++}
++
++bool SignetKeyLandBit(int32_t version)
++{
++    return (static_cast<uint32_t>(version) >> Consensus::SIGNET_KEY_LAND_BIT) & 1;
++}
++
++// The push length in the prefix: header, version and key set.
++static_assert(SIGNET_KEYNEXT_PREFIX[2] + 256 * SIGNET_KEYNEXT_PREFIX[3] == SIGNET_KEYNEXT_HEADER.size() + 1 + SIGNET_KEY_SET_SIZE);
++
++CScript SignetKeyNextScript(const SignetKeySet& keys)
++{
++    std::vector<unsigned char> script(SIGNET_KEYNEXT_PREFIX.begin(), SIGNET_KEYNEXT_PREFIX.end());
++    script.push_back(SIGNET_KEYS_VERSION);
++    const std::vector<unsigned char> set{SerializeSignetKeySet(keys)};
++    script.insert(script.end(), set.begin(), set.end());
++    assert(script.size() == SIGNET_KEYNEXT_SCRIPT_SIZE);
++    return CScript(script.begin(), script.end());
++}
++
++//! Whether a script starts with the PQN1 prefix, whatever follows.
++static bool StartsLikeKeyNext(const CScript& script)
++{
++    return script.size() >= SIGNET_KEYNEXT_PREFIX.size() && std::equal(SIGNET_KEYNEXT_PREFIX.begin(), SIGNET_KEYNEXT_PREFIX.end(), script.begin());
++}
++
++std::optional<SignetKeySet> SignetKeyNext(const CBlock& block)
++{
++    if (block.vtx.empty()) return std::nullopt;
++    const int cidx{GetWitnessCommitmentIndex(block)};
++    if (cidx == NO_WITNESS_COMMITMENT || cidx < 3) return std::nullopt;
++    const std::vector<CTxOut>& outs{block.vtx[0]->vout};
++    const size_t next_index{static_cast<size_t>(cidx - 3)};
++    const CTxOut& next{outs[next_index]};
++    const CScript& script{next.scriptPubKey};
++    if (next.nValue != 0 || script.size() != SIGNET_KEYNEXT_SCRIPT_SIZE || !StartsLikeKeyNext(script)) return std::nullopt;
++    if (script[SIGNET_KEYNEXT_PREFIX.size()] != SIGNET_KEYS_VERSION) return std::nullopt;
++    for (size_t i{0}; i < outs.size(); ++i) {
++        if (i != next_index && StartsLikeKeyNext(outs[i].scriptPubKey)) return std::nullopt;
++    }
++    return ParseSignetKeySet(std::span<const unsigned char>{script.data() + SIGNET_KEYNEXT_PREFIX.size() + 1, SIGNET_KEY_SET_SIZE});
++}
++
++bool CheckSignetKeyNextForm(const CBlock& block)
++{
++    if (block.vtx.empty()) return false;
++    if (SignetKeyIntentBit(block.nVersion)) return SignetKeyNext(block).has_value();
++    return std::ranges::none_of(block.vtx[0]->vout, [](const CTxOut& out) { return StartsLikeKeyNext(out.scriptPubKey); });
++}
++
++bool SignetKeysLanded(const SignetKeyRecord& record, int height, int32_t version, const CBlockIndex* pindexPrev)
++{
++    // A record with N == P changes nothing and has no landing step; E is read as unsigned.
++    if (record.next == record.current || int64_t{height} < int64_t{record.effective_height}) return false;
++    if (int64_t{height} == int64_t{record.effective_height}) return SignetKeyLandBit(version);
++    // Above E: E fits an int here, and the block at E is an ancestor of the parent.
++    const CBlockIndex* landing{Assert(pindexPrev)->GetAncestor(static_cast<int>(record.effective_height))};
++    return SignetKeyLandBit(Assert(landing)->nVersion);
++}
++
++SignetKeysSource GetSignetKeysSource(const CBlockIndex& block, int rules_height, SignetLandingCache* cache)
++{
++    // Step 1: the nearest block at or above the rules height, this one included, that sets the
++    // landing bit. Below the rules height the bits mean nothing.
++    std::vector<const CBlockIndex*> walked;
++    const CBlockIndex* landing{nullptr};
++    for (const CBlockIndex* p{&block}; p && p->nHeight >= rules_height; p = p->pprev) {
++        if (cache) {
++            if (const auto it{cache->find(p)}; it != cache->end()) {
++                landing = it->second;
++                break;
++            }
++        }
++        if (SignetKeyLandBit(p->nVersion)) {
++            landing = p;
++            break;
++        }
++        walked.push_back(p);
++    }
++    if (cache) {
++        for (const CBlockIndex* p : walked) cache->emplace(p, landing);
++        if (landing) cache->emplace(landing, landing);
++    }
++    // Step 2: no landing block, the initial key set.
++    if (!landing) return {.kind = SignetKeysSource::Kind::INITIAL};
++    // Step 3: a landing block needs a parent at or above the rules height that sets the intent bit
++    // (rule L-2), whatever the UTXO set.
++    const CBlockIndex* intent{landing->pprev};
++    if (!intent || intent->nHeight < rules_height || !SignetKeyIntentBit(intent->nVersion)) {
++        return {.kind = SignetKeysSource::Kind::INVALID};
++    }
++    return {.kind = SignetKeysSource::Kind::ANNOUNCED, .intent = intent};
++}
+diff --git a/src/signet_keys.h b/src/signet_keys.h
+index 0fbdaff..5e643a9 100644
+--- a/src/signet_keys.h
++++ b/src/signet_keys.h
+@@ -15,8 +15,11 @@
+ #include <cstdint>
+ #include <optional>
+ #include <span>
++#include <unordered_map>
+ #include <vector>
+ 
++class CBlockIndex;
++
+ /**
+  * The formats of the block key rules of a signet (doc/signet-blockkeys.md): the key anchor, the
+  * key record a key change leaves in the UTXO set, the key sets it holds, and the reference to the
+@@ -112,4 +115,67 @@ CScript SignetKeyRecordScript(const SignetKeyRecord& record);
+  *  is another network's. */
+ std::optional<SignetKeyRecord> ParseSignetKeyRecord(const CScript& script, const uint256& network);
+ 
++/**
++ * The two-step landing of a key change (doc/signet-blockkeys.md, "Landing"): the block at E - 1,
++ * signed with the keys in force P, may set the intent bit and announce N in a PQN1 output; the
++ * block at E may then set the landing bit and be signed with N. Without both, the change lapses
++ * and P stays in force. Everything that depends on the two bits and on PQN1 is in this section.
++ */
++
++/** Whether a block version sets the intent bit, Consensus::SIGNET_KEY_INTENT_BIT. */
++bool SignetKeyIntentBit(int32_t version);
++/** Whether a block version sets the landing bit, Consensus::SIGNET_KEY_LAND_BIT. */
++bool SignetKeyLandBit(int32_t version);
++
++/** Header of the key set an intent block announces: "PQN1". */
++inline constexpr std::array<uint8_t, 4> SIGNET_KEYNEXT_HEADER{0x50, 0x51, 0x4e, 0x31};
++/** The bytes its script starts with, and no other coinbase output may start with: OP_RETURN,
++ *  OP_PUSHDATA2 with the little-endian length 0x054c = 1356 (header, version and key set), and the
++ *  header. */
++inline constexpr std::array<uint8_t, 8> SIGNET_KEYNEXT_PREFIX{0x6a, 0x4d, 0x4c, 0x05, 0x50, 0x51, 0x4e, 0x31};
++/** Size of its script: the prefix, the version and a key set, 1360 bytes. */
++inline constexpr size_t SIGNET_KEYNEXT_SCRIPT_SIZE{SIGNET_KEYNEXT_PREFIX.size() + 1 + SIGNET_KEY_SET_SIZE};
++static_assert(SIGNET_KEYNEXT_SCRIPT_SIZE == 1360);
++/** The script of the PQN1 output that announces `keys`. */
++CScript SignetKeyNextScript(const SignetKeySet& keys);
++/**
++ * The key set a block announces, if its coinbase has PQN1 in exactly the required form: at index
++ * c - 3, where c >= 3 is the witness commitment's index, with amount 0 and a script of
++ * SIGNET_KEYNEXT_SCRIPT_SIZE bytes that starts with SIGNET_KEYNEXT_PREFIX and the version and ends in
++ * a key set in its layout, and no other output starting with SIGNET_KEYNEXT_PREFIX. nullopt when the
++ * form is not that one. The intent bit is not looked at.
++ */
++std::optional<SignetKeySet> SignetKeyNext(const CBlock& block);
++/** The form of rule L-1N: a block that sets the intent bit has PQN1 in exactly the required form; one
++ *  that does not has no coinbase output starting with SIGNET_KEYNEXT_PREFIX. */
++bool CheckSignetKeyNextForm(const CBlock& block);
++
++/**
++ * Whether the change of `record` has landed for a block at `height` with version `version`, whose
++ * parent is `pindexPrev` (rules L-3 to L-5): never when N == P or below E; at E when the block sets
++ * the landing bit; above E when the block at E on its branch set it. That the landing bit is allowed
++ * where it is set is rule L-2, which CheckSignetKeyBits checks.
++ */
++bool SignetKeysLanded(const SignetKeyRecord& record, int height, int32_t version, const CBlockIndex* pindexPrev);
++
++/** Where the keys of a block come from, by the headers of the block and its ancestors alone: the keys
++ *  in force change only on a landing block, to the set its parent, the intent block, announced. */
++struct SignetKeysSource {
++    enum class Kind {
++        INITIAL,   //!< no landing block at or above the rules height: the initial key set
++        ANNOUNCED, //!< the set `intent` announced
++        INVALID,   //!< the nearest landing block breaks rule L-2 by its headers alone
++    };
++    Kind kind;
++    //! For ANNOUNCED: the parent of the nearest landing block at or above the rules height (the block
++    //! itself included), which sets the intent bit and is at or above the rules height.
++    const CBlockIndex* intent{nullptr};
++};
++/** The nearest landing block at or above the rules height of each block looked up, the block itself
++ *  included, or nullptr for none: so that a block whose parent was looked up costs one step. */
++using SignetLandingCache = std::unordered_map<const CBlockIndex*, const CBlockIndex*>;
++/** Where the keys of `block` come from (doc/signet-blockkeys.md, steps 1 to 3 of KeysFor). Only reads
++ *  headers. With a cache, fills it for the blocks it walks. */
++SignetKeysSource GetSignetKeysSource(const CBlockIndex& block, int rules_height, SignetLandingCache* cache = nullptr);
++
+ #endif // BITCOIN_SIGNET_KEYS_H
+-- 
+2.49.0.windows.1
+

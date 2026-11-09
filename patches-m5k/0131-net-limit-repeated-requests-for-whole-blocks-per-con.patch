@@ -1,0 +1,427 @@
+From 7be80aa7e05f0e490982f1b92046f7eac63f86e8 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 07:08:00 -0700
+Subject: [PATCH 131/133] net: limit repeated requests for whole blocks, per
+ connection
+
+A node that rejects a block in CheckBlock does not mark it invalid, and
+asks the peer that sent it for the same block again; a manual connection
+is never dropped for this. Once the chain holds a block that only nodes
+with the block key rules accept, a node without them keeps such a
+connection busy with the same few blocks, megabytes a second, for as
+long as it runs.
+
+Each connection now remembers, in a rolling bloom filter of 2048 entries
+at a false positive rate of one in a million, the whole blocks at or
+above H5 it was sent: blocks asked for with MSG_BLOCK or
+MSG_WITNESS_BLOCK, and with MSG_CMPCT_BLOCK where the answer is the
+whole block. Asking again for one of them takes a token from a bucket of
+8, which gains one a minute. With the bucket empty, the request leaves
+the getdata queue for the connection's deferred requests, at most 16,
+the oldest dropped first, and SendMessages answers the oldest of them
+with each token that comes back. Nothing else waits: the getdata queue
+moves on, so the headers, blocks, transactions, pings and first requests
+of the same connection are handled as before. No notfound is sent,
+nobody is disconnected or discouraged for it, and nothing is shared
+between connections, so peers behind one address do not limit each
+other. First requests, blocks below H5, compact blocks, merkle blocks,
+blocktxn, transactions and peers with the download permission are not
+limited.
+
+RepeatBlockLimitHeight() gives H5, for now as the height of
+p2mr_standing: ARK0_H5 on Ark-0, never reached on the other chains, and
+0 by default on regtest, where -testactivationheight sets it.
+
+getpeerinfo reports repeat_block_tokens and deferred_block_requests for
+each peer, and rpc_net.py expects them. feature_maxuploadtarget.py,
+whose peers ask for one block hundreds of times, keeps its blocks below
+the height.
+---
+ src/net_processing.cpp                     |  83 +++++++++++++-
+ src/net_processing.h                       |   5 +
+ src/node/repeat_block_limiter.h            | 122 +++++++++++++++++++++
+ src/rpc/net.cpp                            |   8 ++
+ test/functional/feature_maxuploadtarget.py |   5 +
+ test/functional/rpc_net.py                 |   2 +
+ 6 files changed, 221 insertions(+), 4 deletions(-)
+ create mode 100644 src/node/repeat_block_limiter.h
+
+diff --git a/src/net_processing.cpp b/src/net_processing.cpp
+index 21505fb..d2d0643 100644
+--- a/src/net_processing.cpp
++++ b/src/net_processing.cpp
+@@ -33,6 +33,7 @@
+ #include <node/blockstorage.h>
+ #include <node/connection_types.h>
+ #include <node/protocol_version.h>
++#include <node/repeat_block_limiter.h>
+ #include <node/timeoffsets.h>
+ #include <node/txdownloadman.h>
+ #include <node/txorphanage.h>
+@@ -397,6 +398,12 @@ struct Peer {
+     /** Work queue of items requested by this peer **/
+     std::deque<CInv> m_getdata_requests GUARDED_BY(m_getdata_requests_mutex);
+ 
++    /** Protects m_repeat_block_limiter. Never held while locking cs_main or m_getdata_requests_mutex. */
++    Mutex m_repeat_block_mutex;
++    /** The whole blocks we sent this peer, and the limit on its repeated requests for them, which
++     *  holds the requests it deferred (see ProcessGetBlockData) */
++    node::RepeatBlockLimiter m_repeat_block_limiter GUARDED_BY(m_repeat_block_mutex);
++
+     /** Time of the last getheaders message to this peer */
+     NodeClock::time_point m_last_getheaders_timestamp GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
+ 
+@@ -1022,8 +1029,20 @@ private:
+      */
+     bool BlockRequestAllowed(const CBlockIndex& block_index) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+     bool AlreadyHaveBlock(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+-    void ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& inv)
+-        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !m_most_recent_block_mutex);
++    /**
++     * Answer a request for a block.
++     *
++     * @param[in] deferred  Whether the request comes from the peer's deferred requests, which
++     *                      already took its token: see Peer::m_repeat_block_limiter.
++     */
++    void ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& inv, bool deferred = false)
++        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !m_most_recent_block_mutex, !peer.m_repeat_block_mutex);
++    /** Answer the oldest deferred request of the peer for a block, if it has one and a token for it. */
++    void MaybeSendDeferredBlock(CNode& node, Peer& peer, std::chrono::microseconds current_time)
++        EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex, !m_most_recent_block_mutex, !peer.m_repeat_block_mutex);
++    /** Height from which the whole blocks we send a peer count towards the limit on its repeated
++     *  requests for them. */
++    int RepeatBlockLimitHeight() const;
+ 
+     /**
+      * Validation logic for compact filters request handling.
+@@ -1839,6 +1858,11 @@ bool PeerManagerImpl::GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) c
+         }
+     }
+     stats.time_offset = peer->m_time_offset;
++    {
++        LOCK(peer->m_repeat_block_mutex);
++        stats.m_repeat_block_tokens = peer->m_repeat_block_limiter.Tokens(GetTime<std::chrono::microseconds>());
++        stats.m_deferred_block_requests = peer->m_repeat_block_limiter.DeferredCount();
++    }
+ 
+     return true;
+ }
+@@ -2325,7 +2349,22 @@ void PeerManagerImpl::RelayAddress(NodeId originator,
+     }
+ }
+ 
+-void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& inv)
++// A peer that follows the protocol never has more requests waiting than blocks in flight, and
++// the blocks remembered as sent cover its whole download window, twice.
++static_assert(node::RepeatBlockLimiter::DEFERRED_MAX == static_cast<size_t>(MAX_BLOCKS_IN_TRANSIT_PER_PEER));
++static_assert(node::RepeatBlockLimiter::SENT_BLOCKS_REMEMBERED == 2 * BLOCK_DOWNLOAD_WINDOW);
++
++int PeerManagerImpl::RepeatBlockLimitHeight() const
++{
++    // H5. Until the block key rules of M5-K, which this limit is for, bring their own activation
++    // height, use that of leaf version 0xe4: H5 on the Ark-0 signet as well (ARK0_STANDING_HEIGHT),
++    // given by -signetstanding on other signets and by -testactivationheight=p2mr_standing@<height>
++    // on regtest (0 by default), and never reached on the other chains. Once those rules are in,
++    // return their H5 here instead.
++    return m_chainparams.GetConsensus().DeploymentHeight(Consensus::DEPLOYMENT_P2MR_STANDING);
++}
++
++void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& inv, bool deferred)
+ {
+     std::shared_ptr<const CBlock> a_recent_block;
+     std::shared_ptr<const CBlockHeaderAndShortTxIDs> a_recent_compact_block;
+@@ -2400,6 +2439,26 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv&
+         block_pos = pindex->GetBlockPos();
+     }
+ 
++    // A request for a compact block gets one only near the tip, and the whole block otherwise.
++    const bool send_compact_block{inv.IsMsgCmpctBlk() && can_direct_fetch && pindex->nHeight >= tip->nHeight - MAX_CMPCTBLOCK_DEPTH};
++    // The whole blocks at or above RepeatBlockLimitHeight() we send a peer are remembered. A peer
++    // that asks again for one of them takes a token; once it runs out, such requests wait among its
++    // deferred requests, which SendMessages serves as the tokens come back. First requests, blocks
++    // below that height, compact and merkle blocks, transactions and blocktxn are not limited, nor
++    // are peers with the download permission. No notfound is sent and nobody is disconnected for it.
++    const bool repeat_limited{(inv.IsMsgBlk() || inv.IsMsgWitnessBlk() || (inv.IsMsgCmpctBlk() && !send_compact_block)) &&
++                              pindex->nHeight >= RepeatBlockLimitHeight() &&
++                              !pfrom.HasPermission(NetPermissionFlags::Download)};
++    if (repeat_limited && !deferred) {
++        LOCK(peer.m_repeat_block_mutex);
++        if (peer.m_repeat_block_limiter.SentBefore(inv.hash) &&
++            !peer.m_repeat_block_limiter.ServeRepeat(inv, GetTime<std::chrono::microseconds>())) {
++            LogDebug(BCLog::NET, "Deferring repeated request for block %s (%d), %d deferred, peer=%d",
++                     inv.hash.ToString(), pindex->nHeight, peer.m_repeat_block_limiter.DeferredCount(), pfrom.GetId());
++            return;
++        }
++    }
++
+     std::shared_ptr<const CBlock> pblock;
+     if (a_recent_block && a_recent_block->GetHash() == inv.hash) {
+         pblock = a_recent_block;
+@@ -2465,7 +2524,7 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv&
+             // they won't have a useful mempool to match against a compact block,
+             // and we don't feel like constructing the object for them, so
+             // instead we respond with the full, non-compact block.
+-            if (can_direct_fetch && pindex->nHeight >= tip->nHeight - MAX_CMPCTBLOCK_DEPTH) {
++            if (send_compact_block) {
+                 if (a_recent_compact_block && a_recent_compact_block->header.GetHash() == inv.hash) {
+                     MakeAndPushMessage(pfrom, NetMsgType::CMPCTBLOCK, *a_recent_compact_block);
+                 } else {
+@@ -2477,6 +2536,11 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv&
+             }
+         }
+     }
++    if (repeat_limited) {
++        // Every path that gets here has sent the whole block.
++        LOCK(peer.m_repeat_block_mutex);
++        peer.m_repeat_block_limiter.SentInFull(inv.hash);
++    }
+ 
+     {
+         LOCK(peer.m_block_inv_mutex);
+@@ -2493,6 +2557,16 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv&
+     }
+ }
+ 
++void PeerManagerImpl::MaybeSendDeferredBlock(CNode& node, Peer& peer, std::chrono::microseconds current_time)
++{
++    // The send buffer provides backpressure, as for the getdata queue.
++    if (node.fPauseSend || node.fDisconnect) return;
++    const auto inv{WITH_LOCK(peer.m_repeat_block_mutex, return peer.m_repeat_block_limiter.NextDeferred(current_time))};
++    if (!inv) return;
++    LogDebug(BCLog::NET, "Answering deferred request for block %s, peer=%d", inv->hash.ToString(), node.GetId());
++    ProcessGetBlockData(node, peer, *inv, /*deferred=*/true);
++}
++
+ CTransactionRef PeerManagerImpl::FindTxForGetData(const Peer::TxRelay& tx_relay, const GenTxid& gtxid)
+ {
+     // If a tx was in the mempool prior to the last INV for this peer, permit the request.
+@@ -6231,5 +6305,6 @@ bool PeerManagerImpl::SendMessages(CNode& node)
+             MakeAndPushMessage(node, NetMsgType::GETDATA, vGetData);
+     } // release cs_main
+     MaybeSendFeefilter(node, peer, current_time);
++    MaybeSendDeferredBlock(node, peer, current_time);
+     return true;
+ }
+diff --git a/src/net_processing.h b/src/net_processing.h
+index 36ae021..aaf2f7e 100644
+--- a/src/net_processing.h
++++ b/src/net_processing.h
+@@ -18,6 +18,7 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstddef>
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
+@@ -66,6 +67,10 @@ struct CNodeStateStats {
+     ServiceFlags their_services;
+     int64_t presync_height{-1};
+     std::chrono::seconds time_offset{0};
++    //! Tokens left for repeated requests for whole blocks, see node::RepeatBlockLimiter.
++    int m_repeat_block_tokens{0};
++    //! Repeated requests for whole blocks waiting for a token.
++    size_t m_deferred_block_requests{0};
+ };
+ 
+ struct PeerManagerInfo {
+diff --git a/src/node/repeat_block_limiter.h b/src/node/repeat_block_limiter.h
+new file mode 100644
+index 0000000..d457b5f
+--- /dev/null
++++ b/src/node/repeat_block_limiter.h
+@@ -0,0 +1,122 @@
++// Copyright (c) 2026 The Bitcoin Core developers
++// Distributed under the MIT software license, see the accompanying
++// file COPYING or http://www.opensource.org/licenses/mit-license.php.
++
++#ifndef BITCOIN_NODE_REPEAT_BLOCK_LIMITER_H
++#define BITCOIN_NODE_REPEAT_BLOCK_LIMITER_H
++
++#include <common/bloom.h>
++#include <protocol.h>
++#include <uint256.h>
++
++#include <chrono>
++#include <cstddef>
++#include <deque>
++#include <optional>
++
++namespace node {
++
++/**
++ * The limit on one connection's repeated requests for whole blocks.
++ *
++ * A request for a block is a repeat when we already sent this connection the whole block. Repeats
++ * take a token from a bucket that holds TOKENS_MAX tokens and gains one every TOKEN_INTERVAL. A
++ * repeat that finds the bucket empty, or earlier repeats still waiting, is deferred: it waits in a
++ * queue of at most DEFERRED_MAX requests, which drops its oldest request to make room for a new
++ * one, and each token that comes back serves the oldest waiting request. Nothing is shared between
++ * connections, so peers behind the same address do not limit each other.
++ *
++ * Not thread-safe: the caller locks.
++ */
++class RepeatBlockLimiter
++{
++public:
++    /** Number of blocks remembered as sent: twice the block download window of a peer. */
++    static constexpr unsigned int SENT_BLOCKS_REMEMBERED{2048};
++    /** False positive rate of the rolling bloom filter of the blocks sent. */
++    static constexpr double SENT_BLOCKS_FP_RATE{0.000001};
++    /** Size of the token bucket, which starts full. */
++    static constexpr int TOKENS_MAX{8};
++    /** Time it takes the bucket to gain a token. */
++    static constexpr std::chrono::minutes TOKEN_INTERVAL{1};
++    /** Maximum number of deferred requests: the number of blocks a peer may have in flight from us
++     *  (MAX_BLOCKS_IN_TRANSIT_PER_PEER in net_processing.cpp), which a well-behaved peer never fills. */
++    static constexpr size_t DEFERRED_MAX{16};
++
++    /** Remember that we sent the whole block to this connection. */
++    void SentInFull(const uint256& hash) { m_sent_in_full.insert(hash); }
++
++    /** Whether we sent the whole block to this connection before; may be wrong in one case out of
++     *  a million when it says yes. */
++    bool SentBefore(const uint256& hash) const { return m_sent_in_full.contains(hash); }
++
++    /**
++     * Account for a repeated request.
++     *
++     * @return true if it may be served now, which takes a token; false if it was deferred.
++     */
++    bool ServeRepeat(const CInv& inv, std::chrono::microseconds now)
++    {
++        if (m_deferred.empty() && TakeToken(now)) return true;
++        if (m_deferred.size() >= DEFERRED_MAX) m_deferred.pop_front();
++        m_deferred.push_back(inv);
++        return false;
++    }
++
++    /** The oldest deferred request, if there is one and a token for it, which it takes. */
++    std::optional<CInv> NextDeferred(std::chrono::microseconds now)
++    {
++        if (m_deferred.empty() || !TakeToken(now)) return std::nullopt;
++        const CInv inv{m_deferred.front()};
++        m_deferred.pop_front();
++        return inv;
++    }
++
++    /** Number of tokens in the bucket at the given time. */
++    int Tokens(std::chrono::microseconds now)
++    {
++        Refill(now);
++        return m_tokens;
++    }
++
++    /** Number of deferred requests. */
++    size_t DeferredCount() const { return m_deferred.size(); }
++
++private:
++    /** Add the tokens gained since m_token_time. */
++    void Refill(std::chrono::microseconds now)
++    {
++        if (m_tokens >= TOKENS_MAX) {
++            // A full bucket gains nothing: the next token starts to accrue once one is taken.
++            m_token_time = now;
++            return;
++        }
++        if (now <= m_token_time) return; // nothing gained, or the clock went back
++        const auto gained{(now - m_token_time) / TOKEN_INTERVAL};
++        if (gained >= TOKENS_MAX - m_tokens) {
++            m_tokens = TOKENS_MAX;
++            m_token_time = now;
++        } else {
++            m_tokens += static_cast<int>(gained);
++            m_token_time += gained * TOKEN_INTERVAL;
++        }
++    }
++
++    bool TakeToken(std::chrono::microseconds now)
++    {
++        Refill(now);
++        if (m_tokens <= 0) return false;
++        --m_tokens;
++        return true;
++    }
++
++    CRollingBloomFilter m_sent_in_full{SENT_BLOCKS_REMEMBERED, SENT_BLOCKS_FP_RATE};
++    int m_tokens{TOKENS_MAX};
++    /** With a full bucket, when it was last seen full; otherwise, when the next token began to accrue. */
++    std::chrono::microseconds m_token_time{0};
++    std::deque<CInv> m_deferred;
++};
++
++} // namespace node
++
++#endif // BITCOIN_NODE_REPEAT_BLOCK_LIMITER_H
+diff --git a/src/rpc/net.cpp b/src/rpc/net.cpp
+index e9fbd31..9ed7410 100644
+--- a/src/rpc/net.cpp
++++ b/src/rpc/net.cpp
+@@ -16,6 +16,7 @@
+ #include <netbase.h>
+ #include <node/context.h>
+ #include <node/protocol_version.h>
++#include <node/repeat_block_limiter.h>
+ #include <node/warnings.h>
+ #include <policy/settings.h>
+ #include <protocol.h>
+@@ -169,6 +170,11 @@ static RPCHelpMan getpeerinfo()
+                     {
+                         {RPCResult::Type::NUM, "n", "The heights of blocks we're currently asking from this peer"},
+                     }},
++                    {RPCResult::Type::NUM, "repeat_block_tokens", strprintf("The tokens left for repeated requests from this peer for whole blocks we already sent it. "
++                                                                            "Each such request takes one, and once none are left they wait to be answered. "
++                                                                            "One token comes back each minute, up to %d", node::RepeatBlockLimiter::TOKENS_MAX)},
++                    {RPCResult::Type::NUM, "deferred_block_requests", strprintf("The number of repeated requests from this peer for whole blocks that wait for a token, "
++                                                                                "at most %d; the oldest is dropped to make room for a new one", node::RepeatBlockLimiter::DEFERRED_MAX)},
+                     {RPCResult::Type::BOOL, "addr_relay_enabled", "Whether we participate in address relay with this peer"},
+                     {RPCResult::Type::NUM, "addr_processed", "The total number of addresses processed, excluding those dropped due to rate limiting"},
+                     {RPCResult::Type::NUM, "addr_rate_limited", "The total number of addresses dropped due to rate limiting"},
+@@ -279,6 +285,8 @@ static RPCHelpMan getpeerinfo()
+             heights.push_back(height);
+         }
+         obj.pushKV("inflight", std::move(heights));
++        obj.pushKV("repeat_block_tokens", statestats.m_repeat_block_tokens);
++        obj.pushKV("deferred_block_requests", statestats.m_deferred_block_requests);
+         obj.pushKV("addr_relay_enabled", statestats.m_addr_relay_enabled);
+         obj.pushKV("addr_processed", statestats.m_addr_processed);
+         obj.pushKV("addr_rate_limited", statestats.m_addr_rate_limited);
+diff --git a/test/functional/feature_maxuploadtarget.py b/test/functional/feature_maxuploadtarget.py
+index 1b0f28d..1920edc 100755
+--- a/test/functional/feature_maxuploadtarget.py
++++ b/test/functional/feature_maxuploadtarget.py
+@@ -50,6 +50,11 @@ class MaxUploadTest(BitcoinTestFramework):
+         self.num_nodes = 1
+         self.extra_args = [[
+             f"-maxuploadtarget={UPLOAD_TARGET_MB}M",
++            # The peers here ask for the same block hundreds of times: keep the blocks below the
++            # height from which repeated requests for whole blocks are limited
++            # (p2p_repeat_block_limit.py). After the restart, the peer has the download permission,
++            # which is not limited.
++            "-testactivationheight=p2mr_standing@1000000",
+         ]]
+ 
+     def assert_uploadtarget_state(self, *, target_reached, serve_historical_blocks):
+diff --git a/test/functional/rpc_net.py b/test/functional/rpc_net.py
+index 30e0d53..33b64af 100755
+--- a/test/functional/rpc_net.py
++++ b/test/functional/rpc_net.py
+@@ -157,6 +157,7 @@ class NetTest(BitcoinTestFramework):
+                 "bytessent_per_msg": {},
+                 "connection_type": "inbound",
+                 "conntime": no_version_peer_conntime,
++                "deferred_block_requests": 0,
+                 "id": no_version_peer_id,
+                 "inbound": True,
+                 "inflight": [],
+@@ -169,6 +170,7 @@ class NetTest(BitcoinTestFramework):
+                 "permissions": [],
+                 "presynced_headers": -1,
+                 "relaytxes": False,
++                "repeat_block_tokens": 8,
+                 "inv_to_send": 0,
+                 "last_inv_sequence": 0,
+                 "services": "0000000000000000",
+-- 
+2.49.0.windows.1
+

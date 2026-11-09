@@ -1,0 +1,388 @@
+From cb6eef25377391af020f95e3bb2b8261b41a631a Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 07:08:05 -0700
+Subject: [PATCH 133/133] test: add p2p_repeat_block_limit.py
+
+p2p_repeat_block_limit.py runs the limit on repeated requests for whole
+blocks on regtest, with -testactivationheight=p2mr_standing@120 and the
+clock on mocktime.
+
+test_refetch_limit: a test peer asks for the same blocks over one
+connection, the way a node without the block key rules would. Each block
+is answered the first time, then 8 repeats at once whatever the type of
+the request, then one block a minute, oldest first. The peer gets no
+notfound, stays connected and is not banned, and its pings are answered;
+blocks below the height are never limited, and a new connection starts
+afresh.
+
+test_throttle_other_messages: with its tokens used up and a request
+waiting, a connection's ping gets a pong, its headers are processed, its
+new block is accepted, its transaction enters the mempool, and its first
+request for a block, its getblocktxn and its request for a compact block
+near the tip are answered at once. Of 20 more repeats, 16 wait and the 4
+oldest are dropped; the 16 are answered one a minute, oldest first.
+
+test_shared_nat: a greedy test peer takes the blocks an honest node is
+about to need and runs out of tokens asking for them again. The honest
+node, from the same address, then syncs from scratch with the clock
+stopped, so none of its requests waited, and the greedy peer gets one
+block a minute.
+---
+ test/functional/p2p_repeat_block_limit.py | 332 ++++++++++++++++++++++
+ test/functional/test_runner.py            |   1 +
+ 2 files changed, 333 insertions(+)
+ create mode 100755 test/functional/p2p_repeat_block_limit.py
+
+diff --git a/test/functional/p2p_repeat_block_limit.py b/test/functional/p2p_repeat_block_limit.py
+new file mode 100755
+index 0000000..8a66c60
+--- /dev/null
++++ b/test/functional/p2p_repeat_block_limit.py
+@@ -0,0 +1,332 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 duncan0k
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Test the per-connection limit on repeated requests for whole blocks.
++
++The node remembers the whole blocks at or above the limit height (on regtest the height of
++p2mr_standing) that it sent each connection. A request for one of them again takes a token from
++that connection's bucket of 8, which gains one a minute. Once the bucket is empty, such requests
++wait among the connection's deferred requests, at most 16 with the oldest dropped first, and are
++answered one a minute, oldest first. Nothing is shared between connections, the connection's other
++messages are handled as usual, and nobody gets a notfound or is disconnected for it.
++
++The tests run on mocktime, so that each token comes back exactly when the test moves the clock.
++"""
++import time
++
++from test_framework.blocktools import (
++    create_block,
++    create_coinbase,
++)
++from test_framework.messages import (
++    BlockTransactionsRequest,
++    CBlockHeader,
++    CInv,
++    MSG_BLOCK,
++    MSG_CMPCT_BLOCK,
++    MSG_WITNESS_FLAG,
++    msg_block,
++    msg_getblocktxn,
++    msg_getdata,
++    msg_headers,
++    msg_tx,
++)
++from test_framework.p2p import (
++    P2PInterface,
++    p2p_lock,
++)
++from test_framework.test_framework import BitcoinTestFramework
++from test_framework.util import assert_equal
++from test_framework.wallet import MiniWallet
++
++# Height from which the whole blocks sent are remembered: set with
++# -testactivationheight=p2mr_standing@LIMIT_HEIGHT.
++LIMIT_HEIGHT = 120
++CHAIN_LENGTH = 200
++# The limits of the node (node::RepeatBlockLimiter).
++TOKENS_MAX = 8
++TOKEN_INTERVAL = 60
++DEFERRED_MAX = 16
++
++MSG_WITNESS_BLOCK = MSG_BLOCK | MSG_WITNESS_FLAG
++
++
++class BlockReceiver(P2PInterface):
++    """Keep the hashes of the blocks received, in order."""
++
++    def __init__(self):
++        super().__init__()
++        self.blocks = []
++
++    def on_block(self, message):
++        self.blocks.append(message.block.hash_int)
++
++    def received(self, blockhash):
++        with p2p_lock:
++            return self.blocks.count(blockhash)
++
++    def total_received(self):
++        with p2p_lock:
++            return len(self.blocks)
++
++    def got_notfound(self):
++        with p2p_lock:
++            return "notfound" in self.last_message
++
++
++class RepeatBlockLimitTest(BitcoinTestFramework):
++    def set_test_params(self):
++        self.setup_clean_chain = True
++        self.num_nodes = 2
++        self.extra_args = [[f"-testactivationheight=p2mr_standing@{LIMIT_HEIGHT}"] for _ in range(self.num_nodes)]
++
++    def setup_network(self):
++        # The honest node of test_shared_nat connects later, to sync from scratch.
++        self.setup_nodes()
++
++    def set_time(self, t):
++        self.mocktime = t
++        for node in self.nodes:
++            node.setmocktime(t)
++
++    def advance_time(self, seconds):
++        self.set_time(self.mocktime + seconds)
++
++    def connect_peer(self, node):
++        """Connect a test peer to the node and return it with its id there."""
++        known = {info["id"] for info in node.getpeerinfo()}
++        peer = node.add_p2p_connection(BlockReceiver())
++        [peer_id] = [info["id"] for info in node.getpeerinfo() if info["id"] not in known]
++        return peer, peer_id
++
++    def disconnect_peer(self, node, peer, peer_id):
++        peer.peer_disconnect()
++        peer.wait_for_disconnect()
++        self.wait_until(lambda: peer_id not in [info["id"] for info in node.getpeerinfo()])
++
++    def peer_info(self, node, peer_id):
++        [info] = [info for info in node.getpeerinfo() if info["id"] == peer_id]
++        return info
++
++    def limit_state(self, node, peer_id):
++        info = self.peer_info(node, peer_id)
++        return info["repeat_block_tokens"], info["deferred_block_requests"]
++
++    def request(self, peer, blockhash, inv_type=MSG_WITNESS_BLOCK):
++        peer.send_and_ping(msg_getdata([CInv(inv_type, blockhash)]))
++
++    def block_hash(self, height):
++        return int(self.nodes[0].getblockhash(height), 16)
++
++    def run_test(self):
++        self.set_time(int(time.time()))
++        self.wallet = MiniWallet(self.nodes[0])
++        self.generate(self.wallet, CHAIN_LENGTH, sync_fun=self.no_op)
++        self.below_limit = [self.block_hash(h) for h in range(LIMIT_HEIGHT - 20, LIMIT_HEIGHT)]
++        # Deep enough that a request for a compact block gets the whole block.
++        self.above_limit = [self.block_hash(h) for h in range(LIMIT_HEIGHT + 10, LIMIT_HEIGHT + 60)]
++
++        self.test_refetch_limit()
++        self.test_throttle_other_messages()
++        self.test_shared_nat()
++
++    def test_refetch_limit(self):
++        self.log.info("test_refetch_limit: a peer that keeps asking for the same blocks over one connection")
++        node = self.nodes[0]
++        old, old_id = self.connect_peer(node)
++        assert_equal(self.limit_state(node, old_id), (TOKENS_MAX, 0))
++        blocks = self.above_limit[:3]
++        expected = {}
++
++        self.log.info("Each block is answered the first time, without a token")
++        for blockhash in blocks:
++            self.request(old, blockhash, MSG_BLOCK)
++            expected[blockhash] = 1
++            assert_equal(old.received(blockhash), 1)
++        assert_equal(self.limit_state(node, old_id), (TOKENS_MAX, 0))
++
++        self.log.info("Then 8 repeats are answered at once, each taking a token, whatever the type of the request")
++        inv_types = [MSG_WITNESS_BLOCK, MSG_CMPCT_BLOCK, MSG_BLOCK]
++        for i in range(TOKENS_MAX):
++            blockhash = blocks[i % len(blocks)]
++            self.request(old, blockhash, inv_types[i % len(inv_types)])
++            expected[blockhash] += 1
++            assert_equal(old.received(blockhash), expected[blockhash])
++            assert_equal(self.limit_state(node, old_id), (TOKENS_MAX - 1 - i, 0))
++
++        self.log.info("Further repeats wait: no block, no notfound, no disconnection, and pings are answered")
++        with node.assert_debug_log(expected_msgs=[f"Deferring repeated request for block {node.getblockhash(LIMIT_HEIGHT + 12)} ({LIMIT_HEIGHT + 12}), 3 deferred, peer={old_id}"]):
++            for blockhash in blocks:
++                self.request(old, blockhash)
++        assert_equal(self.limit_state(node, old_id), (0, len(blocks)))
++        for blockhash in blocks:
++            assert_equal(old.received(blockhash), expected[blockhash])
++        old.sync_with_ping()
++        assert not old.got_notfound()
++        assert old.is_connected
++        assert_equal(self.peer_info(node, old_id)["inbound"], True)
++        assert_equal(node.listbanned(), [])
++
++        self.log.info("They are answered one a minute, oldest first")
++        for blockhash in blocks:
++            total = old.total_received()
++            self.advance_time(TOKEN_INTERVAL - 1)
++            old.sync_with_ping()
++            assert_equal(old.total_received(), total)
++            with node.assert_debug_log(expected_msgs=[f"Answering deferred request for block {blockhash:064x}, peer={old_id}"]):
++                self.advance_time(1)
++                old.sync_with_ping()
++            expected[blockhash] += 1
++            assert_equal(old.received(blockhash), expected[blockhash])
++            assert_equal(old.total_received(), total + 1)
++        assert_equal(self.limit_state(node, old_id), (0, 0))
++
++        self.log.info("Blocks below the limit height are never limited")
++        low = self.below_limit[0]
++        for i in range(TOKENS_MAX + 4):
++            self.request(old, low)
++            assert_equal(old.received(low), i + 1)
++        assert_equal(self.limit_state(node, old_id), (0, 0))
++        assert not old.got_notfound()
++        assert old.is_connected
++
++        self.log.info("A new connection starts afresh")
++        self.disconnect_peer(node, old, old_id)
++        new, new_id = self.connect_peer(node)
++        assert_equal(self.limit_state(node, new_id), (TOKENS_MAX, 0))
++        for blockhash in blocks:
++            self.request(new, blockhash)
++            assert_equal(new.received(blockhash), 1)
++        assert_equal(self.limit_state(node, new_id), (TOKENS_MAX, 0))
++        self.request(new, blocks[0])
++        assert_equal(new.received(blocks[0]), 2)
++        assert_equal(self.limit_state(node, new_id), (TOKENS_MAX - 1, 0))
++        self.disconnect_peer(node, new, new_id)
++
++    def test_throttle_other_messages(self):
++        self.log.info("test_throttle_other_messages: a connection out of tokens, with a request waiting")
++        node = self.nodes[0]
++        peer, peer_id = self.connect_peer(node)
++        blocks = self.above_limit[10:34]
++        for blockhash in blocks:
++            self.request(peer, blockhash)
++            assert_equal(peer.received(blockhash), 1)
++        for blockhash in blocks[:TOKENS_MAX]:
++            self.request(peer, blockhash)
++            assert_equal(peer.received(blockhash), 2)
++        self.request(peer, blocks[0])
++        assert_equal(peer.received(blocks[0]), 2)
++        assert_equal(self.limit_state(node, peer_id), (0, 1))
++
++        self.log.info("Its ping gets a pong")
++        peer.sync_with_ping()
++
++        self.log.info("Its headers are processed and its new block is accepted")
++        tip = node.getblockheader(node.getbestblockhash())
++        block = create_block(int(tip["hash"], 16), create_coinbase(tip["height"] + 1), tip["time"] + 1)
++        block.solve()
++        peer.send_and_ping(msg_headers([CBlockHeader(block)]))
++        assert_equal(node.getblockheader(block.hash_hex)["height"], tip["height"] + 1)
++        peer.send_and_ping(msg_block(block))
++        assert_equal(node.getbestblockhash(), block.hash_hex)
++
++        self.log.info("Its transaction enters the mempool")
++        tx = self.wallet.create_self_transfer()
++        peer.send_and_ping(msg_tx(tx["tx"]))
++        assert tx["txid"] in node.getrawmempool()
++
++        self.log.info("Its first request for a block, its getblocktxn and its request for a compact block are answered at once")
++        fresh = self.above_limit[34]
++        self.request(peer, fresh)
++        assert_equal(peer.received(fresh), 1)
++        self.request(peer, block.hash_int)
++        assert_equal(peer.received(block.hash_int), 1)
++        getblocktxn = msg_getblocktxn()
++        getblocktxn.block_txn_request = BlockTransactionsRequest(block.hash_int, [0])
++        peer.send_and_ping(getblocktxn)
++        with p2p_lock:
++            assert_equal(peer.last_message["blocktxn"].block_transactions.blockhash, block.hash_int)
++        # Near the tip, a request for a compact block gets one: not limited, even for a block sent whole before.
++        self.request(peer, block.hash_int, MSG_CMPCT_BLOCK)
++        with p2p_lock:
++            assert_equal(peer.last_message["cmpctblock"].header_and_shortids.header.hash_int, block.hash_int)
++        assert_equal(peer.received(block.hash_int), 1)
++        assert_equal(peer.received(blocks[0]), 2)
++        assert_equal(self.limit_state(node, peer_id), (0, 1))
++
++        self.log.info("A minute later the waiting request is answered")
++        self.advance_time(TOKEN_INTERVAL)
++        peer.sync_with_ping()
++        assert_equal(peer.received(blocks[0]), 3)
++        assert_equal(self.limit_state(node, peer_id), (0, 0))
++
++        self.log.info("Of 20 more repeats, 16 wait and the 4 oldest are dropped")
++        repeats = blocks[4:24]
++        received = {blockhash: peer.received(blockhash) for blockhash in repeats}
++        for blockhash in repeats:
++            self.request(peer, blockhash)
++        assert_equal(self.limit_state(node, peer_id), (0, DEFERRED_MAX))
++        assert_equal({blockhash: peer.received(blockhash) for blockhash in repeats}, received)
++
++        self.log.info("They are answered one a minute, oldest first")
++        dropped, kept = repeats[:len(repeats) - DEFERRED_MAX], repeats[len(repeats) - DEFERRED_MAX:]
++        for blockhash in kept:
++            total = peer.total_received()
++            self.advance_time(TOKEN_INTERVAL)
++            peer.sync_with_ping()
++            received[blockhash] += 1
++            assert_equal(peer.received(blockhash), received[blockhash])
++            assert_equal(peer.total_received(), total + 1)
++        assert_equal(self.limit_state(node, peer_id), (0, 0))
++        self.advance_time(TOKEN_INTERVAL)
++        peer.sync_with_ping()
++        for blockhash in dropped:
++            assert_equal(peer.received(blockhash), received[blockhash])
++        assert not peer.got_notfound()
++        assert peer.is_connected
++        self.disconnect_peer(node, peer, peer_id)
++
++    def test_shared_nat(self):
++        self.log.info("test_shared_nat: an honest node and a greedy peer from the same address")
++        node, honest = self.nodes[0], self.nodes[1]
++        greedy, greedy_id = self.connect_peer(node)
++        needed = [self.block_hash(h) for h in range(LIMIT_HEIGHT, node.getblockcount() + 1)]
++
++        self.log.info("The greedy peer takes the blocks the honest node is about to need, then asks for them again")
++        for blockhash in needed:
++            self.request(greedy, blockhash)
++        for blockhash in needed[:TOKENS_MAX + DEFERRED_MAX]:
++            self.request(greedy, blockhash)
++        assert_equal(self.limit_state(node, greedy_id), (0, DEFERRED_MAX))
++
++        self.log.info("The honest node syncs from scratch as usual")
++        known = {info["id"] for info in node.getpeerinfo()}
++        start = time.time()
++        self.connect_nodes(1, 0)
++        self.sync_blocks([node, honest])
++        self.log.info(f"Synced {node.getblockcount()} blocks in {time.time() - start:.1f}s")
++        [honest_id] = [info["id"] for info in node.getpeerinfo() if info["id"] not in known]
++        assert self.peer_info(node, honest_id)["addr"].startswith("127.0.0.1:")
++        assert self.peer_info(node, greedy_id)["addr"].startswith("127.0.0.1:")
++        # The clock did not move during the sync, so a request of the honest node that had waited
++        # would still be waiting, and the sync would not have finished.
++        assert_equal(self.limit_state(node, honest_id), (TOKENS_MAX, 0))
++
++        self.log.info("The greedy peer gets one block a minute")
++        for _ in range(3):
++            total = greedy.total_received()
++            self.advance_time(TOKEN_INTERVAL - 1)
++            greedy.sync_with_ping()
++            assert_equal(greedy.total_received(), total)
++            self.advance_time(1)
++            greedy.sync_with_ping()
++            assert_equal(greedy.total_received(), total + 1)
++        assert_equal(self.limit_state(node, greedy_id), (0, DEFERRED_MAX - 3))
++        assert_equal(self.limit_state(node, honest_id), (TOKENS_MAX, 0))
++        assert_equal(honest.getbestblockhash(), node.getbestblockhash())
++        self.disconnect_peer(node, greedy, greedy_id)
++
++
++if __name__ == '__main__':
++    RepeatBlockLimitTest(__file__).main()
+diff --git a/test/functional/test_runner.py b/test/functional/test_runner.py
+index 4946db7..9c8be0b 100755
+--- a/test/functional/test_runner.py
++++ b/test/functional/test_runner.py
+@@ -234,6 +234,7 @@ BASE_SCRIPTS = [
+     'p2p_addr_relay.py',
+     'p2p_getaddr_caching.py',
+     'p2p_getdata.py',
++    'p2p_repeat_block_limit.py',
+     'p2p_addrfetch.py',
+     'rpc_net.py --v1transport',
+     'rpc_net.py --v2transport',
+-- 
+2.49.0.windows.1
+

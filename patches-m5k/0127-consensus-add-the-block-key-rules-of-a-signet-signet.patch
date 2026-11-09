@@ -1,0 +1,402 @@
+From 7f1b958e533b0a5683e4b15f2b2833d4293869c5 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 06:32:00 -0700
+Subject: [PATCH 127/133] consensus: add the block key rules of a signet,
+ -signetblockkeys, and their Ark-0 constants
+
+The consensus parameters gain signet_block_keys, the block key rules
+of doc/signet-blockkeys.md: from `height` on, the ML-DSA-44 and
+SLH-DSA-SHA2-128s block signatures are to be checked against the keys
+in force, which follow a key anchor starting at `anchor0`, and every
+block is to refer to the current anchor. Only the cold key, an
+SLH-DSA-SHA2-128s key, spends the anchor; each spend is a key change
+that lands between `min_delay` and `max_delay` blocks after the block
+holding it. A later commit in this series implements the checks.
+Two version bits, SIGNET_KEY_INTENT_BIT (6) and SIGNET_KEY_LAND_BIT
+(5), are reserved for the landing of a key change; static asserts keep
+them apart, within 0 to 27 and off bit 2, and every signet asserts at
+startup that none of its version bits deployments uses them.
+
+- On the Ark-0 signet the height is ARK0_BLOCK_KEYS_HEIGHT, taken from
+  ARK0_H5, the activation height of the M5 rules there, and the delays
+  are ARK0_BLOCK_KEYS_MIN_DELAY, 1920, and ARK0_BLOCK_KEYS_MAX_DELAY,
+  20160. The initial key anchor (txid, index and creation height) and
+  the cold key stay empty until the anchor is on the chain; until then
+  ARK0_BLOCK_KEYS_DECIDED is false and Ark-0 does not run the rules. A
+  consteval check ties them: unset together, or a txid and a cold key
+  of 64 hex digits, not all zero, and a creation height at or above
+  that of OP_CHECKSLHDSA128S and below the height of the rules. Static
+  asserts keep that height above H4T and the heights of both block
+  signatures, and the delays within the limits of the option.
+- Another custom signet gets the rules only from
+  -signetblockkeys=<height>@<txid>:<vout>,<cold pubkey>[,<min_delay>,<max_delay>],
+  with Ark-0's delays by default. It needs -signetchallenge,
+  -signetpqblock, -signetslhblock and -signetslhdsa128s, with the
+  heights of the SLH-DSA block signature and of OP_CHECKSLHDSA128S at or
+  below its own: the cold key spends the anchor through an SLH-DSA
+  leaf, where OP_CHECKSLHDSA128S is OP_SUCCESS until it is active. P2MR
+  is active on such a signet from height 1. The delays must satisfy
+  0 < min_delay <= max_delay <= 1000000, and height + max_delay must fit
+  an int; a null txid is refused. The Ark-0 and the default signet
+  refuse the option.
+
+A signet node with the rules logs them at startup, so that the nodes
+of one network can compare them: the height, the initial anchor, the
+SHA256 of the cold key, the anchor script, the delays and the bits.
+---
+ src/chainparams.cpp        | 87 +++++++++++++++++++++++++++++++++++++-
+ src/chainparamsbase.cpp    |  1 +
+ src/consensus/params.h     | 32 ++++++++++++++
+ src/kernel/chainparams.cpp | 56 ++++++++++++++++++++++++
+ src/kernel/chainparams.h   | 66 +++++++++++++++++++++++++++++
+ 5 files changed, 241 insertions(+), 1 deletion(-)
+
+diff --git a/src/chainparams.cpp b/src/chainparams.cpp
+index 54d8f75..d5df56b 100644
+--- a/src/chainparams.cpp
++++ b/src/chainparams.cpp
+@@ -133,6 +133,63 @@ static std::optional<CChainParams::StandingOptions> ReadStandingArg(const ArgsMa
+     return standing;
+ }
+ 
++/**
++ * -signetblockkeys=<height>@<txid>:<vout>,<cold pubkey>[,<min_delay>,<max_delay>] (doc/signet-blockkeys.md):
++ * the height from which the block key rules apply, the initial key anchor, the SLH-DSA-SHA2-128s public key
++ * of the cold key (32 bytes, hex) and the least and greatest delay of a key change, by default those of the
++ * Ark-0 signet. nullopt without it. The anchor's txid must not be null, and the delays must satisfy
++ * 0 < min_delay <= max_delay <= SIGNET_BLOCK_KEYS_MAX_DELAY_LIMIT, with height + max_delay within an int.
++ */
++static std::optional<Consensus::SignetBlockKeys> ReadBlockKeysArg(const ArgsManager& args)
++{
++    const std::string name{"-signetblockkeys"};
++    const auto values{args.GetArgs(name)};
++    if (values.empty()) return std::nullopt;
++    if (values.size() != 1) {
++        throw std::runtime_error(strprintf("%s cannot be multiple values.", name));
++    }
++    const auto& value{values[0]};
++    const std::string malformed{strprintf("%s must be <height>@<txid>:<vout>,<cold pubkey>[,<min_delay>,<max_delay>], not '%s'.", name, value)};
++    const auto at{value.find('@')};
++    if (at == std::string::npos) throw std::runtime_error(malformed);
++    const auto height{ToIntegral<int32_t>(value.substr(0, at))};
++    if (!height) throw std::runtime_error(malformed);
++    const std::vector<std::string> fields{SplitString(value.substr(at + 1), ',')};
++    if (fields.size() != 2 && fields.size() != 4) throw std::runtime_error(malformed);
++    const std::vector<COutPoint> anchor{ReadTripwireOutpoints(name, fields[0], malformed)};
++    if (anchor.size() != 1) throw std::runtime_error(malformed);
++    RefuseNullTxid(name, anchor);
++    const auto cold{TryParseHex<uint8_t>(fields[1])};
++    if (!cold) throw std::runtime_error(malformed);
++    if (cold->size() != SLHDSA128S_PUBKEY_SIZE) {
++        throw std::runtime_error(strprintf("%s needs a %d-byte SLH-DSA-SHA2-128s cold key, not %d bytes.", name, SLHDSA128S_PUBKEY_SIZE, cold->size()));
++    }
++    Consensus::SignetBlockKeys rule{
++        .height = *height,
++        .anchor0 = anchor[0],
++        .cold_pubkey = {},
++        .min_delay = ARK0_BLOCK_KEYS_MIN_DELAY,
++        .max_delay = ARK0_BLOCK_KEYS_MAX_DELAY,
++    };
++    std::copy(cold->begin(), cold->end(), rule.cold_pubkey.begin());
++    if (fields.size() == 4) {
++        const auto min_delay{ToIntegral<int32_t>(fields[2])};
++        const auto max_delay{ToIntegral<int32_t>(fields[3])};
++        if (!min_delay || !max_delay) throw std::runtime_error(malformed);
++        rule.min_delay = *min_delay;
++        rule.max_delay = *max_delay;
++    }
++    if (rule.min_delay < 1 || rule.max_delay < rule.min_delay || rule.max_delay > SIGNET_BLOCK_KEYS_MAX_DELAY_LIMIT) {
++        throw std::runtime_error(strprintf("%s delays must satisfy 0 < min_delay <= max_delay <= %d, not %d and %d.",
++                                           name, SIGNET_BLOCK_KEYS_MAX_DELAY_LIMIT, rule.min_delay, rule.max_delay));
++    }
++    if (rule.height < 1 || rule.height > std::numeric_limits<int>::max() - rule.max_delay) {
++        throw std::runtime_error(strprintf("%s height must be at least 1, and max_delay above it must stay below %d, not %d.",
++                                           name, std::numeric_limits<int>::max(), rule.height));
++    }
++    return rule;
++}
++
+ void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& options)
+ {
+     if (!args.GetArgs("-signetseednode").empty()) {
+@@ -154,7 +211,7 @@ void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& option
+     // may change its rules.
+     if (options.challenge && IsDefaultSignetChallenge(*options.challenge)) {
+         for (const char* arg : {"-signetpowtargetspacing", "-signetpqblock", "-signetslhblock", "-signetmldsa44", "-signetslhdsa128s", "-signettripwire", "-signetrescue", "-signetlatticetripwire",
+-                                "-signetstanding"}) {
++                                "-signetstanding", "-signetblockkeys"}) {
+             if (!args.GetArgs(arg).empty()) {
+                 throw std::runtime_error(strprintf("%s cannot be used on the default signet, whose rules are fixed in the code.", arg));
+             }
+@@ -394,6 +451,34 @@ void ReadSigNetArgs(const ArgsManager& args, CChainParams::SigNetOptions& option
+         }
+         options.standing = std::move(*standing);
+     }
++    // The block key rules (doc/signet-blockkeys.md) check both block signatures against the keys in force,
++    // and the cold key spends the key anchor through an SLH-DSA leaf, where OP_CHECKSLHDSA128S is
++    // OP_SUCCESS until it is active: both block signatures and OP_CHECKSLHDSA128S come at or before them.
++    // P2MR is active on a custom signet from height 1.
++    if (auto block_keys{ReadBlockKeysArg(args)}) {
++        if (!options.challenge) {
++            throw std::runtime_error("-signetblockkeys requires -signetchallenge.");
++        }
++        if (IsArk0SignetChallenge(*options.challenge)) {
++            throw std::runtime_error("-signetblockkeys cannot be used on the Ark-0 signet, whose rules are fixed in the code.");
++        }
++        if (!options.pq_block) {
++            throw std::runtime_error("-signetblockkeys requires -signetpqblock.");
++        }
++        if (!options.slh_block) {
++            throw std::runtime_error("-signetblockkeys requires -signetslhblock.");
++        }
++        if (!options.slhdsa128s_height) {
++            throw std::runtime_error("-signetblockkeys requires -signetslhdsa128s.");
++        }
++        if (block_keys->height < options.slh_block->height) {
++            throw std::runtime_error(strprintf("-signetblockkeys height must be at or above the -signetslhblock height %d, not %d.", options.slh_block->height, block_keys->height));
++        }
++        if (block_keys->height < *options.slhdsa128s_height) {
++            throw std::runtime_error(strprintf("-signetblockkeys height must be at or above the -signetslhdsa128s height %d, not %d.", *options.slhdsa128s_height, block_keys->height));
++        }
++        options.block_keys = std::move(*block_keys);
++    }
+ }
+ 
+ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
+diff --git a/src/chainparamsbase.cpp b/src/chainparamsbase.cpp
+index 67fa061..e83f7b4 100644
+--- a/src/chainparamsbase.cpp
++++ b/src/chainparamsbase.cpp
+@@ -31,6 +31,7 @@ void SetupChainParamsBaseOptions(ArgsManager& argsman)
+     argsman.AddArg("-signetrescue=<height>", "Open the P2MR rescue lane from <height> (at least 1, and at or above the -signettripwire height) on: in executed P2MR leaves of leaf version 0xe0, an elliptic curve signature check whose signature is a rescue token is checked with the rescue proof in the input's annex; see doc/p2mr-rescue.md. This relaxes the rules (a hard fork): every node must use the same value before the chain reaches <height>. Requires -signetchallenge and -signettripwire, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetlatticetripwire=<height>@<txid:vout>[,<txid:vout>...]", "Execute P2MR leaves of leaf version 0xe2 from <height> (at least 1) on, their elliptic curve signature checks following the tripwire of leaf version 0xe0, and from there fail their OP_CHECKMLDSA44 checks with a non-empty signature in every block whose parent leaves one of these lattice tripwire outputs missing: spent, never created, or created at or above <height>; see doc/p2mr-lattice-tripwire.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. On a signet it requires -signetchallenge, -signetmldsa44, -signettripwire and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code; on regtest it sets the height of p2mr_lattice_tripwire, which must be at or above those of p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s (only for signet and regtest networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetstanding=<height>@<txid:vout>[,<txid:vout>...]@<txid:vout>[,<txid:vout>...]", "Execute P2MR leaves of leaf version 0xe4 from <height> (at least 1) on, and from there fail their elliptic curve signature checks in every block whose parent leaves one of the first list of tripwire outputs missing, and their OP_CHECKMLDSA44 checks with a non-empty signature in every block whose parent leaves one of the second list missing: spent, never created, or created at or above <height>; see doc/p2mr-standing.md. The outputs may also be tripwire outputs of -signettripwire or -signetlatticetripwire. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. On a signet it requires -signetchallenge, -signetmldsa44, -signettripwire and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code; on regtest it sets the height of p2mr_standing, which must be at or above those of p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s (only for signet and regtest networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
++    argsman.AddArg("-signetblockkeys=<height>@<txid>:<vout>,<cold pubkey>[,<min_delay>,<max_delay>]", "From <height> on, check the ML-DSA-44 and SLH-DSA-SHA2-128s block signatures against the keys in force, which follow a key anchor starting at <txid>:<vout>, an output created below <height> to the anchor script of <cold pubkey> (32 bytes, hex), and require every block to refer to the current key anchor; a key change, which only the cold key can make, lands between <min_delay> and <max_delay> blocks after the block that holds it (by default 1920 and 20160); see doc/signet-blockkeys.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. Requires -signetchallenge, and -signetpqblock, -signetslhblock and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetslhdsa128s=<height>", "Execute OP_CHECKSLHDSA128S in P2MR leaves from <height> (at least 1) on; see doc/p2mr-slhdsa128s.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. Requires -signetchallenge, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+ }
+ 
+diff --git a/src/consensus/params.h b/src/consensus/params.h
+index 6beeb61..942e6f4 100644
+--- a/src/consensus/params.h
++++ b/src/consensus/params.h
+@@ -117,6 +117,30 @@ struct SignetSLHBlock {
+     std::vector<unsigned char> pubkey; //!< SLH-DSA-SHA2-128s public key, PK.seed || PK.root, 32 bytes
+ };
+ 
++/**
++ * The block key rules of a signet (doc/signet-blockkeys.md); see Params::signet_block_keys. From
++ * `height` on, the ML-DSA-44 and SLH-DSA-SHA2-128s block signatures are checked against the keys in
++ * force, which follow a key anchor: an output only the cold key can spend, starting from `anchor0`,
++ * whose spends are key changes that land between `min_delay` and `max_delay` blocks later.
++ */
++struct SignetBlockKeys {
++    int height;                                 //!< H5: the height the rules start at
++    COutPoint anchor0;                          //!< the initial key anchor, created below `height`
++    std::array<unsigned char, 32> cold_pubkey;  //!< SLH-DSA-SHA2-128s public key of the cold key
++    int min_delay;                              //!< least distance from a key change to its landing
++    int max_delay;                              //!< greatest distance from a key change to its landing
++};
++/** The bit of a block's nVersion that announces the landing of a key change in the next block
++ *  (doc/signet-blockkeys.md). Not configurable, and used by no version bits deployment of a signet. */
++inline constexpr int SIGNET_KEY_INTENT_BIT{6};
++/** The bit of a block's nVersion that lands a key change announced by its parent. The same. */
++inline constexpr int SIGNET_KEY_LAND_BIT{5};
++static_assert(SIGNET_KEY_INTENT_BIT != SIGNET_KEY_LAND_BIT);
++// Version bits deployments may use bits 0 to 28 (VERSIONBITS_NUM_BITS); bit 28 is testdummy's and bit
++// 2 taproot's on every signet, bits 29 to 31 are the top bits.
++static_assert(SIGNET_KEY_INTENT_BIT >= 0 && SIGNET_KEY_INTENT_BIT <= 27 && SIGNET_KEY_INTENT_BIT != 2);
++static_assert(SIGNET_KEY_LAND_BIT >= 0 && SIGNET_KEY_LAND_BIT <= 27 && SIGNET_KEY_LAND_BIT != 2);
++
+ /**
+  * A tripwire output of the P2MR tripwire rules (doc/p2mr-tripwire.md); see
+  * Params::p2mr_tripwires.
+@@ -251,6 +275,14 @@ struct Params {
+      * ARK0_SLH_BLOCK_HEIGHT, 55000, by the key the code fixes.
+      */
+     std::optional<SignetSLHBlock> signet_slh_block{};
++    /**
++     * Signet only: from `height` on, the two block signatures above are checked against the keys in
++     * force, which a key anchor and its key changes decide, and every block refers to the key anchor
++     * (doc/signet-blockkeys.md). Only set on a signet given -signetblockkeys, which requires
++     * -signetchallenge, -signetpqblock, -signetslhblock and -signetslhdsa128s at or below its height,
++     * and on the Ark-0 signet once its initial key anchor is fixed in the code.
++     */
++    std::optional<SignetBlockKeys> signet_block_keys{};
+     /**
+      * The tripwire outputs of the P2MR tripwire rules (doc/p2mr-tripwire.md). One
+      * is present while it is an unspent output created below P2MRTripwireHeight;
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index 886780a..0756b99 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -20,6 +20,7 @@
+ #include <pubkey.h>
+ #include <script/interpreter.h>
+ #include <script/script.h>
++#include <signet_keys.h>
+ #include <uint256.h>
+ #include <util/chaintype.h>
+ #include <util/check.h>
+@@ -235,6 +236,35 @@ std::string DescribeStandingRules(const Consensus::Params& consensus)
+                      consensus.P2MRStandingHeight, P2MR_LEAF_STANDING, group(ec), group(mldsa));
+ }
+ 
++std::string DescribeBlockKeyRules(const Consensus::Params& consensus)
++{
++    const Consensus::SignetBlockKeys& rule{*Assert(consensus.signet_block_keys)};
++    std::array<unsigned char, CSHA256::OUTPUT_SIZE> cold_hash;
++    CSHA256().Write(rule.cold_pubkey.data(), rule.cold_pubkey.size()).Finalize(cold_hash.data());
++    return strprintf("block keys follow a key anchor from height %d: anchor %s:%u, cold key SHA256 %s, anchor script %s, "
++                     "change delay %d to %d blocks, announce bit %d, landing bit %d",
++                     rule.height, rule.anchor0.hash.ToString(), rule.anchor0.n, HexStr(cold_hash), HexStr(SignetKeyAnchorScript(rule.cold_pubkey)),
++                     rule.min_delay, rule.max_delay, Consensus::SIGNET_KEY_INTENT_BIT, Consensus::SIGNET_KEY_LAND_BIT);
++}
++
++//! The block key rules of the Ark-0 signet, from the constants of kernel/chainparams.h. Only once they
++//! are decided: the initial key anchor is set.
++static Consensus::SignetBlockKeys Ark0BlockKeys()
++{
++    assert(ARK0_BLOCK_KEYS_DECIDED);
++    Consensus::SignetBlockKeys rule{
++        .height = ARK0_BLOCK_KEYS_HEIGHT,
++        .anchor0 = COutPoint{*Assert(Txid::FromHex(ARK0_BLOCK_KEYS_ANCHOR0_TXID)), ARK0_BLOCK_KEYS_ANCHOR0_VOUT},
++        .cold_pubkey = {},
++        .min_delay = ARK0_BLOCK_KEYS_MIN_DELAY,
++        .max_delay = ARK0_BLOCK_KEYS_MAX_DELAY,
++    };
++    const std::vector<unsigned char> cold{ParseHex(ARK0_BLOCK_KEYS_COLD_PUBKEY)};
++    assert(cold.size() == rule.cold_pubkey.size());
++    std::copy(cold.begin(), cold.end(), rule.cold_pubkey.begin());
++    return rule;
++}
++
+ static CBlock CreateGenesisBlock(const char* pszTimestamp, const CScript& genesisOutputScript, uint32_t nTime, uint32_t nNonce, uint32_t nBits, int32_t nVersion, const CAmount& genesisReward)
+ {
+     CMutableTransaction txNew;
+@@ -868,6 +898,27 @@ public:
+             LogInfo("Signet SLH-DSA block signature required from height %d, public key SHA256 %s",
+                     rule.height, HexStr(key_hash));
+         }
++        // The block key rules (doc/signet-blockkeys.md): on another custom signet as -signetblockkeys says,
++        // which ReadSigNetArgs refuses on Ark-0 and on the default signet, and accepts only with both block
++        // signatures, P2MR and OP_CHECKSLHDSA128S active at or below its height: the cold key spends its
++        // anchor through an SLH-DSA leaf, where OP_CHECKSLHDSA128S is OP_SUCCESS until it is active. On
++        // Ark-0 from ARK0_BLOCK_KEYS_HEIGHT, H5, once its initial key anchor is fixed in the code.
++        if (options.block_keys) {
++            assert(options.challenge && !IsArk0SignetChallenge(*options.challenge) && !IsDefaultSignetChallenge(*options.challenge));
++            consensus.signet_block_keys = *options.block_keys;
++        } else if (IsArk0SignetChallenge(bin) && ARK0_BLOCK_KEYS_DECIDED) {
++            consensus.signet_block_keys = Ark0BlockKeys();
++        }
++        if (consensus.signet_block_keys) {
++            const Consensus::SignetBlockKeys& rule{*consensus.signet_block_keys};
++            assert(consensus.signet_pq_block && consensus.signet_pq_block->height <= rule.height);
++            assert(consensus.signet_slh_block && consensus.signet_slh_block->height <= rule.height);
++            assert(consensus.P2MRHeight <= rule.height && consensus.P2MRSLHDSA128SHeight <= rule.height);
++            assert(0 < rule.min_delay && rule.min_delay <= rule.max_delay && rule.max_delay <= SIGNET_BLOCK_KEYS_MAX_DELAY_LIMIT);
++            assert(rule.height >= 1 && rule.height <= std::numeric_limits<int>::max() - rule.max_delay);
++            // Every node of the network needs the same values: log what an operator can compare.
++            LogInfo("Signet %s", DescribeBlockKeyRules(consensus));
++        }
+         consensus.fPowAllowMinDifficultyBlocks = false;
+         consensus.enforce_BIP94 = false;
+         consensus.fPowNoRetargeting = false;
+@@ -887,6 +938,11 @@ public:
+         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].min_activation_height = 0; // No activation delay
+         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].threshold = 1815; // 90%
+         consensus.vDeployments[Consensus::DEPLOYMENT_TAPROOT].period = 2016;
++        // The two version bits of the block key rules belong to no deployment of a signet
++        // (doc/signet-blockkeys.md), whether or not it runs those rules.
++        for (const auto& deployment : consensus.vDeployments) {
++            assert(deployment.bit != Consensus::SIGNET_KEY_INTENT_BIT && deployment.bit != Consensus::SIGNET_KEY_LAND_BIT);
++        }
+ 
+         // message start is defined as the first 4 bytes of the sha256d of the block script
+         HashWriter h{};
+diff --git a/src/kernel/chainparams.h b/src/kernel/chainparams.h
+index a20fc96..f4814f2 100644
+--- a/src/kernel/chainparams.h
++++ b/src/kernel/chainparams.h
+@@ -287,6 +287,66 @@ static_assert(ARK0_STANDING_MLDSA_TRIPWIRES[0].txid == ARK0_LATTICE_TRIPWIRES[0]
+               ARK0_STANDING_MLDSA_TRIPWIRES[0].label == ARK0_LATTICE_TRIPWIRES[0].label);
+ static_assert(ARK0_STANDING_MLDSA_TRIPWIRES[0].key_sha256 == P2MR_LATTICE_NUMS_KEY_SHA256);
+ 
++/**
++ * Height from which the Ark-0 signet checks its block signatures against the keys in force, which follow
++ * its key anchor, and every block refers to that anchor (doc/signet-blockkeys.md): H5. Like the heights
++ * above, a rule of that network, fixed here rather than given by an option.
++ */
++inline constexpr int ARK0_BLOCK_KEYS_HEIGHT{ARK0_H5};
++/** The least and the greatest distance, in blocks, from the block holding a key change to the height it
++ *  lands at, on the Ark-0 signet and by default on another custom signet (doc/signet-blockkeys.md): 1920
++ *  blocks, 48 hours at the fastest pace of 960 blocks a day, and 20160. Defined here only: block
++ *  producers and the cold key tool read them from getblockkeyinfo. */
++inline constexpr int ARK0_BLOCK_KEYS_MIN_DELAY{1920};
++inline constexpr int ARK0_BLOCK_KEYS_MAX_DELAY{20160};
++/**
++ * The initial key anchor of the Ark-0 signet, A0: a P2MR output to the anchor script of the cold key,
++ * created below ARK0_BLOCK_KEYS_HEIGHT and at or above the height of OP_CHECKSLHDSA128S, whose txid (in
++ * hex, as RPCs print it), output index and creation height are fixed here, with the SLH-DSA-SHA2-128s
++ * public key of the cold key (PK.seed || PK.root, in hex). The hash of the block that created it is not:
++ * every node validates the chain up to it under the same rules.
++ *
++ * Empty until the output is on the chain: a build without it does not run the block key rules on the
++ * Ark-0 signet. Once set, none of them changes after a build carrying them has left the network's own
++ * nodes.
++ */
++inline constexpr std::string_view ARK0_BLOCK_KEYS_ANCHOR0_TXID{""};
++inline constexpr uint32_t ARK0_BLOCK_KEYS_ANCHOR0_VOUT{0};
++inline constexpr std::optional<int> ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT{};
++inline constexpr std::string_view ARK0_BLOCK_KEYS_COLD_PUBKEY{""};
++/** Whether the block key rules of the Ark-0 signet are decided: its initial key anchor is set. */
++inline constexpr bool ARK0_BLOCK_KEYS_DECIDED{!ARK0_BLOCK_KEYS_ANCHOR0_TXID.empty()};
++/** The ties between the initial key anchor, its creation height and the cold key: while the anchor is
++ *  unset, so are the others; once it is set, its txid and the cold key are 64 lower-case hex digits, not
++ *  all zero, and it was created at or above the height of OP_CHECKSLHDSA128S, which its cold key leaf
++ *  needs, and below the height of the rules. */
++consteval bool Ark0BlockKeysConsistent()
++{
++    if (!ARK0_BLOCK_KEYS_DECIDED) return !ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT && ARK0_BLOCK_KEYS_COLD_PUBKEY.empty();
++    if (!IsNonNullHex256(ARK0_BLOCK_KEYS_ANCHOR0_TXID) || !IsNonNullHex256(ARK0_BLOCK_KEYS_COLD_PUBKEY)) return false;
++    return ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT && *ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT >= ARK0_SLHDSA128S_HEIGHT &&
++           *ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT < ARK0_BLOCK_KEYS_HEIGHT;
++}
++static_assert(Ark0BlockKeysConsistent());
++// The rules check both block signatures and the cold key's SLH-DSA leaf, so they come after the ML-DSA-44
++// block signature, the SLH-DSA block signature (H4T) and OP_CHECKSLHDSA128S. P2MR is active on Ark-0 from
++// height 1.
++static_assert(ARK0_BLOCK_KEYS_HEIGHT > ARK0_H4T);
++static_assert(ARK0_BLOCK_KEYS_HEIGHT > ARK0_PQ_BLOCK_HEIGHT && ARK0_BLOCK_KEYS_HEIGHT > ARK0_SLH_BLOCK_HEIGHT &&
++              ARK0_BLOCK_KEYS_HEIGHT >= ARK0_SLHDSA128S_HEIGHT);
++/** The greatest max_delay the block key rules of a signet accept. */
++inline constexpr int SIGNET_BLOCK_KEYS_MAX_DELAY_LIMIT{1'000'000};
++// The delays the option accepts too: 0 < min_delay <= max_delay <= SIGNET_BLOCK_KEYS_MAX_DELAY_LIMIT, and
++// height + max_delay fits an int.
++static_assert(0 < ARK0_BLOCK_KEYS_MIN_DELAY && ARK0_BLOCK_KEYS_MIN_DELAY <= ARK0_BLOCK_KEYS_MAX_DELAY &&
++              ARK0_BLOCK_KEYS_MAX_DELAY <= SIGNET_BLOCK_KEYS_MAX_DELAY_LIMIT);
++static_assert(ARK0_BLOCK_KEYS_HEIGHT <= std::numeric_limits<int>::max() - ARK0_BLOCK_KEYS_MAX_DELAY);
++
++/** The block key rules of a signet as a node logs them at startup, so that the nodes of one network can
++ *  compare them (doc/signet-blockkeys.md): the height, the initial key anchor, the SHA256 of the cold key,
++ *  the anchor script, the two delays and the two bits. */
++std::string DescribeBlockKeyRules(const Consensus::Params& consensus);
++
+ /** The P2MR lattice tripwire rules as a node logs them at startup, so that the nodes of one network can
+  *  compare them (doc/p2mr-lattice-tripwire.md): the height, and each lattice tripwire outpoint, with the
+  *  label and the SHA256 of the key of those the code fixes. */
+@@ -494,6 +554,12 @@ public:
+          * slhdsa128s_height, at heights that come before its own.
+          */
+         std::optional<StandingOptions> standing{};
++        /**
++         * The block key rules (-signetblockkeys, doc/signet-blockkeys.md). Only accepted together
++         * with a challenge of its own that is neither the Ark-0 signet's nor the default signet's,
++         * and with pq_block, slh_block and slhdsa128s_height at or below its height.
++         */
++        std::optional<Consensus::SignetBlockKeys> block_keys{};
+     };
+ 
+     /**
+-- 
+2.49.0.windows.1
+
