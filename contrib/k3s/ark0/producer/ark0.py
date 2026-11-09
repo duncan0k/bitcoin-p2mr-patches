@@ -61,13 +61,21 @@ node's -signetslhblock decides.
 Keys are derived from their seeds in memory and never printed. The SLH-DSA key
 never enters this process: the signer program reads the file, signs, checks
 its own signature and prints only the signature or the public key.
+
+M5-K discovers the rules with getblockkeyinfo on every signet. From its lead
+window, RPC fingerprints select ML-DSA seeds from ARK0_PQ_BLOCK_KEY_DIR.
+ARK0_PRODUCER_STATE_DIR holds the persistent queue, landing allowlist, lock
+and lapse marker; their individual paths can be overridden (see the README).
 """
 import argparse
+import copy
+from contextlib import contextmanager
 import hashlib
 import importlib.machinery
 import importlib.util
 import json
 import os
+import struct
 import subprocess
 import sys
 import time
@@ -87,6 +95,14 @@ SLH_BLOCK_KEY_FILE = os.environ.get("ARK0_SLH_BLOCK_KEY_FILE")
 SLH_BLOCK_FROM = os.environ.get("ARK0_SLH_BLOCK_FROM")
 SLH_BLOCK_KEY_SHA256 = os.environ.get("ARK0_SLH_BLOCK_KEY_SHA256")
 SLH_SIGNER = os.environ.get("ARK0_SLH_SIGNER") or f"{BIN}/signet-slh-sign"
+PQ_BLOCK_KEY_DIR = os.environ.get("ARK0_PQ_BLOCK_KEY_DIR")
+BLOCK_KEYS_REQUIRED = os.environ.get("ARK0_BLOCK_KEYS_REQUIRED") == "1"
+PRODUCER_STATE = os.environ.get("ARK0_PRODUCER_STATE_DIR") or os.path.join(ARK0, "producer-state")
+KEY_CHANGE_QUEUE = os.environ.get("ARK0_KEY_CHANGE_QUEUE") or os.path.join(PRODUCER_STATE, "queue")
+LANDING_ALLOWLIST = os.environ.get("ARK0_LANDING_ALLOWLIST") or os.path.join(PRODUCER_STATE, "landing-allowlist")
+PRODUCER_LOCK = os.environ.get("ARK0_PRODUCER_LOCK") or os.path.join(PRODUCER_STATE, "producer.lock")
+MANUAL_LAPSE = os.environ.get("ARK0_MANUAL_LAPSE_FILE") or os.path.join(PRODUCER_STATE, "manual-lapse")
+MAX_BLOCK_WEIGHT = 4_000_000
 # The Ark-0 signet, which requires the ML-DSA-44 block signature from height
 # 20000 on, by the key with this SHA256 (ARK0_PQ_BLOCK_HEIGHT and
 # ARK0_PQ_BLOCK_PUBKEY in the Core series).
@@ -332,7 +348,330 @@ def add_slh_and_pq_block_signatures(block, tmpl):
     add_pq_block_signature(block, tmpl)
 
 
+def alert(message):
+    print(f"ALERT: {message}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def producer_lock():
+    """An OS lock on the persistent volume; a killed process releases it."""
+    # POSIX permissions protect the deployed volume; Windows inherits its ACL.
+    directory_mode = 0o777 if os.name == "nt" else 0o700
+    os.makedirs(PRODUCER_STATE, mode=directory_mode, exist_ok=True)
+    os.makedirs(KEY_CHANGE_QUEUE, mode=directory_mode, exist_ok=True)
+    fd = os.open(PRODUCER_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError as e:
+                raise RuntimeError("another producer holds the persistent lock") from e
+        else:
+            import fcntl
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise RuntimeError("another producer holds the persistent lock") from e
+        yield
+    finally:
+        os.close(fd)
+
+
+def block_key_info():
+    """Discover the rules on any signet, including a private rehearsal chain."""
+    rc, out, err = cli_try("getblockkeyinfo", "true", wallet=False)
+    if rc:
+        # Only an absent RPC/rule permits the pre-M5 path. Transport failures
+        # and other RPC errors must be retried by the next process.
+        absent = ("Method not found" in err or "The signet block key rules are not enabled on this network" in err)
+        require(absent and not BLOCK_KEYS_REQUIRED, f"getblockkeyinfo failed: {err}")
+        return None
+    return json.loads(out)
+
+
+def rpc_key_set(value):
+    from test_framework.signet_keys import SignetKeySet
+    keys = []
+    for algorithm, size in (("mldsa44", 1312), ("slhdsa128s", 32)):
+        item = value[algorithm]
+        require(item["k"] == item["n"] == len(item["keys"]) == 1,
+                "getblockkeyinfo returned an unsupported key threshold")
+        key = item["keys"][0]
+        pubkey = bytes.fromhex(key["pubkey"])
+        require(len(pubkey) == size and hashlib.sha256(pubkey).hexdigest() == key["sha256"].lower(),
+                "getblockkeyinfo public key does not match its SHA256")
+        keys.append(pubkey)
+    return SignetKeySet(*keys)
+
+
+def signing_keys(keys):
+    """Find the RPC-selected key, independent of file names and bootstrap hashes."""
+    from test_framework.signet_slh import program_slh_pubkey
+    require(PQ_BLOCK_KEY_DIR and os.path.isdir(PQ_BLOCK_KEY_DIR), "ARK0_PQ_BLOCK_KEY_DIR is missing")
+    found = None
+    for name in sorted(os.listdir(PQ_BLOCK_KEY_DIR)):
+        path = os.path.join(PQ_BLOCK_KEY_DIR, name)
+        # Secret volumes contain Kubernetes' hidden symlinks as well as files.
+        if name.startswith(".") or not os.path.isfile(path):
+            continue
+        pubkey, secret = pq_key(path)
+        if hashlib.sha256(pubkey).digest() == hashlib.sha256(keys.mldsa44).digest():
+            found = secret
+            break
+    if found is None:
+        return None
+    require(SLH_BLOCK_KEY_FILE, "ARK0_SLH_BLOCK_KEY_FILE is missing")
+    pubkey = program_slh_pubkey(SLH_SIGNER, SLH_BLOCK_KEY_FILE, timeout=SLH_PUBKEY_TIMEOUT)
+    if pubkey != keys.slhdsa128s:
+        return None
+    return found
+
+
+def read_hashes(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return {line.split("#", 1)[0].strip().lower() for line in f if line.split("#", 1)[0].strip()}
+    except FileNotFoundError:
+        return set()
+
+
+def lapse_requested(record_hash):
+    if not os.path.exists(MANUAL_LAPSE):
+        return False
+    hashes = read_hashes(MANUAL_LAPSE)
+    return not hashes or "*" in hashes or record_hash in hashes
+
+
+def remember_refused_landing(record_hash):
+    # submitblock may refuse a block before storing it, so getchaintips alone
+    # cannot preserve that refusal across the loop's fresh processes.
+    if os.path.exists(MANUAL_LAPSE) and lapse_requested(record_hash):
+        return
+    fd = os.open(MANUAL_LAPSE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(record_hash + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def invalid_landing(info):
+    pending = info["pending"]
+    for tip in cli_json("getchaintips", wallet=False):
+        if tip["status"] != "invalid" or tip["height"] != pending["effective_height"]:
+            continue
+        header = cli_json("getblockheader", tip["hash"], wallet=False)
+        if header["previousblockhash"] == info["tip_hash"] and header["version"] & (1 << info["land_bit"]):
+            alert("node has an invalid landing block at E; letting this change lapse")
+            return True
+    return False
+
+
+def queued_key_change(tmpl, info):
+    """Retain failed/not-yet-due files; retire confirmed or stale anchor spends."""
+    from test_framework.messages import from_hex
+    from test_framework.signet_keys import parse_signet_key_record, signet_keys_network
+    height = tmpl["height"]
+    pending = info["pending"]
+    boundary = pending and height in (pending["effective_height"] - 1, pending["effective_height"])
+    selected = []
+    for name in sorted(os.listdir(KEY_CHANGE_QUEUE)):
+        path = os.path.join(KEY_CHANGE_QUEUE, name)
+        if name.startswith(".") or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = f.read().strip()
+            tx = from_hex(CTransaction(), raw)
+            require(tx.serialize().hex() == raw.lower() and len(tx.vin) == 1 and len(tx.vout) == 2,
+                    "not a complete key change transaction")
+            record = parse_signet_key_record(tx.vout[1].scriptPubKey,
+                                             signet_keys_network(bytes.fromhex(tmpl["signet_challenge"])))
+            require(record is not None, "not a key record for this network")
+        except (ValueError, RuntimeError, IndexError, struct.error) as e:
+            alert(f"queue file {name} is invalid: {e}")
+            continue
+        spent = f"{tx.vin[0].prevout.hash:064x}:{tx.vin[0].prevout.n}"
+        if spent != info["anchor"]["outpoint"]:
+            os.unlink(path)
+            print(f"retired queue file {name}: its anchor is no longer current", flush=True)
+            continue
+        if (boundary or height < info["height"] or height <= tx.nLockTime
+                or height >= record.effective_height - info["min_delay"] - 100):
+            continue
+        selected.append((path, raw))
+    # Only one transaction can spend the current anchor. Other files remain
+    # queued until a later process observes which anchor won.
+    return selected[:1]
+
+
+def prepare_key_block(tmpl, reward, info, *, intent=False, land=False):
+    from test_framework.signet_keys import insert_signet_key_next, insert_signet_key_ref
+    from test_framework.signet_slh import insert_signet_slh_placeholder
+    block = miner.new_block(tmpl, reward)
+    if tmpl["height"] >= info["height"]:
+        block.nVersion &= ~((1 << info["intent_bit"]) | (1 << info["land_bit"]))
+        block.nVersion |= (int(intent) << info["intent_bit"]) | (int(land) << info["land_bit"])
+        if intent:
+            insert_signet_key_next(block, rpc_key_set(info["next_block"]["announce"]))
+        txid, vout = info["anchor"]["outpoint"].split(":")
+        insert_signet_key_ref(block, COutPoint(int(txid, 16), int(vout)))
+    index = None
+    if tmpl["height"] >= int(SLH_BLOCK_FROM):
+        index = insert_signet_slh_placeholder(block)
+    return block, index
+
+
+def proposal(block):
+    result = cli_stdin("getblocktemplate", json.dumps({"mode": "proposal", "data": block.serialize().hex(),
+                                                     "rules": ["signet", "segwit"]}), wallet=False)
+    # bitcoin-cli prints string results without JSON quotes and null as empty.
+    return result or None
+
+
+def sign_key_block(block, index, tmpl, keys, secret):
+    from test_framework.signet_pq import add_signet_pq_signature, verify_signet_pq_signature
+    from test_framework.signet_slh import (
+        program_slh_signer, set_signet_slh_signature, signet_slh_message, verify_signet_slh_signature,
+    )
+    challenge = bytes.fromhex(tmpl["signet_challenge"])
+    if index is not None:
+        message = signet_slh_message(block, challenge)
+        signature = program_slh_signer(SLH_SIGNER, SLH_BLOCK_KEY_FILE, pubkey=keys.slhdsa128s,
+                                       timeout=SLH_SIGN_TIMEOUT)(message)
+        set_signet_slh_signature(block, index, signature, challenge, message)
+    if tmpl["height"] >= int(PQ_BLOCK_FROM):
+        add_signet_pq_signature(block, secret, challenge, rnd=os.urandom(32))
+        require(verify_signet_pq_signature(block, keys.mldsa44, challenge), "local ML-DSA-44 verification failed")
+    if index is not None:
+        require(verify_signet_slh_signature(block, keys.slhdsa128s, challenge), "local SLH-DSA verification failed")
+
+
+def drop_template_tail(tmpl):
+    require(tmpl["transactions"], "block exceeds 4,000,000 WU without any removable template transactions")
+    tx = tmpl["transactions"].pop()
+    fee = tx["fee"]
+    require(isinstance(fee, int), "template transaction fee is not an integer")
+    tmpl["coinbasevalue"] -= fee
+    print(f"weight trim: dropped {tx.get('txid', 'template tail')}, fee {fee} sat", flush=True)
+
+
+def mine_key_block(tmpl, info, extra_raw_txs):
+    next_block = info["next_block"]
+    require(next_block is not None, "current key anchor is missing at the rules height")
+    require(info["tip_hash"] == tmpl["previousblockhash"] and info["tip_height"] + 1 == tmpl["height"]
+            and next_block["height"] == tmpl["height"], "template and block key state have different tips; retry")
+    require(PQ_BLOCK_FROM and SLH_BLOCK_FROM and not PQ_CHALLENGE_SEED_FILE,
+            "RPC block keys need ARK0_PQ_BLOCK_FROM, ARK0_SLH_BLOCK_FROM and no PQ challenge seed")
+    require(int(PQ_BLOCK_FROM) <= info["height"] and int(SLH_BLOCK_FROM) <= info["height"],
+            "block signatures must start no later than the block key rules")
+    current = rpc_key_set(next_block)
+    if tmpl["height"] < info["height"]:
+        # Bootstrap expectations only cross-check the RPC before activation.
+        # They never choose the key, and must not pin P after a rotation.
+        require((PQ_BLOCK_KEY_SHA256 or "").lower() == hashlib.sha256(current.mldsa44).hexdigest()
+                and (SLH_BLOCK_KEY_SHA256 or "").lower() == hashlib.sha256(current.slhdsa128s).hexdigest(),
+                "bootstrap key hashes disagree with getblockkeyinfo")
+    current_secret = signing_keys(current)
+    require(current_secret is not None, "key directory has no match for next_block")
+    pending = info["pending"]
+    step = next_block["step"] if tmpl["height"] >= info["height"] else None
+    approved = False
+    following = following_secret = None
+    if step in ("intent", "land"):
+        record_hash = pending["record_sha256"].lower()
+        refused = step == "land" and invalid_landing(info)
+        approved = record_hash in read_hashes(LANDING_ALLOWLIST) and not lapse_requested(record_hash) and not refused
+        if approved:
+            following = rpc_key_set(next_block["announce" if step == "intent" else "landing"])
+            following_secret = signing_keys(following)
+            approved = following_secret is not None
+        if not approved:
+            alert(f"{step} not authorized or new keys unavailable; letting this change lapse")
+    intent = step == "intent" and approved
+    land = step == "land" and approved
+    keys, secret = (following, following_secret) if land else (current, current_secret)
+    reward = reward_spk()
+    queued = queued_key_change(tmpl, info)
+    planned = list(extra_raw_txs) + [raw for _, raw in queued]
+    # Protect a queued transaction even if a node happened to include it in GBT.
+    tmpl["transactions"] = [t for t in tmpl["transactions"] if t["data"] not in planned]
+    while True:
+        attempt = copy.deepcopy(tmpl)
+        attempt["transactions"].extend({"data": raw} for raw in planned)
+        block, index = prepare_key_block(attempt, reward, info, intent=intent, land=land)
+        verdict = proposal(block)
+        if verdict == "bad-blk-weight":
+            drop_template_tail(tmpl)
+            continue
+        if verdict is not None and queued:
+            alert(f"queued key change failed precheck: {verdict}; producing an ordinary block")
+            planned = list(extra_raw_txs)
+            queued = []
+            continue
+        if land and verdict in ("bad-signet-pqblk", "bad-signet-slhblk", "bad-signet-keyland"):
+            remember_refused_landing(pending["record_sha256"].lower())
+            alert(f"node refused landing proposal: {verdict}; next process will let it lapse")
+        require(verdict is None, f"block proposal failed: {verdict}")
+        if approved:
+            trial = copy.deepcopy(block)
+            sign_key_block(trial, index, attempt, following, following_secret)
+        # The one land decision selects both nVersion and the signing keys.
+        expected = rpc_key_set(next_block["landing"] if block.nVersion & (1 << info["land_bit"]) else next_block)
+        require(keys == expected, "version bits and signing keys disagree")
+        sign_key_block(block, index, attempt, keys, secret)
+        psbt = miner.generate_psbt(block, tmpl["signet_challenge"])
+        processed = json.loads(cli_stdin("walletprocesspsbt", psbt))
+        require(processed["complete"], "wallet could not sign the signet solution")
+        decoded = miner.decode_challenge_psbt(processed["psbt"])
+        block = miner.get_block_from_psbt(decoded)
+        solution = miner.get_solution_from_psbt(decoded)
+        from test_framework.signet_pq import add_signet_solution
+        add_signet_solution(block, solution)
+        if block.get_weight() > MAX_BLOCK_WEIGHT:
+            drop_template_tail(tmpl)
+            continue
+        # finish_block appends the solution as well as grinding. It is already
+        # present for the weight check, so pass None to append it exactly once.
+        block = miner.finish_block(block, None, GRIND)
+        blockhex = block.serialize().hex()
+        result = cli_stdin("submitblock", blockhex, wallet=False)
+        if land and result in ("bad-signet-pqblk", "bad-signet-slhblk", "bad-signet-keyland"):
+            remember_refused_landing(pending["record_sha256"].lower())
+            alert(f"node refused landing: {result}; next process will let it lapse")
+        if not result:
+            for path, _ in queued:
+                os.unlink(path)
+        return blockhex, (block.hash_hex if not result else None), (result or None)
+
+
 def mine_block(extra_raw_txs=()):
+    """One producer, a fresh template and fresh node state on every attempt."""
+    with producer_lock():
+        try:
+            tmpl = cli_json("getblocktemplate", '{"rules":["signet","segwit"]}', wallet=False)
+            info = block_key_info()
+            if info is not None:
+                if tmpl["height"] < info["height"]:
+                    txid, vout = info["initial_anchor"].split(":")
+                    coin = cli("gettxout", txid, vout, "false", wallet=False)
+                    if not coin or coin == "null":
+                        alert("initial key anchor A0 is missing before H5")
+                else:
+                    require(info["anchor"]["state"] == "unspent", "current key anchor is not unspent")
+                if tmpl["height"] >= info["height"] - 1920 and info["next_block"] is not None:
+                    return mine_key_block(tmpl, info, extra_raw_txs)
+                require(tmpl["height"] < info["height"], "current key anchor is missing")
+            return legacy_mine_block(tmpl, extra_raw_txs)
+        except (RuntimeError, subprocess.SubprocessError, OSError) as e:
+            alert(str(e))
+            raise
+
+
+def legacy_mine_block(tmpl, extra_raw_txs=()):
     """Assemble, sign and submit one signet block.
 
     extra_raw_txs are appended to the template's transaction list verbatim;
@@ -340,7 +679,6 @@ def mine_block(extra_raw_txs=()):
     mempool refused can still be put into a block.
     Returns (block_hex, blockhash_or_None, submitblock_result).
     """
-    tmpl = cli_json("getblocktemplate", '{"rules":["signet","segwit"]}', wallet=False)
     check_block_keys(tmpl)
     for raw in extra_raw_txs:
         tmpl["transactions"].append({"data": raw})
