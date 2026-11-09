@@ -15,5 +15,5 @@ ea2f81e830c51dc907234374a9d346f8e6f11e6316c1bbab33cdbe9fe5121500 *0136-test-add-
 ca3a79f481e642232f5e91d41e80ee75e80354dc9e1cc971c8cdcb2390f62fc8 *0140-rpc-getblockkeyinfo-reports-migration.since-last_cha.patch
 3a1e820fb95c41c8b93f48498f6e4cd40ce7a50a3471534eb025fa8bee6a80b6 *0141-test-cover-the-mempool-checks-the-stored-certificati.patch
 7ea85f80019a30609f7f0ee4e569fe44c2cdbbb8d631a74b7fd5c870a515cfe6 *0142-fuzz-add-signet_blockkeys.patch
-78563ddd3252a7debeb8371020083e35d5bef7571e780a6a0914b0b16b8e67f1 *0143-validation-after-rebuilding-a-chain-state-for-the-bl.patch
-a53aa7c1556ccf780ec5c89faf9523185624acf544062d640d7b99f799f0be2d *0144-test-block-keys-across-migrations-reorganizations-ne.patch
+8de5643cd7817a684cefb313964dec9b4f616b1cd3dc482435d5976e3f37f55a *0143-validation-after-rebuilding-a-chain-state-for-the-bl.patch
+af94abe33586dee0bb6a0ee64e2cc2783bce28a74857b03c5ec2f06af544586c *0144-test-block-keys-across-migrations-reorganizations-ne.patch
