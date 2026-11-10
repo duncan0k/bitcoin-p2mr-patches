@@ -3,6 +3,9 @@
 # Publication helpers shared by the launcher, the build and the image scripts.
 # Sourced, never executed. No cluster or build is needed to exercise them.
 
+# Total lifetime of a staging helper, including five seconds for TERM cleanup.
+MINER_STAGE_TIMEOUT=600
+
 # Refuse aliases even when the last components do not exist yet.
 check_publish_paths() {
     local path resolved spelled component
@@ -457,11 +460,11 @@ stage_miner_files() {
 
 stage_miner_files_locked() (
     local src="$1" bin="$2" target="$3" root="$4" mode="$5" expected="$6" archive_size="${7:-}"
-    local ctx="" transaction="" committed=0 installing=0 b file left right
+    local ctx="" transaction="" committed=0 installing=0 b file left right stale now modified
     cleanup_miner_context() {
         local status=$? remove_transaction=1
         trap - EXIT
-        trap '' HUP INT TERM
+        trap '' HUP INT TERM PIPE
         if [ -n "$transaction" ]; then
             if [ "$committed" = 0 ]; then
                 # The absence of context means its rename finished, even if
@@ -485,6 +488,7 @@ stage_miner_files_locked() (
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    trap 'exit 141' PIPE
     validate_publish_root "$root" "$src" "$bin" "$bin/PROVENANCE.txt" "$target" || return 1
     target="$(realpath -ms -- "$target")" || return 1
     [ ! -e "$target" ] || [ -d "$target" ] || { echo "miner context is not a directory: $target" >&2; return 1; }
@@ -493,6 +497,24 @@ stage_miner_files_locked() (
         case "$file/" in
             "$target/"*) echo "miner context would replace its own input: $file" >&2; return 1 ;;
         esac
+    done
+    # Only the lock holder may remove an earlier helper's expired transaction.
+    # Preserve its previous context if interruption left no complete target.
+    now="$(date +%s)" || return 1
+    shopt -s nullglob
+    for stale in "$root/imgctx"/.miner-stage.*; do
+        check_publish_paths "$stale" "$stale/previous" || return 1
+        [ -d "$stale" ] || continue
+        modified="$(stat -c %Y -- "$stale")" || return 1
+        if [ "$((now - modified))" -gt "$MINER_STAGE_TIMEOUT" ]; then
+            if [ -d "$stale/previous" ]; then
+                if ! verify_published_files "$target" "$target/PROVENANCE.txt" context/; then
+                    rm -rf -- "$target" || return 1
+                    mv -T -- "$stale/previous" "$target" || return 1
+                fi
+            fi
+            rm -rf -- "$stale" || return 1
+        fi
     done
     [ -f "$bin/PROVENANCE.txt" ] || { echo "no PROVENANCE.txt at $bin; publish again" >&2; return 1; }
     if [ "$mode" = published ]; then
@@ -599,6 +621,20 @@ validate_publish_root_on_volume() {
     in_shell bash -c "$(declare -f check_publish_paths validate_publish_root)
 WORK=\$1; shift
 validate_publish_root \"\$@\"" bash "${WORK:-/work}" "$@"
+}
+
+# The deadline belongs to the helper, independently of the exec connection.
+# TERM reaches its entire group before the bound, leaving five seconds for
+# rollback and temporary cleanup; KILL at the bound releases inherited locks.
+stage_miner_files_on_volume() {
+    local status=0
+    in_shell_stdin timeout --kill-after=5 "$((MINER_STAGE_TIMEOUT - 5))" bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock receive_archive provenance_sha256 verify_file_hash verify_published_files write_file_hashes stage_miner_files stage_miner_files_locked finalize_miner_context)
+WORK=\$1; MINER_STAGE_TIMEOUT=\$2; shift 2
+stage_miner_files \"\$@\"" bash "${WORK:-/work}" "$MINER_STAGE_TIMEOUT" "$@" || status=$?
+    case "$status" in
+        124|137) echo "miner staging exceeded its $MINER_STAGE_TIMEOUT-second helper deadline" >&2 ;;
+    esac
+    return "$status"
 }
 
 # Own the exchange in a separate process group. wait is interruptible even
@@ -708,9 +744,7 @@ exchange_miner_files() (
         exec {input_anchor}>&-
         exec {output_anchor}>&-
         printf 'connected\n' || exit 1
-        in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock receive_archive provenance_sha256 verify_file_hash verify_published_files write_file_hashes stage_miner_files stage_miner_files_locked finalize_miner_context)
-WORK=\$1; shift
-stage_miner_files \"\$@\"" bash "${WORK:-/work}" "$src" "$bin" "$ctx" "$root" "$mode" "$expected" "$archive_size"
+        stage_miner_files_on_volume "$src" "$bin" "$ctx" "$root" "$mode" "$expected" "$archive_size"
     ) < "$exchange/input" > "$exchange/output" &
     transfer=$!
     IFS= read -r -t 60 size <&"$output" && [ "$size" = connected ] || {

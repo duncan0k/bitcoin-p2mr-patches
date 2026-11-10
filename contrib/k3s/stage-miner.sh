@@ -33,6 +33,12 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+upload=""
+trap '[ -z "$upload" ] || rm -rf -- "$upload"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 require_host_work || die "invalid WORK"
 PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
 printf 'publish root: %s\n' "$PUBLISH_ROOT"
@@ -224,7 +230,7 @@ scan_file_rules() {
 # too -- the second being the case the old code let through.
 self_test_scanner() {
     local dir failed=0 hex64 hex96 wif
-    dir="$(mktemp -d)" || { printf 'error: no scratch directory\n' >&2; return 1; }
+    dir="$(mktemp -d "$upload/scanner.XXXXXX")" || { printf 'error: no scratch directory\n' >&2; return 1; }
     hex64="$(printf 'a%.0s' $(seq 64))"
     hex96="$(printf '0f%.0s' $(seq 48))"
     wif="c$(printf 'Q%.0s' $(seq 51))"
@@ -426,19 +432,17 @@ self_test_scanner() {
     return "$failed"
 }
 
+upload="$(mktemp -d)"
 if [ "${1:-}" = "--self-test" ]; then
     SELF_TEST_SIGNER="${2:-}"
     log "key material scanner and signer check"
-    without_xtrace self_test_scanner || die "the key material scanner does not behave as documented"
+    run_host_command without_xtrace self_test_scanner || die "the key material scanner does not behave as documented"
     log "self-test passed"
     exit 0
 fi
 
 # Scan and upload the same local snapshot of the producer inputs.
-upload="$(mktemp -d)"
-trap 'rm -rf -- "$upload"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+prepare_miner_upload() {
 mkdir -p "$upload/demo"
 cp "$PRODUCER_DIR/ark0.py" "$PRODUCER_DIR/miner_loop.sh" "$upload/demo/"
 cp "$HERE/Dockerfile.miner" "$HERE/miner-entrypoint.sh" "$HERE/check-signer.sh" "$upload/"
@@ -463,7 +467,10 @@ done
 [ "$secret_hit" = "0" ] \
     || die "the producer scripts look like they carry key material; not copying them into an image"
 
-ensure_workspace
+}
+
+run_host_command prepare_miner_upload
+run_host_command ensure_workspace
 
 log "staging the published files and producer scripts"
 # One helper holds the exclusive root lock while it checks and copies inputs,

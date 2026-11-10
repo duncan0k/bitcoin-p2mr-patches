@@ -292,6 +292,15 @@ waits in a FIFO open. The transport handshake has a 60-second bound. Handled
 HUP, INT and TERM terminate the exchange's process group, allow up to five
 seconds for cleanup, force termination if necessary, and reap the worker.
 Cleanup closes descriptors and removes temporary files; it never opens a FIFO.
+Host snapshot preparation and cluster waits also run as background children
+with an interruptible parent wait and the same bounded local cancellation.
+The helper has its own 600-second total deadline: TERM at 595 seconds permits
+five seconds of trapped rollback and temporary cleanup before forced exit.
+This deadline covers lock acquisition, copying, input, verification and commit,
+independently of the host connection. Under the root's exclusive lock, the
+next staging removes earlier staging temporaries older than 600 seconds and
+leaves younger ones alone, restoring a saved previous context first if its
+target is absent or incomplete.
 
 Image builds copy their selected context to a private directory under their
 image-output directory, check every file against the copy's `PROVENANCE.txt`,

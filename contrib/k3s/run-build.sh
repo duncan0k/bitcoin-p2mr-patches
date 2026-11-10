@@ -24,6 +24,12 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+upload=""
+trap '[ -z "$upload" ] || rm -rf -- "$upload"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # The launcher always uses the mount from build.yaml. WORK is only a
 # build.sh setting for direct in-pod use, not a launcher parameter.
 require_host_work || die "invalid WORK"
@@ -50,6 +56,7 @@ MEMORY="${MEMORY:-48Gi}"
 WAIT="${WAIT:-1}"
 JOB="p2mr-build-$RUN_ID"
 
+run_build() {
 BUILDER_REF="$(builder_image_ref)" \
     || die "could not resolve the builder image reference"
 [ -n "$BUILDER_REF" ] || die "the builder image reference resolved to nothing"
@@ -90,8 +97,6 @@ log "builder image $BUILDER_REF"
 # must reject another launcher's files, even when its build.sh predates these
 # checks. Snapshot before hashing and uploading, so both refer to the same
 # bytes even if the checkout changes. The pod check is inline in build.yaml.
-upload="$(mktemp -d)"
-trap 'rm -rf -- "$upload"' EXIT
 cp "$HERE/build.sh" "$HERE/build-support.sh" "$upload/"
 BUILD_SH_SHA256="$(sha256sum < "$upload/build.sh" | cut -d' ' -f1)"
 BUILD_SUPPORT_SHA256="$(sha256sum < "$upload/build-support.sh" | cut -d' ' -f1)"
@@ -100,8 +105,6 @@ $KUBECTL -n "$NS" create configmap p2mr-build-scripts \
     --from-file=build.sh="$upload/build.sh" \
     --from-file=build-support.sh="$upload/build-support.sh" \
     --dry-run=client -o yaml | $KUBECTL apply -f - > /dev/null
-rm -rf -- "$upload"
-trap - EXIT
 
 log "starting $JOB (patch sets: $PATCH_SETS)"
 sed -e "s|__RUN_ID__|$RUN_ID|g" \
@@ -162,3 +165,9 @@ else
     log "$JOB failed; the full logs are on the volume under $WORK/logs/$RUN_ID"
 fi
 exit "$rc"
+}
+
+# The parent owns the snapshot and waits interruptibly through preparation,
+# every cluster request and the Job's polling interval.
+upload="$(mktemp -d)"
+run_host_command run_build

@@ -26,10 +26,21 @@ refuses() {
     "$@" > "$scratch/refusal.log" 2>&1 || rc=$?
     [ "$rc" != 0 ] || fail "accepted: $*"
 }
+# A zombie still answers `kill -0`. Where PID 1 does not reap, as in a test pod
+# whose PID 1 is `sleep infinity`, a killed orphan stays a zombie, so a check for
+# a leftover process reads the process state as well as probing the PID.
+process_running() {
+    local state
+    kill -0 "$1" 2> /dev/null || return 1
+    [ -d /proc/self ] || return 0
+    state="$(command awk '$1 == "State:" { print $2; exit }' "/proc/$1/status" 2> /dev/null)" || state=""
+    [ -n "$state" ] && [ "$state" != Z ]
+}
 # Replace transport only: the commands sent to the helper pod run unchanged.
 in_shell() { "$@"; }
 in_shell_stdin() { "$@"; }
 command -v flock > /dev/null || fail "flock from util-linux is required"
+command -v timeout > /dev/null || fail "timeout from coreutils is required"
 
 WORK=/work
 for root in /work /work/pub/a /work/pub/0 /work/pub/m5pre-1 /work/pub/src /work/pub/m3-src; do
@@ -779,6 +790,118 @@ tar -C "$producer" -cf "$payload" --mtime=@0 --owner=0 --group=0 --numeric-owner
     Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh
 payload_hash="$(sha256sum < "$payload")"
 payload_hash="${payload_hash%% *}"
+# Old transactions are collected only under the exclusive root lock. A recent
+# directory belongs to a helper still within its lifetime and is left alone.
+(
+    stale_old="$root/imgctx/.miner-stage.old"
+    stale_young="$root/imgctx/.miner-stage.young"
+    mkdir -p "$stale_old" "$stale_young"
+    printf 'old temporary\n' > "$stale_old/sentinel"
+    printf 'young temporary\n' > "$stale_young/sentinel"
+    touch -d "@$(( $(date +%s) - MINER_STAGE_TIMEOUT - 1 ))" "$stale_old"
+    rm() {
+        if [ "${@: -1}" = "$stale_old" ]; then
+            command flock -n -x "$root/.publish.lock" true && fail "stale cleanup ran outside the lock"
+            printf 'locked\n' > "$scratch/stale-cleanup-locked"
+        fi
+        command rm "$@"
+    }
+    stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+    [ ! -e "$stale_old" ] && [ -f "$scratch/stale-cleanup-locked" ] || fail "expired transaction survived"
+    [ -f "$stale_young/sentinel" ] || fail "a younger transaction was removed"
+    command rm -rf -- "$stale_young"
+)
+assert_no_miner_transaction
+ok "staging removes an expired temporary under its lock and preserves a younger one"
+
+# If the old target was moved aside before an unhandled stop, stale cleanup
+# must restore it before removing the expired transaction.
+(
+    for recovery in absent incomplete; do
+        stale_old="$root/imgctx/.miner-stage.recovery"
+        mkdir -p "$stale_old"
+        recovery_before="$(tree_state "$ctx")"
+        mv -T -- "$ctx" "$stale_old/previous"
+        if [ "$recovery" = incomplete ]; then
+            mkdir -p "$ctx"
+            printf 'partial rollback\n' > "$ctx/sentinel"
+        fi
+        touch -d "@$(( $(date +%s) - MINER_STAGE_TIMEOUT - 1 ))" "$stale_old"
+        refuses stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published invalid < /dev/null
+        [ ! -e "$stale_old" ] || fail "recovered transaction survived"
+        [ "$recovery_before" = "$(tree_state "$ctx")" ] || fail "stale cleanup discarded the previous context"
+    done
+)
+assert_no_miner_transaction
+ok "stale cleanup restores an interrupted installation before removing its temporary"
+
+# Exercise the actual helper entry without a host collector. The timeout owns
+# a separate process group, as it does in a container, and stdin stays open
+# without supplying the archive. No host cancellation releases this lock.
+(
+    MINER_STAGE_TIMEOUT=7
+    deadline_before="$(tree_state "$ctx")"
+    mkfifo "$scratch/deadline-input" "$scratch/deadline-output" "$scratch/deadline-done"
+    exec {deadline_input}<> "$scratch/deadline-input"
+    exec {deadline_output}<> "$scratch/deadline-output"
+    exec {deadline_done}<> "$scratch/deadline-done"
+    in_shell_stdin() {
+        "$@" <&0 &
+        remote=$!
+        printf '%s\n' "$remote" > "$scratch/deadline-remote"
+        wait "$remote"
+    }
+    stage_miner_files_on_volume "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$payload_hash" \
+        <&"$deadline_input" >&"$deadline_output" 2> "$scratch/deadline.log" &
+    helper=$!
+    (
+        if ! IFS= read -r -t 9 reply <&"$deadline_done"; then
+            printf 'timeout\n' > "$scratch/deadline-timeout"
+            if [ -f "$scratch/deadline-remote" ]; then
+                remote="$(cat "$scratch/deadline-remote")"
+                kill -KILL -- "-$remote" 2>/dev/null || : # Stop a broken helper fixture too.
+                kill -KILL "$remote" 2>/dev/null || :
+            fi
+            kill -KILL "$helper" 2>/dev/null || :
+        fi
+    ) &
+    watchdog=$!
+    IFS= read -r -t 5 size <&"$deadline_output" || fail "deadline helper never copied the signer"
+    command flock -n -x "$root/.publish.lock" true && fail "deadline fixture never held the lock"
+    started=$SECONDS
+    rc=0
+    wait "$helper" || rc=$?
+    printf 'done\n' >&"$deadline_done"
+    wait "$watchdog" || fail "deadline watchdog failed"
+    [ ! -e "$scratch/deadline-timeout" ] && [ $((SECONDS - started)) -lt 7 ] || fail "helper exceeded its total bound"
+    [ "$rc" = 124 ] || fail "helper deadline lost its timeout status: $rc"
+    grep -Fq 'helper deadline' "$scratch/deadline.log" || fail "helper deadline was not reported"
+    [ "$deadline_before" = "$(tree_state "$ctx")" ] || fail "deadline replaced the previous context"
+    assert_no_miner_transaction
+    exec {deadline_input}>&-
+    exec {deadline_output}>&-
+    exec {deadline_done}>&-
+)
+ok "the helper deadline ends an isolated blocked receiver and leaves no temporary or lock"
+
+# A broken output connection must enter the helper's cleanup as well.
+(
+    pipe_before="$(tree_state "$ctx")"
+    cat() {
+        if [ "$#" = 1 ] && [ "$1" = "$transaction/context/bin/signet-slh-sign" ]; then
+            kill -PIPE "$BASHPID"
+            return 141
+        fi
+        command cat "$@"
+    }
+    rc=0
+    stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published || rc=$?
+    [ "$rc" = 141 ] || fail "broken helper output lost its signal status: $rc"
+    [ "$pipe_before" = "$(tree_state "$ctx")" ] || fail "broken helper output changed the context"
+)
+assert_no_miner_transaction
+ok "broken helper output cleans its private transaction and releases the lock"
+
 (
     check_streamed() { "$@" > /dev/null; }
     # The helper commits, but the exec connection loses its completion receipt.
@@ -1030,7 +1153,7 @@ for signal_phase in before during after; do
         [ -z "$(find "$signal_tmp" -mindepth 1 -print -quit)" ] || fail "signal $signal_phase left local transfer files"
         if [ -f "$scratch/signal-transport-$signal_phase" ]; then
             transport_pid="$(command cat "$scratch/signal-transport-$signal_phase")"
-            if kill -0 "$transport_pid" 2>/dev/null; then fail "signal $signal_phase left the transport alive"; fi
+            if process_running "$transport_pid"; then fail "signal $signal_phase left the transport alive"; fi
         fi
         [ ! -e "$signal_upload" ] || fail "signal $signal_phase bypassed the caller upload cleanup"
         assert_no_miner_transaction
@@ -1040,6 +1163,113 @@ for signal_phase in before during after; do
     )
     ok "signal $signal_phase the transfer exits within the bound, reaps transport and leaves no temporary files or lock"
 done
+
+# Run both complete host entry points with fixture inputs. Their fake cluster
+# stops at readiness, before any remote execution or signer check.
+(
+    host_scripts="$scratch/host-scripts"
+    host_bin="$scratch/host-bin"
+    mkdir -p "$host_scripts/ark0/producer" "$host_bin"
+    cp "$HERE/stage-miner.sh" "$HERE/run-build.sh" "$HERE/common.sh" "$HERE/build-support.sh" "$host_scripts/"
+    cp "$producer/demo/ark0.py" "$producer/demo/miner_loop.sh" "$host_scripts/ark0/producer/"
+    cp "$producer/Dockerfile.miner" "$producer/miner-entrypoint.sh" "$producer/check-signer.sh" "$host_scripts/"
+    cat > "$host_bin/python3" <<'SCRIPT'
+#!/usr/bin/env bash
+exit 99
+SCRIPT
+    cat > "$host_bin/kubectl" <<'SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+for arg; do
+    if [ "$arg" = wait ]; then
+        printf '%s\n' "$BASHPID" > "$HOST_WAIT_PID"
+        printf '%s\n' "$PPID" > "$HOST_WORKER_PID"
+        printf 'ready\n' > "$HOST_READY"
+        exec sleep 300
+    fi
+done
+SCRIPT
+    chmod 755 "$host_bin/python3" "$host_bin/kubectl"
+    for script in stage-miner.sh run-build.sh; do
+        host_tmp="$scratch/host-wait-$script"
+        mkdir -p "$host_tmp"
+        mkfifo "$scratch/host-ready-$script" "$scratch/host-done-$script"
+        exec {host_ready}<> "$scratch/host-ready-$script"
+        exec {host_done}<> "$scratch/host-done-$script"
+        env -u CONTEXT_ROOT -u BUILT_BIN -u BUILT_TREE -u BASH_ENV \
+            WORK=/work PUBLISH_ROOT=/work/pub/m5pre REPO_ROOT="$scratch" \
+            PATH="$host_bin:$PATH" TMPDIR="$host_tmp" KUBECTL="$host_bin/kubectl" BUILDER_IMAGE_REF=fixture \
+            HOST_WAIT_PID="$scratch/host-wait-pid-$script" HOST_WORKER_PID="$scratch/host-worker-pid-$script" \
+            HOST_READY="$scratch/host-ready-$script" \
+            "$BASH" "$host_scripts/$script" > "$scratch/host-wait-$script.log" 2>&1 &
+        host=$!
+        IFS= read -r -t 10 event <&"$host_ready" || fail "$script did not reach kubectl wait"
+        (
+            if ! IFS= read -r -t 7 reply <&"$host_done"; then
+                printf 'timeout\n' > "$scratch/host-timeout-$script"
+                worker="$(cat "$scratch/host-worker-pid-$script")"
+                sleeper="$(cat "$scratch/host-wait-pid-$script")"
+                kill -KILL -- "-$worker" 2>/dev/null || : # Bound a broken host fixture.
+                kill -KILL "$sleeper" 2>/dev/null || :
+                kill -KILL "$host" 2>/dev/null || :
+            fi
+        ) &
+        watchdog=$!
+        started=$SECONDS
+        kill -TERM "$host"
+        rc=0
+        wait "$host" || rc=$?
+        printf 'done\n' >&"$host_done"
+        wait "$watchdog" || fail "$script readiness watchdog failed"
+        [ ! -e "$scratch/host-timeout-$script" ] && [ $((SECONDS - started)) -lt 7 ] \
+            || fail "$script deferred its signal during kubectl wait"
+        [ "$rc" = 143 ] || fail "$script lost its readiness cancellation status: $rc"
+        sleeper="$(cat "$scratch/host-wait-pid-$script")"
+        if process_running "$sleeper"; then fail "$script left its readiness child alive"; fi
+        [ -z "$(find "$host_tmp" -mindepth 1 -print -quit)" ] || fail "$script left an upload after readiness cancellation"
+        exec {host_ready}>&-
+        exec {host_done}>&-
+        ok "$script cancels a sleeping kubectl wait within the bound and removes its snapshot"
+    done
+
+    # DEBUG runs in the entry shell immediately before allocation, or at its
+    # next command after allocation. Assert the traps exist at both boundaries.
+    cat > "$scratch/host-allocation-env" <<'SCRIPT'
+host_allocation_signal() {
+    local command="$1"
+    [ "${HOST_ALLOCATION_SENT:-0}" = 0 ] || return 0
+    if [ "$HOST_ALLOCATION_PHASE" = before ]; then
+        [ "$command" = 'upload="$(mktemp -d)"' ] || return 0
+    else
+        [ -n "${upload:-}" ] && [ -d "$upload" ] || return 0
+    fi
+    [ -n "$(trap -p EXIT)" ] && [ -n "$(trap -p HUP)" ] \
+        && [ -n "$(trap -p INT)" ] && [ -n "$(trap -p TERM)" ] || exit 97
+    HOST_ALLOCATION_SENT=1
+    trap - DEBUG
+    printf 'armed\n' > "$HOST_ALLOCATION_MARKER"
+    kill -TERM "$BASHPID"
+}
+trap 'host_allocation_signal "$BASH_COMMAND"' DEBUG
+SCRIPT
+    for script in stage-miner.sh run-build.sh; do
+        for phase in before after; do
+            host_tmp="$scratch/host-allocation-$script-$phase"
+            mkdir -p "$host_tmp"
+            rc=0
+            timeout --kill-after=5 7 env -u CONTEXT_ROOT -u BUILT_BIN -u BUILT_TREE \
+                WORK=/work PUBLISH_ROOT=/work/pub/m5pre REPO_ROOT="$scratch" \
+                PATH="$host_bin:$PATH" TMPDIR="$host_tmp" KUBECTL="$host_bin/kubectl" BUILDER_IMAGE_REF=fixture \
+                BASH_ENV="$scratch/host-allocation-env" HOST_ALLOCATION_PHASE="$phase" \
+                HOST_ALLOCATION_MARKER="$scratch/host-allocation-marker-$script-$phase" \
+                "$BASH" "$host_scripts/$script" > "$scratch/host-allocation-$script-$phase.log" 2>&1 || rc=$?
+            [ "$rc" = 143 ] && [ -f "$scratch/host-allocation-marker-$script-$phase" ] \
+                || fail "$script did not arm cleanup $phase temporary allocation (exit $rc)"
+            [ -z "$(find "$host_tmp" -mindepth 1 -print -quit)" ] || fail "$script left a temporary on an immediate signal"
+        done
+        ok "$script handles a signal before and immediately after temporary allocation without leftovers"
+    done
+)
 
 printf 'context sentinel\n' > "$ctx/sentinel"
 printf 'changed published framework\n' >> "$root/out/miner/test/functional/test_framework/__init__.py"
