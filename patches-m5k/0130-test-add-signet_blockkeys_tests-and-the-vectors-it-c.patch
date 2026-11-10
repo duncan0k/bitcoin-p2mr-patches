@@ -1,7 +1,7 @@
 From 56f88f2aec02c6c46f99de512a56b980060eaba4 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 09:04:21 -0700
-Subject: [PATCH 130/162] test: add signet_blockkeys_tests and the vectors it
+Subject: [PATCH 130/163] test: add signet_blockkeys_tests and the vectors it
  checks
 
 signet_blockkeys_tests checks the formats and rules of the block keys of a

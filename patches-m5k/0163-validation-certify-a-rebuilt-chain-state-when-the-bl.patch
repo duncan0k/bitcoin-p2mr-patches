@@ -1,0 +1,128 @@
+From dd5dd3cf8b7306250d9746779d8430e5f2103e5e Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 18:57:15 -0700
+Subject: [PATCH 163/163] validation: certify a rebuilt chain state when the
+ block import ends
+
+The last ActivateBestChains of ImportBlocks runs while blocks are still being
+imported, which keeps the node in initial block download, so its flush was
+periodic; the initial block download status was updated after the import, and
+nothing flushed then. A chain state rebuilt from the blocks on disk, with no
+peer and no new block, stayed uncertified, and a shutdown rebuilt it again at
+the next start. After updating the status, init now flushes in full every chain
+state that can be certified. The shutdown flush still certifies nothing.
+---
+ doc/signet-blockkeys.md                            |  6 ++++--
+ src/init.cpp                                       |  8 +++++++-
+ src/validation.cpp                                 |  8 ++++++++
+ src/validation.h                                   |  6 ++++++
+ .../functional/feature_signet_blockkeys_storage.py | 14 ++++++++++++--
+ 5 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+index fbff4dd..acb3f10 100644
+--- a/doc/signet-blockkeys.md
++++ b/doc/signet-blockkeys.md
+@@ -542,8 +542,10 @@ A fresh chain state with recovery heads is rebuilt too.
+   block download and not shutting down, is certified by its next full flush, which writes
+   `M5K_VALIDATED` with the height of the active chain in its last batch. Until then,
+   `ActivateBestChain` flushes such a chain state in full whenever it has connected blocks, instead
+-  of waiting for the periodic flush, so that a node stopped soon after a rebuild or an initial
+-  block download does not rebuild again; the flush at shutdown certifies nothing.
++  of waiting for the periodic flush. After block import ends and initial block download status is
++  updated, every eligible chain state is also flushed in full, even with no peers or new blocks,
++  so that a node stopped soon after a rebuild or an initial block download does not rebuild again;
++  the flush at shutdown certifies nothing.
+   `getblockkeyinfo` reports that height as `migration.since`. A chain state loaded from an
+   assumeutxo snapshot is certified when it is loaded; the chain state that validates the snapshot
+   in the background is certified when it completes, if it was built from the genesis block.
+diff --git a/src/init.cpp b/src/init.cpp
+index a9c3887..6479b8b 100644
+--- a/src/init.cpp
++++ b/src/init.cpp
+@@ -2055,7 +2055,13 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
+         ScheduleBatchPriority();
+         // Import blocks and ActivateBestChain()
+         ImportBlocks(chainman, vImportFiles);
+-        WITH_LOCK(::cs_main, chainman.UpdateIBDStatus());
++        {
++            LOCK(::cs_main);
++            chainman.UpdateIBDStatus();
++            for (const auto& chainstate : chainman.m_chainstates) {
++                chainstate->MaybeCertifySignetKeys();
++            }
++        }
+         if (args.GetBoolArg("-stopafterblockimport", DEFAULT_STOPAFTERBLOCKIMPORT)) {
+             LogInfo("Stopping after block import");
+             if (!(Assert(node.shutdown_request))()) {
+diff --git a/src/validation.cpp b/src/validation.cpp
+index 59744df..c7b80b2 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -3274,6 +3274,14 @@ bool Chainstate::SignetKeysCertifiable()
+            !m_chainman.IsInitialBlockDownload() && !m_chainman.m_interrupt && !CoinsDB().SignetKeysValidated();
+ }
+ 
++void Chainstate::MaybeCertifySignetKeys()
++{
++    AssertLockHeld(::cs_main);
++    if (SignetKeysCertifiable()) {
++        ForceFlushStateToDisk(/*wipe_cache=*/false);
++    }
++}
++
+ bool Chainstate::FlushStateToDisk(
+     BlockValidationState &state,
+     FlushStateMode mode,
+diff --git a/src/validation.h b/src/validation.h
+index 4383155..ae051c2 100644
+--- a/src/validation.h
++++ b/src/validation.h
+@@ -604,6 +604,12 @@ public:
+      * it is not certified yet.
+      */
+     bool SignetKeysCertifiable() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
++    /**
++     * If SignetKeysCertifiable(), force a full flush (FORCE_SYNC) to certify this chain state.
++     * Call after updating initial block download status when block import has ended, even if no
++     * new block arrives. Flush failures are reported by ForceFlushStateToDisk().
++     */
++    void MaybeCertifySignetKeys() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+     std::optional<SignetKeyAnchorState> SignetKeyStateAtTip(COutPoint& anchor) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+     std::string DescribeSignetKeyState() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+ 
+diff --git a/test/functional/feature_signet_blockkeys_storage.py b/test/functional/feature_signet_blockkeys_storage.py
+index f66077d..84e74f2 100644
+--- a/test/functional/feature_signet_blockkeys_storage.py
++++ b/test/functional/feature_signet_blockkeys_storage.py
+@@ -142,7 +142,8 @@ class SignetBlockKeysStorageTest(SignetBlockKeysTest):
+         self.log.info("Missing-anchor fields and the exact certification height are reported")
+         index = 3
+         node = self.nodes[index]
+-        ibd_args = self.rules + ["-minimumchainwork=" + "ff" * 32]
++        offline_args = self.rules + ["-connect=0"]
++        ibd_args = offline_args + ["-minimumchainwork=" + "ff" * 32]
+         self.restart_node(index, extra_args=ibd_args.copy())
+         info = node.getblockkeyinfo(True)
+         assert_equal(info["tip_height"], 0)
+@@ -160,7 +161,16 @@ class SignetBlockKeysStorageTest(SignetBlockKeysTest):
+         height, tip = node.getblockcount(), node.getbestblockhash()
+         # There are no peers and the source is idle: certification cannot race a new block.
+         with node.assert_debug_log(["rebuilding it from the blocks on disk", "now built under the M5-K rules"]):
+-            self.restart_node(index, extra_args=self.rules.copy())
++            self.restart_node(index, extra_args=offline_args.copy())
++            self.wait_until(lambda: node.getblockkeyinfo()["migration"]["validated"])
++        assert_equal(node.getconnectioncount(), 0)
++        assert_equal(node.getblockchaininfo()["initialblockdownload"], False)
++        assert_equal(node.getbestblockhash(), tip)
++        assert_equal(node.getblockkeyinfo()["migration"], {"validated": True, "since": height})
++        # Restart before accepting any new block; the certification must already be on disk.
++        with node.assert_debug_log([], unexpected_msgs=["rebuilding it from the blocks on disk"]):
++            self.restart_node(index, extra_args=offline_args.copy())
++        assert_equal(node.getconnectioncount(), 0)
+         assert_equal(node.getbestblockhash(), tip)
+         assert_equal(node.getblockkeyinfo()["migration"], {"validated": True, "since": height})
+         self.mine()
+-- 
+2.49.0.windows.1
+

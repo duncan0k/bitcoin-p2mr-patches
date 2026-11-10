@@ -1,7 +1,7 @@
 From a71858008565228d861a6038ccae1fe874677f76 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 13:44:11 -0700
-Subject: [PATCH 153/162] test: prune the legacy node of the block key
+Subject: [PATCH 153/163] test: prune the legacy node of the block key
  migration test on a cheaper chain
 
 Signet prunes only a chain above height 1000, and every block above the SLH-DSA block

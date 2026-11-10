@@ -1,7 +1,7 @@
 From cb2b72c8b636696e874a4e6736162d972d02f632 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 13:44:10 -0700
-Subject: [PATCH 151/162] test: flush before checking that a certified chain
+Subject: [PATCH 151/163] test: flush before checking that a certified chain
  state survives a restart
 
 A shutdown does not certify the chain state that the last start rebuilt; only a full flush

@@ -1,7 +1,7 @@
 From 1a53a4a1785a87b6499a703ca8b6a87a4b4e9e35 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 10:31:23 -0700
-Subject: [PATCH 142/162] fuzz: add signet_blockkeys
+Subject: [PATCH 142/163] fuzz: add signet_blockkeys
 
 The target parses arbitrary bytes as a key set, a record, a reference and PQN1, checks the form rule of PQN1, and checks that what the serializers write parses back to the same values.
 ---

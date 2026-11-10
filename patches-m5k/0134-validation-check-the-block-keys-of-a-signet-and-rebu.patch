@@ -1,7 +1,7 @@
 From b6a29af664eca1690bee51e3535c025765728a28 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 09:53:39 -0700
-Subject: [PATCH 134/162] validation: check the block keys of a signet, and
+Subject: [PATCH 134/163] validation: check the block keys of a signet, and
  rebuild a chain state not built under them
 
 From the height of the block key rules (doc/signet-blockkeys.md), a
