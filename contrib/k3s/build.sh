@@ -2,8 +2,8 @@
 #
 # In-pod driver for the P2MR build Job. Clones Bitcoin Core v31.1 onto the work
 # PVC, applies the patch series, builds it, and runs the unit and functional
-# tests. Everything it writes stays under $WORK, so a run can be inspected, and
-# the build tree reused, long after the Job is gone.
+# tests. Everything it writes stays under $WORK, so a run can be inspected
+# long after the Job is gone. A locked, fixed-path export supplies build inputs.
 #
 # It is mounted into the Job from the ConfigMap p2mr-build-scripts and is never
 # executed on a host. Every knob is an environment variable set by build.yaml.
@@ -12,14 +12,15 @@
 #
 #   $WORK/out/runs/$RUN_ID/bin   this run's binaries, written as soon as the
 #                                build finishes, whatever the tests then say
-#   $WORK/out/bin                the last set that passed every requested check
-#   $WORK/imgctx/node/bin        the same set, as the node image build context
+#   $PUBLISH_ROOT/out/bin        the last set that passed every requested check
+#   $PUBLISH_ROOT/imgctx/node/bin the same set, as the node image build context
 #
 # The last two are written only at the end of a run that passed, and each gets
 # a PROVENANCE.txt naming the patch sets, the hash of the applied commit list
 # and the check results. build-image.sh refuses a context without one.
 #
 #   WORK                   root of the work PVC mount                 (/work)
+#   PUBLISH_ROOT           root of the published binaries and contexts ($WORK)
 #   RUN_ID                 names the log and tmp directories          (timestamp)
 #   CORE_REPO/CORE_TAG     upstream to clone           (bitcoin/bitcoin, v31.1)
 #   CORE_COMMIT            short commit the tag must resolve to       (9be056a)
@@ -36,7 +37,7 @@
 #                          right after m5w
 #   FRESH_CLONE            1 = delete and re-clone the source tree first
 #   APPLY_PATCHES          1 = reset to the tag and git am the series
-#                          0 = build whatever is already in the tree
+#                          0 = build the recorded commit already in the tree
 #   BUILD_JOBS             parallelism of cmake --build
 #   USE_CCACHE             1 = add the ccache compiler launchers
 #   EXTRA_CMAKE_ARGS       appended to the configure step (e.g. fuzz binary)
@@ -54,8 +55,13 @@
 #                          tests; empty = those cases are skipped
 #
 set -euo pipefail
+# shellcheck source=build-support.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/build-support.sh"
 
 WORK="${WORK:-/work}"
+PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
+printf 'publish root: %s\n' "$PUBLISH_ROOT"
+validate_publish_root "$PUBLISH_ROOT" || exit 1
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%d-%H%M%S)}"
 CORE_REPO="${CORE_REPO:-https://github.com/bitcoin/bitcoin.git}"
 CORE_TAG="${CORE_TAG:-v31.1}"
@@ -75,30 +81,31 @@ FUNCTIONAL_EXTRA_ARGS="${FUNCTIONAL_EXTRA_ARGS:-}"
 M4S_BITCOIND="${M4S_BITCOIND:-}"
 M4TB_BITCOIND="${M4TB_BITCOIND:-}"
 
-# A late node that cannot start would only fail its test, after the whole build.
+acquire_build_lock || exit 1
+prepare_build_run "$RUN_ID" || exit 1
+
+SRC="$WORK/src"
+BUILD_SRC="$(realpath -ms -- "$WORK/build-src")"
+LOGDIR="$WORK/logs/$RUN_ID"
+SUMMARY="$LOGDIR/summary.txt"
+# Where this run's binaries live until they have earned publication.
+STAGE="$WORK/out/runs/$RUN_ID/bin"
+PUBLISHED="$PUBLISH_ROOT/out/bin"
+IMGCTX="$PUBLISH_ROOT/imgctx/node"
+mkdir -p "$LOGDIR" "$STAGE" "$WORK/test-cache"
+
+# Tests and their hash record use private copies, never mutable release paths.
 if [ -n "$M4S_BITCOIND" ]; then
-    [ "${M4S_BITCOIND#/}" != "$M4S_BITCOIND" ] && [ -f "$M4S_BITCOIND" ] && [ -x "$M4S_BITCOIND" ] \
-        || { echo "M4S_BITCOIND=$M4S_BITCOIND is not the absolute path of an executable file" >&2; exit 1; }
-    # On its own, so that set -e stops the run when the file cannot be read.
+    snapshot_compat_binary "$M4S_BITCOIND" "$WORK/out/runs/$RUN_ID/compat/m4s-bitcoind" || exit 1
+    M4S_BITCOIND="$WORK/out/runs/$RUN_ID/compat/m4s-bitcoind"
     M4S_SHA256="$(sha256sum < "$M4S_BITCOIND" | cut -d' ' -f1)"
 fi
 if [ -n "$M4TB_BITCOIND" ]; then
-    [ "${M4TB_BITCOIND#/}" != "$M4TB_BITCOIND" ] && [ -f "$M4TB_BITCOIND" ] && [ -x "$M4TB_BITCOIND" ] \
-        || { echo "M4TB_BITCOIND=$M4TB_BITCOIND is not the absolute path of an executable file" >&2; exit 1; }
+    snapshot_compat_binary "$M4TB_BITCOIND" "$WORK/out/runs/$RUN_ID/compat/m4tb-bitcoind" || exit 1
+    M4TB_BITCOIND="$WORK/out/runs/$RUN_ID/compat/m4tb-bitcoind"
     M4TB_SHA256="$(sha256sum < "$M4TB_BITCOIND" | cut -d' ' -f1)"
 fi
-
-SRC="$WORK/src"
-LOGDIR="$WORK/logs/$RUN_ID"
-SUMMARY="$LOGDIR/summary.txt"
-# Where this run's binaries live until they have earned publication. The two
-# shared directories below are written only at the very end, and only if every
-# check that was asked for passed.
-STAGE="$WORK/out/runs/$RUN_ID/bin"
-PUBLISHED="$WORK/out/bin"
-IMGCTX="$WORK/imgctx/node"
-PROVENANCE_NAME="PROVENANCE.txt"
-mkdir -p "$LOGDIR" "$STAGE" "$WORK/test-cache"
+export M4S_BITCOIND M4TB_BITCOIND
 
 # Phase bookkeeping: every phase appends one line to the summary, so the last
 # few lines of one file answer "what ran, how long, and did it pass".
@@ -244,6 +251,10 @@ else
     record patches skipped
 fi
 
+# Record the ready tree once, before series identification and compilation.
+# Every later identity and source snapshot uses this commit.
+BUILD_HEAD="$(git -C "$SRC" rev-parse HEAD)"
+
 # --- what this tree actually is ----------------------------------------------
 # A runtime image's tag is derived from the patch sets recorded in the
 # provenance, so those have to describe the source that was built rather than
@@ -270,7 +281,7 @@ fi
 # ignores their index lines.
 patch_ids_of_tree() {
     local c
-    for c in $(git -C "$SRC" log --format=%H --reverse "$CORE_TAG..HEAD" 2>/dev/null); do
+    for c in $(git -C "$SRC" log --format=%H --reverse "$CORE_TAG..$BUILD_HEAD" 2>/dev/null); do
         git -C "$SRC" show --binary "$c" | git -C "$SRC" patch-id --stable | cut -d' ' -f1
     done
 }
@@ -288,20 +299,9 @@ patch_ids_of_sets() {
     [ "$found" = "1" ]
 }
 
-# patch-id compares committed history, and cmake compiles the working tree.
-# Those are the same thing only while the working tree is clean. An uncommitted
-# edit to a tracked file, or a new untracked .cpp, changes what gets compiled
-# and changes nothing patch-id looks at, so a modified tree would pass
-# verification and receive the tag of the series it no longer is.
-#
-# With APPLY_PATCHES=1 the tree is reset to the tag and the series replayed, so
-# it is clean by construction. With APPLY_PATCHES=0 it is whatever the previous
-# run left behind plus anything done to it since, which is exactly the case
-# this check exists for.
-#
-# Untracked files are only disqualifying where they would become build inputs.
-# build/, the ccache directory and the functional tests' output are untracked
-# by design and say nothing about what the compiler saw.
+# Keep the existing cleanliness requirement for series classification. The
+# compiler uses a commit export, so later edits to this checkout are not inputs.
+# Untracked build outputs outside the input paths remain harmless.
 BUILD_INPUT_PATHS="src test cmake CMakeLists.txt depends"
 DIRTY_REASON=""
 CLEAN_QUERY_FAILED=0
@@ -392,8 +392,8 @@ else
     # Do not fall through to the patch-id comparison. It would succeed, and
     # succeeding is the bug.
     SERIES_NOTE="working tree is not clean: $DIRTY_REASON"
-    echo "the working tree has uncommitted changes, so what gets compiled is not" >&2
-    echo "what the commits describe; the series cannot be verified from history" >&2
+    echo "the working tree has uncommitted changes outside the committed export;" >&2
+    echo "the series cannot be verified from this checkout" >&2
     echo "re-run with FRESH_CLONE=1, or commit the changes and regenerate the patches" >&2
 fi
 
@@ -412,11 +412,16 @@ else
     record series UNVERIFIED "$SERIES_NOTE"
 fi
 
+say "exporting the recorded commit to $BUILD_SRC"
+export_build_source "$SRC" "$BUILD_HEAD" "$BUILD_SRC"
+cd "$BUILD_SRC"
+
 # --- configure and build -----------------------------------------------------
 # These flags are the ones apply.sh uses. USE_CCACHE only adds the two compiler
 # launchers; EXTRA_CMAKE_ARGS is empty unless a caller asks for more.
 CMAKE_ARGS=(
-    -B build
+    -S "$BUILD_SRC"
+    -B "$BUILD_SRC/build"
     -DCMAKE_BUILD_TYPE=Release
     -DBUILD_TESTS=ON
     -DENABLE_WALLET=ON
@@ -442,7 +447,7 @@ record configure ok "$(hms "$(secs_since "$t0")")"
 
 say "cmake build -j$BUILD_JOBS"
 t0=$(date +%s)
-cmake --build build -j"$BUILD_JOBS" 2>&1 | tee "$LOGDIR/build.log"
+cmake --build "$BUILD_SRC/build" -j"$BUILD_JOBS" 2>&1 | tee "$LOGDIR/build.log"
 record build ok "$(hms "$(secs_since "$t0")")"
 if [ "$USE_CCACHE" = "1" ]; then
     ccache --show-stats 2>&1 | tee "$LOGDIR/ccache.log" | head -20
@@ -454,8 +459,8 @@ say "staging binaries for this run only ($STAGE)"
 # It is published with the others for the producer image (stage-miner.sh) and
 # kept out of the node image's context below: no node runs it.
 for b in bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet signet-slh-sign; do
-    if [ -x "build/bin/$b" ]; then
-        install -m 0755 "build/bin/$b" "$STAGE/$b"
+    if [ -x "$BUILD_SRC/build/bin/$b" ]; then
+        install -m 0755 "$BUILD_SRC/build/bin/$b" "$STAGE/$b"
     fi
 done
 "$STAGE/bitcoind" -version | head -2 | tee "$LOGDIR/bitcoind-version.txt"
@@ -463,11 +468,11 @@ du -sh "$STAGE"
 
 # --- unit tests --------------------------------------------------------------
 if [ "$RUN_UNIT_TESTS" = "1" ]; then
-    say "unit tests: build/bin/test_bitcoin $UNIT_TEST_ARGS"
+    say "unit tests: $BUILD_SRC/build/bin/test_bitcoin $UNIT_TEST_ARGS"
     t0=$(date +%s)
     unit_rc=0
     # shellcheck disable=SC2086  # UNIT_TEST_ARGS is a flag list
-    ./build/bin/test_bitcoin $UNIT_TEST_ARGS > "$LOGDIR/test_bitcoin.log" 2>&1 || unit_rc=$?
+    "$BUILD_SRC/build/bin/test_bitcoin" $UNIT_TEST_ARGS > "$LOGDIR/test_bitcoin.log" 2>&1 || unit_rc=$?
     tail -20 "$LOGDIR/test_bitcoin.log"
     # Boost prints its own module summary at the top of a detailed report, and
     # that is the authoritative count. Callers who override UNIT_TEST_ARGS may
@@ -502,7 +507,7 @@ run_functional() {
     t0=$(date +%s)
     rc=0
     # shellcheck disable=SC2086  # FUNCTIONAL_EXTRA_ARGS is a flag list
-    ./build/test/functional/test_runner.py \
+    "$BUILD_SRC/build/test/functional/test_runner.py" \
         --jobs="$FUNCTIONAL_JOBS" \
         --cachedir="$WORK/test-cache" \
         --tmpdir="$tmpdir" \
@@ -556,19 +561,19 @@ fi
 # Built in $LOGDIR and copied out from there, so that hashing the staged
 # binaries never has to hash the half-written provenance file itself.
 write_provenance() {
-    local out="$LOGDIR/provenance.txt" head_full commit_list
-    head_full="$(git -C "$SRC" rev-parse HEAD)"
+    local out="$LOGDIR/provenance.txt" commit_list file
     # The ordered list of commits on top of the base tag, hashed. Two builds
     # sharing this value applied the same patches in the same order; a
     # reordered or edited series gives a different value even when the patch
     # count matches.
-    commit_list="$(git -C "$SRC" log --format=%H --reverse "$CORE_TAG..HEAD" 2>/dev/null \
+    commit_list="$(git -C "$SRC" log --format=%H --reverse "$CORE_TAG..$BUILD_HEAD" 2>/dev/null \
                    | sha256sum | cut -d' ' -f1 || true)"
     {
         echo "# Provenance of the binaries in this directory."
         echo "# Written by contrib/k3s/build.sh only after every requested check passed."
         echo "result              : pass"
         echo "run id              : $RUN_ID"
+        echo "publish root        : $PUBLISH_ROOT"
         echo "finished            : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
         echo "core repo           : $CORE_REPO"
         echo "core tag            : $CORE_TAG"
@@ -583,13 +588,19 @@ write_provenance() {
         echo "series note         : ${SERIES_NOTE:-clean tree, patch-ids match}"
         echo "commits over tag    : $TREE_COMMITS"
         echo "patches applied     : ${applied:-0}"
-        echo "head                : $head_full"
+        echo "head                : $BUILD_HEAD"
         echo "commit list sha256  : $commit_list"
         echo "binaries            :"
-        ( cd "$STAGE" && sha256sum -b -- * | sed 's/^/  /' )
+        (
+            cd "$STAGE" || exit 1
+            for file in *; do
+                [ "$file" != PROVENANCE.txt ] || continue
+                sha256sum -b -- "$file" || exit 1
+            done
+        ) | sed 's/^/  /' || return 1
         echo "checks              :"
         sed 's/^/  /' "$SUMMARY"
-    } > "$out"
+    } > "$out" || return 1
     printf '%s\n' "$out"
 }
 
@@ -597,20 +608,7 @@ if [ "$fn_rc" = "0" ]; then
     record TOTAL ok "$(hms "$(secs_since "$RUN_START")")"
     say "publishing $STAGE to $PUBLISHED and $IMGCTX/bin"
     prov="$(write_provenance)"
-    mkdir -p "$PUBLISHED" "$IMGCTX/bin"
-    # Replace the contents rather than merging, so a binary that this series no
-    # longer builds cannot linger and be picked up by an image build.
-    rm -f "$PUBLISHED"/* "$IMGCTX/bin"/*
-    cp -p "$STAGE"/* "$PUBLISHED/"
-    for b in bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet; do
-        if [ -f "$STAGE/$b" ]; then cp -p "$STAGE/$b" "$IMGCTX/bin/$b"; fi
-    done
-    # Beside the context's bin/ rather than inside it: Dockerfile.node copies
-    # bin/ wholesale, and the provenance describes the build rather than being
-    # part of the runtime.
-    install -m 0644 "$prov" "$STAGE/$PROVENANCE_NAME"
-    install -m 0644 "$prov" "$PUBLISHED/$PROVENANCE_NAME"
-    install -m 0644 "$prov" "$IMGCTX/$PROVENANCE_NAME"
+    publish_binaries "$PUBLISH_ROOT" "$STAGE" "$prov" "$WORK/imgctx/node/Dockerfile.node" "$SRC" "$BUILD_SRC"
     record published ok "$PUBLISHED, $IMGCTX/bin"
 else
     record TOTAL FAILED "$(hms "$(secs_since "$RUN_START")")"

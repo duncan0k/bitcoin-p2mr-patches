@@ -5,20 +5,19 @@
 # tarball onto the work volume and `ctr images import` reads it from the node
 # path of that volume.
 #
-#   KUBECTL="sudo k3s kubectl" ./build-image.sh builder
-#   KUBECTL="sudo k3s kubectl" ./build-image.sh node
-#   KUBECTL="sudo k3s kubectl" ./build-image.sh miner
+#   KUBECTL="sudo -n k3s kubectl" ./build-image.sh builder
+#   KUBECTL="sudo -n k3s kubectl" ./build-image.sh node
+#   KUBECTL="sudo -n k3s kubectl" ./build-image.sh miner
 #   ./build-image.sh --self-test
 #
 # The builder image is self-contained. The node image needs the binaries of a
 # successful build: build.sh stages them at /work/imgctx/node/bin, so run it
 # after a build Job has finished.
 #
-# CONTEXT_ROOT names another directory of the work volume to take the contexts
-# from, in place of imgctx; the kaniko tarball then goes to its img/ and the
-# build pod is kaniko-<root>-<target>, so that nothing the release images use is
-# touched. The M3 development images are staged that way, in m3-imgctx
-# (m3-dev/README.md).
+# PUBLISH_ROOT defaults to the fixed host mount /work and supplies imgctx/ and img/ below it.
+# CONTEXT_ROOT and BUILT_BIN are no longer inputs. Conflicting environment
+# values are refused; contexts and tarballs always belong to PUBLISH_ROOT.
+# The context copy holds the root's shared publish lock in the helper pod.
 #
 # --self-test checks the image reference normalisation in common.sh against its
 # table and exits. It reaches no cluster and changes nothing, so it needs
@@ -27,13 +26,11 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+require_host_work || die "invalid WORK"
+PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
+printf 'publish root: %s\n' "$PUBLISH_ROOT"
 TARGET="${1:-}"
-CONTEXT_ROOT="${CONTEXT_ROOT:-imgctx}"
-case "$CONTEXT_ROOT" in
-    imgctx) POD_PREFIX="kaniko"; IMG_SUBPATH="img" ;;
-    img|-*|*[!a-z0-9-]*) die "CONTEXT_ROOT must be one directory name of lower-case letters, digits and dashes, not img" ;;
-    *) POD_PREFIX="kaniko-$CONTEXT_ROOT"; IMG_SUBPATH="$CONTEXT_ROOT/img" ;;
-esac
+resolve_publish_context || die "invalid publish context"
 
 # BASE_IMAGE is the name and series; the immutable suffix is added below, once
 # the provenance that names the source has been read.
@@ -46,18 +43,15 @@ case "$TARGET" in
         ;;
     builder)
         BASE_IMAGE="$BUILDER_IMAGE"
-        CONTEXT_SUBPATH="$CONTEXT_ROOT/builder"
         DOCKERFILE="Dockerfile.builder"
         ;;
     node)
         # Filled in below from the provenance of the build being packaged.
         BASE_IMAGE=""
-        CONTEXT_SUBPATH="$CONTEXT_ROOT/node"
         DOCKERFILE="Dockerfile.node"
         ;;
     miner)
         BASE_IMAGE="$MINER_IMAGE"
-        CONTEXT_SUBPATH="$CONTEXT_ROOT/miner"
         DOCKERFILE="Dockerfile.miner"
         ;;
     *)
@@ -68,7 +62,18 @@ esac
 POD="$POD_PREFIX-$TARGET"
 TAR_NAME="p2mr-$TARGET.tar"
 
+run_image_build() {
 ensure_workspace
+
+stop_image_build() {
+    $KUBECTL -n "$NS" delete pod "$POD" --ignore-not-found --wait=true > /dev/null
+}
+
+# All provenance reads, identity choices and kaniko inputs below use this copy.
+# with_image_context owns it until this function and its cleanup have returned.
+build_image_from_context() (
+IMAGE_CONTEXT="$1"
+CONTEXT_SUBPATH="${IMAGE_CONTEXT#/work/}"
 
 # Both runtime images are made out of binaries, and a binary on its own says
 # nothing about whether it passed anything. build.sh publishes a context only
@@ -93,7 +98,7 @@ require_provenance() {
 # trailing whitespace removed. The labels are padded to a column, so a long one
 # can end up flush against its colon with no space at all; ' *:' matches both.
 provenance_field() {
-    in_shell sh -c "grep '^$2 *:' '$1/PROVENANCE.txt' | head -1 | sed 's/^[^:]*: *//; s/[[:space:]]*\$//'"
+    in_shell sh -c 'grep "^$2 *:" "$1/PROVENANCE.txt" | head -1 | sed "s/^[^:]*: *//; s/[[:space:]]*$//"' sh "$1" "$2"
 }
 
 # What a set of binaries has to prove before it may become a runtime image.
@@ -149,13 +154,13 @@ require_verified_provenance() {
 }
 
 if [ "$TARGET" = "node" ]; then
-    in_shell test -x "/work/$CONTEXT_ROOT/node/bin/bitcoind" \
-        || die "/work/$CONTEXT_ROOT/node/bin/bitcoind is missing; run a build Job first"
-    require_verified_provenance "/work/$CONTEXT_ROOT/node"
+    in_shell test -x "$IMAGE_CONTEXT/bin/bitcoind" \
+        || die "$IMAGE_CONTEXT/bin/bitcoind is missing; run a build Job first"
+    require_verified_provenance "$IMAGE_CONTEXT"
     # The tag follows the build. Node A and node B run deliberately different
     # series, so the name has to come from what was compiled and tested rather
     # than from whoever is typing.
-    PATCH_SETS_BUILT="$(provenance_field "/work/$CONTEXT_ROOT/node" 'patch sets verified')"
+    PATCH_SETS_BUILT="$(provenance_field "$IMAGE_CONTEXT" 'patch sets verified')"
     if [ -n "${NODE_IMAGE:-}" ]; then
         BASE_IMAGE="$NODE_IMAGE"
         log "NODE_IMAGE is set: naming this $BASE_IMAGE rather than the tag for" \
@@ -167,12 +172,12 @@ if [ "$TARGET" = "node" ]; then
     fi
 fi
 if [ "$TARGET" = "miner" ]; then
-    in_shell test -f "/work/$CONTEXT_ROOT/miner/demo/ark0.py" \
-        || die "/work/$CONTEXT_ROOT/miner is not staged; run ./stage-miner.sh first"
+    in_shell test -f "$IMAGE_CONTEXT/demo/ark0.py" \
+        || die "$IMAGE_CONTEXT is not staged; run ./stage-miner.sh first"
     # stage-miner.sh copies the provenance across from the published binaries it
     # took the CLI and the utility from, so the producer image is traceable to
     # the same build as a node image, and is held to the same three conditions.
-    require_verified_provenance "/work/$CONTEXT_ROOT/miner"
+    require_verified_provenance "$IMAGE_CONTEXT"
 fi
 
 # An image this script imports is never replaced. Every build produces its own
@@ -295,6 +300,7 @@ case "$IMPORT_REF" in
 esac
 IMPORTED_REF="$(canonical_image_ref "$IMPORT_REF")"
 IMPORT_ARMED=0
+POD_STARTED=0
 
 # Armed immediately before `ctr images import` rather than after it returns.
 # containerd can create the reference and the client still fail, or be
@@ -309,6 +315,12 @@ IMPORT_ARMED=0
 # this exists to cover stays quiet.
 remove_import_ref() {
     local status=$? out rc=0
+    if [ "$POD_STARTED" = "1" ]; then
+        if ! $KUBECTL -n "$NS" delete pod "$POD" --ignore-not-found --wait=true > /dev/null; then
+            printf 'error: could not stop %s before removing its private context\n' "$POD" >&2
+            status=1
+        fi
+    fi
     [ "$IMPORT_ARMED" = "1" ] || return "$status"
     IMPORT_ARMED=0
     out="$($CTR images rm "$IMPORTED_REF" 2>&1)" || rc=$?
@@ -322,20 +334,19 @@ trap remove_import_ref EXIT
 log "building $IMAGE from $CONTEXT_SUBPATH/$DOCKERFILE"
 log "importing it as $IMPORT_REF first; $IMAGE is only named if this agrees with it"
 $KUBECTL -n "$NS" delete pod "$POD" --ignore-not-found --wait=true > /dev/null
-[ "$CONTEXT_ROOT" = "imgctx" ] || in_shell mkdir -p "/work/$IMG_SUBPATH"
 if [ -n "${REGISTRY_MIRROR:-}" ]; then
     MIRROR_SED=(-e "s|__REGISTRY_MIRROR_ARG__|--registry-mirror=$REGISTRY_MIRROR|g")
 else
     MIRROR_SED=(-e "/__REGISTRY_MIRROR_ARG__/d")
 fi
+POD_STARTED=1
 sed "${MIRROR_SED[@]}" \
     -e "s|__NAME__|$POD|g" \
     -e "s|__IMAGE__|$IMPORT_REF|g" \
-    -e "s|__CONTEXT_SUBPATH__|$CONTEXT_SUBPATH|g" \
     -e "s|__DOCKERFILE__|$DOCKERFILE|g" \
     -e "s|__TAR_NAME__|$TAR_NAME|g" \
-    -e "s|__IMG_SUBPATH__|$IMG_SUBPATH|g" \
-    "$HERE/kaniko.yaml" | $KUBECTL apply -f - > /dev/null
+    "$HERE/kaniko.yaml" | render_image_paths "$CONTEXT_SUBPATH" "$IMG_SUBPATH" \
+        | $KUBECTL apply -f - > /dev/null
 
 log "waiting for $POD"
 deadline=$(( $(date +%s) + 2400 ))
@@ -360,7 +371,8 @@ $CTR images import "$HOST_PATH/$IMG_SUBPATH/$TAR_NAME"
 
 # The tarball is only needed for the import; the image now lives in containerd.
 in_shell rm -f "/work/$IMG_SUBPATH/$TAR_NAME"
-$KUBECTL -n "$NS" delete pod "$POD" --ignore-not-found > /dev/null
+$KUBECTL -n "$NS" delete pod "$POD" --ignore-not-found --wait=true > /dev/null
+POD_STARTED=0
 
 # One snapshot, taken here rather than before the build. A build takes an hour
 # or more, and a tag read an hour ago is a guess about the present: the earlier
@@ -403,3 +415,11 @@ fi
 # ark0/kustomization.yaml is set to.
 printf '\n%s\n' "$IMAGE"
 printf '%s\n' "$NEW_DIGEST"
+)
+
+with_image_context "$PUBLISH_ROOT" "$CONTEXT_PATH/$TARGET" "$IMG_PATH" "$TARGET" stop_image_build build_image_from_context
+}
+
+# Preparation, helper execution, Kaniko waits and containerd all belong to a
+# background group; the entry shell can cancel and reap it at every wait.
+run_host_command run_image_build

@@ -4,18 +4,32 @@
 # Sourced, never executed.
 #
 #   KUBECTL   how to reach the cluster. On a k3s node without a kubeconfig in
-#             the invoking user's home, export KUBECTL="sudo k3s kubectl".
+#             the invoking user's home, export KUBECTL="sudo -n k3s kubectl".
 #   CTR       how to reach containerd, for importing image tarballs.
 #   NS        the namespace everything lives in.
 
-KUBECTL="${KUBECTL:-kubectl}"
-CTR="${CTR:-sudo k3s ctr}"
+# Command overrides still accept the documented space-separated command form.
+# Make a leading sudo noninteractive even for an older exported override.
+noninteractive_sudo_command() {
+    local command="$1" executable arguments
+    read -r executable arguments <<< "$command"
+    if [ "${executable##*/}" = sudo ]; then
+        printf '%s -n%s\n' "$executable" "${arguments:+ $arguments}"
+    else
+        printf '%s\n' "$command"
+    fi
+}
+
+KUBECTL="$(noninteractive_sudo_command "${KUBECTL:-kubectl}")"
+CTR="$(noninteractive_sudo_command "${CTR:-sudo -n k3s ctr}")"
 NS="${NS:-p2mr-build}"
 SHELL_POD="${SHELL_POD:-p2mr-shell}"
 PVC="${PVC:-p2mr-work}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # contrib/k3s/../.. is the repository root, which holds patches/ and patches-m05/.
 REPO_ROOT="${REPO_ROOT:-$(cd "$HERE/../.." && pwd)}"
+# shellcheck source=build-support.sh
+. "$HERE/build-support.sh"
 
 # Name and series only. Every image this tooling writes carries an immutable
 # suffix on top of these; see build-image.sh, and builder_image_ref below.
@@ -201,6 +215,61 @@ builder_image_ref() {
     printf '%s-%s\n' "$BUILDER_IMAGE" "$suffix"
 }
 
+# Keep the invoking shell in an interruptible wait while a host operation and
+# all its local children run in their own process group. The caller's EXIT
+# trap continues to own its upload directory.
+run_host_command() {
+    local child="" status=0 launching=0 cancelled=0 attempt previous_signals monitor=0
+    previous_signals="$(trap -p HUP INT TERM)"
+    case "$-" in *m*) monitor=1 ;; esac
+    cleanup_host_command() {
+        local status="$1"
+        trap '' HUP INT TERM
+        if [ -n "$child" ]; then
+            if kill -0 -- "-$child" 2>/dev/null; then
+                kill -TERM -- "-$child" 2>/dev/null || : # Exit can race cancellation.
+            elif kill -0 "$child" 2>/dev/null; then
+                kill -TERM "$child" 2>/dev/null || : # Also cover group creation.
+            fi
+            for ((attempt = 0; attempt < 50; attempt++)); do
+                kill -0 -- "-$child" 2>/dev/null || break
+                sleep 0.1
+            done
+            if kill -0 -- "-$child" 2>/dev/null; then
+                kill -KILL -- "-$child" 2>/dev/null || : # The group may have just exited.
+            fi
+            if kill -0 "$child" 2>/dev/null; then
+                kill -KILL "$child" 2>/dev/null || : # Cover cancellation before group creation.
+            fi
+            wait "$child" 2>/dev/null || : # Reap success, failure or intentional cancellation.
+        fi
+        return "$status"
+    }
+    trap 'if [ "$launching" = 1 ]; then cancelled=129; else cleanup_host_command 129 || :; exit 129; fi' HUP
+    trap 'if [ "$launching" = 1 ]; then cancelled=130; else cleanup_host_command 130 || :; exit 130; fi' INT
+    trap 'if [ "$launching" = 1 ]; then cancelled=143; else cleanup_host_command 143 || :; exit 143; fi' TERM
+    launching=1
+    set -m
+    (
+        set +m
+        trap - EXIT HUP INT TERM
+        "$@"
+    ) &
+    child=$!
+    set +m
+    launching=0
+    if [ "$cancelled" != 0 ]; then
+        cleanup_host_command "$cancelled" || :
+        exit "$cancelled"
+    fi
+    wait "$child" || status=$?
+    cleanup_host_command "$status" || status=$?
+    trap - HUP INT TERM
+    eval "$previous_signals"
+    if [ "$monitor" = 1 ]; then set -m; fi
+    return "$status"
+}
+
 # Bring up the namespace, the volume and the helper pod, and wait until the
 # pod is running. local-path is WaitForFirstConsumer, so the volume is only
 # created once this pod is scheduled.
@@ -215,6 +284,43 @@ ensure_workspace() {
 
 # Run a command in the helper pod.
 in_shell() { $KUBECTL -n "$NS" exec "$SHELL_POD" -- "$@"; }
+in_shell_stdin() (
+    set +m
+    local transport="" status=0 started=$SECONDS launching=0 cancelled=0
+    if [ -z "${helper_wait_seconds:-}" ]; then
+        $KUBECTL -n "$NS" exec -i "$SHELL_POD" -- "$@"
+        return $?
+    fi
+    cleanup_shell_transport() {
+        local status=$?
+        trap - EXIT
+        trap '' HUP INT TERM
+        if [ -n "$transport" ]; then
+            kill -KILL -- "-$transport" 2>/dev/null || : # The local group may have finished.
+            kill -KILL "$transport" 2>/dev/null || : # Also cover cancellation before group creation.
+            wait "$transport" 2>/dev/null || : # Reap completion or intentional cancellation.
+        fi
+        exit "$status"
+    }
+    trap cleanup_shell_transport EXIT
+    trap 'if [ "$launching" = 1 ]; then cancelled=129; else exit 129; fi' HUP
+    trap 'if [ "$launching" = 1 ]; then cancelled=130; else exit 130; fi' INT
+    trap 'if [ "$launching" = 1 ]; then cancelled=143; else exit 143; fi' TERM
+    # timeout owns the local transport group; the remote helper owns another.
+    # Wait interruptibly, and forward cancellation to the entire local group.
+    launching=1
+    timeout --signal=KILL "$helper_wait_seconds" \
+        $KUBECTL -n "$NS" exec -i "$SHELL_POD" -- "$@" <&0 &
+    transport=$!
+    launching=0
+    [ "$cancelled" = 0 ] || exit "$cancelled"
+    wait "$transport" || status=$?
+    if [ "$status" = 137 ] && [ "$((SECONDS - started))" -ge "$helper_wait_seconds" ]; then
+        echo "$helper_wait_step exceeded its $helper_wait_seconds-second host wait for helper execution" >&2
+        return 125
+    fi
+    return "$status"
+)
 
 # Stream a local directory's contents into a directory on the work volume.
 # `kubectl cp` has changed its behaviour for directory destinations between

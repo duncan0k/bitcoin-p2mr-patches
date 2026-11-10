@@ -38,9 +38,24 @@ spec:
           image: __BUILDER_IMAGE__
           # The image is imported straight into containerd, never pushed.
           imagePullPolicy: IfNotPresent
-          command: ["/bin/bash", "/opt/scripts/build.sh"]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              printf 'publish root: %s\n' "${PUBLISH_ROOT:-${WORK:-/work}}"
+              scripts="$(mktemp -d)"
+              # Check private copies and execute those exact bytes. A ConfigMap
+              # update after the check must not replace a helper as it is read.
+              cp "/opt/scripts/build.sh" "/opt/scripts/build-support.sh" "$scripts/"
+              printf '%s  %s\n' \
+                  "$BUILD_SH_SHA256" "$scripts/build.sh" \
+                  "$BUILD_SUPPORT_SHA256" "$scripts/build-support.sh" | sha256sum -c --strict --status -
+              exec /bin/bash "$scripts/build.sh"
           env:
             - { name: WORK, value: "/work" }
+            - { name: PUBLISH_ROOT, value: "__PUBLISH_ROOT__" }
+            - { name: BUILD_SH_SHA256, value: "__BUILD_SH_SHA256__" }
+            - { name: BUILD_SUPPORT_SHA256, value: "__BUILD_SUPPORT_SHA256__" }
             - { name: RUN_ID, value: "__RUN_ID__" }
             - { name: CORE_REPO, value: "https://github.com/bitcoin/bitcoin.git" }
             - { name: CORE_TAG, value: "v31.1" }

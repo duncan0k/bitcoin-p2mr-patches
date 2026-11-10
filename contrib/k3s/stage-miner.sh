@@ -2,7 +2,7 @@
 #
 # Assemble the build context for the block producer image on the work volume.
 #
-# Two sources come together: the built tree already on the volume supplies the
+# Two sources come together: a passing publication on the volume supplies the
 # signet miner module, the functional test framework it imports, and the three
 # binaries the producer calls (bitcoin-cli, bitcoin-util and, since M4-B,
 # signet-slh-sign); and this repository supplies everything else --
@@ -14,15 +14,17 @@
 # that machine could review what went into it. They are in the repository now,
 # and this script stages those copies and no others.
 #
-#   KUBECTL="sudo k3s kubectl" ./stage-miner.sh
+#   KUBECTL="sudo -n k3s kubectl" ./stage-miner.sh
 #   ./stage-miner.sh --self-test
 #
 # Then build it with ./build-image.sh miner.
 #
-# CONTEXT_ROOT, BUILT_TREE and BUILT_BIN change where the context goes and where
-# the built tree and the published binaries are read from (imgctx, /work/src and
-# /work/out/bin unless set): the M3 development images are staged in m3-imgctx
-# from an M3 run (m3-dev/README.md), apart from everything the release images use.
+# PUBLISH_ROOT defaults to the fixed host mount /work; its out/bin supplies the binaries,
+# out/miner supplies the checked source files, and imgctx/miner gets the context.
+# CONTEXT_ROOT and BUILT_BIN are derived paths, with conflicting environment
+# values refused. An explicit BUILT_TREE names an unchecked tree for which
+# the operator is responsible; without it no shared source tree or git metadata
+# is read.
 #
 # --self-test exercises the key material scanner below against files it makes
 # itself and exits. It reaches no cluster, copies nothing, and does not need the
@@ -31,14 +33,22 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+upload=""
+trap '[ -z "$upload" ] || rm -rf -- "$upload"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+require_host_work || die "invalid WORK"
+PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
+printf 'publish root: %s\n' "$PUBLISH_ROOT"
 PRODUCER_DIR="$HERE/ark0/producer"
-CONTEXT_ROOT="${CONTEXT_ROOT:-imgctx}"
-BUILT_TREE="${BUILT_TREE:-/work/src}"
-BUILT_BIN="${BUILT_BIN:-/work/out/bin}"
-case "$CONTEXT_ROOT" in
-    img|-*|*[!a-z0-9-]*) die "CONTEXT_ROOT must be one directory name of lower-case letters, digits and dashes, not img" ;;
-esac
-MINER_CTX="/work/$CONTEXT_ROOT/miner"
+resolve_publish_context || die "invalid publish context"
+BUILT_TREE="${BUILT_TREE:-}"
+MINER_SOURCE="${BUILT_TREE:-$PUBLISH_ROOT/out/miner}"
+MINER_SOURCE_MODE=published
+[ -z "$BUILT_TREE" ] || MINER_SOURCE_MODE=tree
+MINER_CTX="$CONTEXT_PATH/miner"
 
 # The signer that goes into the image: check-signer.sh, the one entry point of
 # that check, which Dockerfile.miner runs too. It is Python; the shell pod (plain
@@ -220,7 +230,7 @@ scan_file_rules() {
 # too -- the second being the case the old code let through.
 self_test_scanner() {
     local dir failed=0 hex64 hex96 wif
-    dir="$(mktemp -d)" || { printf 'error: no scratch directory\n' >&2; return 1; }
+    dir="$(mktemp -d "$upload/scanner.XXXXXX")" || { printf 'error: no scratch directory\n' >&2; return 1; }
     hex64="$(printf 'a%.0s' $(seq 64))"
     hex96="$(printf '0f%.0s' $(seq 48))"
     wif="c$(printf 'Q%.0s' $(seq 51))"
@@ -422,13 +432,21 @@ self_test_scanner() {
     return "$failed"
 }
 
+upload="$(mktemp -d)"
 if [ "${1:-}" = "--self-test" ]; then
     SELF_TEST_SIGNER="${2:-}"
     log "key material scanner and signer check"
-    without_xtrace self_test_scanner || die "the key material scanner does not behave as documented"
+    run_host_command without_xtrace self_test_scanner || die "the key material scanner does not behave as documented"
     log "self-test passed"
     exit 0
 fi
+
+# Scan and upload the same local snapshot of the producer inputs.
+prepare_miner_upload() {
+mkdir -p "$upload/demo"
+cp "$PRODUCER_DIR/ark0.py" "$PRODUCER_DIR/miner_loop.sh" "$upload/demo/"
+cp "$HERE/Dockerfile.miner" "$HERE/miner-entrypoint.sh" "$HERE/check-signer.sh" "$upload/"
+PRODUCER_DIR="$upload/demo"
 
 for f in ark0.py miner_loop.sh; do
     [ -r "$PRODUCER_DIR/$f" ] || die "$PRODUCER_DIR/$f is not readable"
@@ -449,52 +467,18 @@ done
 [ "$secret_hit" = "0" ] \
     || die "the producer scripts look like they carry key material; not copying them into an image"
 
-ensure_workspace
-
-log "collecting the pieces already on the volume"
-in_shell sh -c '
-set -eu
-src="$1" bin="$2" ctx="$3"
-test -f "$src/contrib/signet/miner" || { echo "no built tree at $src" >&2; exit 1; }
-test -x "$bin/bitcoin-cli" || { echo "no binaries at $bin" >&2; exit 1; }
-# The SLH-DSA block signer of M4-B, published by build.sh from a build with the
-# M4-B series (patches-m4b/, applied after patches-m4t/); an older set of
-# binaries cannot make this image.
-test -x "$bin/signet-slh-sign" || { echo "no signet-slh-sign at $bin: build with the M4-T and M4-B series (PATCH_SETS ending in m4r m4t m4b)" >&2; exit 1; }
-# /work/out/bin is written only by a build that passed every check it was asked
-# to run, and the provenance beside the binaries is what says so. Carry it into
-# the image context so build-image.sh can require it here too.
-test -f "$bin/PROVENANCE.txt" || {
-    echo "no PROVENANCE.txt beside $bin: those binaries were not published by a passing build" >&2
-    exit 1
 }
-rm -rf "$ctx"
-mkdir -p "$ctx/bin" \
-         "$ctx/bitcoin/contrib/signet" \
-         "$ctx/bitcoin/test/functional" \
-         "$ctx/demo"
-cp "$src/contrib/signet/miner" "$ctx/bitcoin/contrib/signet/miner"
-cp -r "$src/test/functional/test_framework" "$ctx/bitcoin/test/functional/"
-find "$ctx/bitcoin" -name __pycache__ -type d -prune -exec rm -rf {} +
-cp "$bin/bitcoin-cli" "$bin/bitcoin-util" "$bin/signet-slh-sign" "$ctx/bin/"
-cp "$bin/PROVENANCE.txt" "$ctx/PROVENANCE.txt"
-' sh "$BUILT_TREE" "$BUILT_BIN" "$MINER_CTX"
 
-# The copy in the image context, streamed out of the pod into check-signer.sh
-# (Python, which the shell pod lacks). Dockerfile.miner checks the same file again
-# inside the image.
-log "checking the staged signer"
-check_streamed in_shell cat "$MINER_CTX/bin/signet-slh-sign" \
-    || die "the staged signet-slh-sign is not a release signer; not staging it"
+run_host_command prepare_miner_upload
+run_host_command ensure_workspace
 
-log "copying the producer scripts from ark0/producer"
-push_file "$PRODUCER_DIR/ark0.py" "$MINER_CTX/demo"
-push_file "$PRODUCER_DIR/miner_loop.sh" "$MINER_CTX/demo"
-
-log "copying the Dockerfile and the entry point"
-push_file "$HERE/Dockerfile.miner" "$MINER_CTX"
-push_file "$HERE/miner-entrypoint.sh" "$MINER_CTX"
-push_file "$HERE/check-signer.sh" "$MINER_CTX"
+log "staging the published files and producer scripts"
+# One helper holds the exclusive root lock while it checks and copies inputs,
+# streams the copied signer to the host check, verifies the complete producer
+# archive against the host's sha256, and commits the checked private context.
+# Provenance records the archive hash. Retrying the same publication and archive
+# reports staging already done and leaves the context untouched.
+# No second helper call can interleave these steps.
+collect_miner_files "$MINER_SOURCE" "$BUILT_BIN" "$MINER_CTX" "$PUBLISH_ROOT" "$MINER_SOURCE_MODE" "$upload"
 
 log "staged"
-in_shell sh -c 'find "$1" -maxdepth 3 -not -path "*/test_framework/*" | sort; du -sh "$1"' sh "$MINER_CTX"
