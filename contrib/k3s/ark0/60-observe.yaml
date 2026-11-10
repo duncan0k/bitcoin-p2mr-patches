@@ -106,8 +106,17 @@ data:
     done
     printf 'rpcconnect=ark0-nodea\nrpcport=38432\n' >> /tmp/a.conf
     printf 'rpcconnect=ark0-nodeb\nrpcport=38442\n' >> /tmp/b.conf
-    A="bitcoin-cli -conf=/tmp/a.conf -datadir=/tmp"
-    B="bitcoin-cli -conf=/tmp/b.conf -datadir=/tmp"
+    # BEGIN OBSERVE READS
+    A=/tmp/a.conf
+    B=/tmp/b.conf
+    rpc() {
+        limit="$1"
+        conf="$2"
+        shift 2
+        timeout --signal=KILL "$limit" bitcoin-cli -conf="$conf" -datadir=/tmp -rpcclienttimeout=10 "$@"
+    }
+    rpcA=ok
+    rpcB=ok
 
     # A new pod's address reaches the namespace's policy sets a moment after
     # its container starts (first success 1.8 s after start, measured on
@@ -116,26 +125,45 @@ data:
     # does not record ERR for a node that is up. A node that is really down
     # costs one timeout and still reads ERR below. -rpcclienttimeout bounds
     # each attempt, so a filter that drops packets instead of refusing them
-    # cannot hold the wait itself past the Job's deadline. The reads below
-    # keep bitcoin-cli's default client timeout, as before, so under such a
-    # filter the Job would still end without a line.
-    $A -rpcclienttimeout=10 -rpcwait -rpcwaittimeout=20 uptime > /dev/null 2>&1
-    $B -rpcclienttimeout=10 -rpcwait -rpcwaittimeout=20 uptime > /dev/null 2>&1
+    # cannot hold the wait itself past the Job's deadline. The outer limits
+    # are 32 s for the wait (20 s plus a final 10 s attempt), 12 s for later
+    # reads. After one failure the shell skips that node for this run, so the
+    # node reads take at most: both nodes silent from the start, 2*32 = 64 s;
+    # both waits answer late and both nodes then go silent, 2*32 + 2*12 = 88 s;
+    # both nodes answer every call just inside its limit, 2*32 + 10*12 = 184 s
+    # (six reads of A, four of B). Then come the pod API (10 s), the ordinary
+    # post (15 s), the heartbeat (10 s), the block key sampler (2*10 s) and
+    # the block key post (15 s), 70 s in all, so the worst run takes
+    # 184 + 70 = 254 s before local work, inside the Job's 300 s deadline.
+    # These are timeout budgets, not end-to-end limits: HTTPS timeouts bound
+    # network steps, and a manual run can hold the alert lock. The Job
+    # deadline remains the final limit.
+    rpc 32 "$A" -rpcwait -rpcwaittimeout=20 uptime > /dev/null 2>&1 || rpcA=FAIL
+    rpc 32 "$B" -rpcwait -rpcwaittimeout=20 uptime > /dev/null 2>&1 || rpcB=FAIL
 
     ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    hA="$($A getblockcount 2>/dev/null || echo ERR)"
-    hB="$($B getblockcount 2>/dev/null || echo ERR)"
+    # Set failure flags in this shell: a command substitution cannot change
+    # its parent's variables. Earlier fields survive a later failed read.
+    [ "$rpcA" = ok ] && hA="$(rpc 12 "$A" getblockcount 2>/dev/null)" || { hA=ERR; rpcA=FAIL; }
+    [ "$rpcB" = ok ] && hB="$(rpc 12 "$B" getblockcount 2>/dev/null)" || { hB=ERR; rpcB=FAIL; }
     # Each call's own status decides ERR. A pipeline's status is its last
     # command's, so `call | cut || echo ERR` wrote an empty field when the call
     # failed, and `grep -c`, which exits 1 on a count of 0, turned tipsA into
     # "0", a newline and "ERR", splitting the line in two. Both happened on
     # 2026-09-21.
-    tA="$($A getbestblockhash 2>/dev/null)" && tA="$(printf '%s' "$tA" | cut -c1-16)" || tA=ERR
-    tB="$($B getbestblockhash 2>/dev/null)" && tB="$(printf '%s' "$tB" | cut -c1-16)" || tB=ERR
-    pA="$($A getconnectioncount 2>/dev/null || echo ERR)"
-    pB="$($B getconnectioncount 2>/dev/null || echo ERR)"
-    tipsA="$($A getchaintips 2>/dev/null)" && tipsA="$(printf '%s' "$tipsA" | grep -c '"hash"')" || tipsA=ERR
-    mA="$($A getmempoolinfo 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin)["size"])' 2>/dev/null || echo ERR)"
+    [ "$rpcA" = ok ] && tA="$(rpc 12 "$A" getbestblockhash 2>/dev/null)" &&
+        tA="$(printf '%s' "$tA" | cut -c1-16)" || { tA=ERR; rpcA=FAIL; }
+    [ "$rpcB" = ok ] && tB="$(rpc 12 "$B" getbestblockhash 2>/dev/null)" &&
+        tB="$(printf '%s' "$tB" | cut -c1-16)" || { tB=ERR; rpcB=FAIL; }
+    [ "$rpcA" = ok ] && pA="$(rpc 12 "$A" getconnectioncount 2>/dev/null)" || { pA=ERR; rpcA=FAIL; }
+    [ "$rpcB" = ok ] && pB="$(rpc 12 "$B" getconnectioncount 2>/dev/null)" || { pB=ERR; rpcB=FAIL; }
+    [ "$rpcA" = ok ] && tipsA="$(rpc 12 "$A" getchaintips 2>/dev/null)" &&
+        tipsA="$(printf '%s' "$tipsA" | grep -c '"hash"')" || { tipsA=ERR; rpcA=FAIL; }
+    [ "$rpcA" = ok ] && mA="$(rpc 12 "$A" getmempoolinfo 2>/dev/null)" &&
+        mA="$(printf '%s' "$mA" | python3 -c 'import sys,json; print(json.load(sys.stdin)["size"])' 2>/dev/null)" || {
+            mA=ERR
+            rpcA=FAIL
+        }
 
     # An explicit RPC health result for each node, rather than leaving it to be
     # inferred from whether the fields above came back as ERR. `uptime` is the
@@ -143,9 +171,9 @@ data:
     # startup probes use, so a FAIL here and an unready pod mean the same
     # thing. Distinguishing the two failures is the point: a node that is
     # merely behind still answers, a node that is wedged or whose credentials
-    # are wrong does not.
-    rpcA="$($A uptime > /dev/null 2>&1 && echo ok || echo FAIL)"
-    rpcB="$($B uptime > /dev/null 2>&1 && echo ok || echo FAIL)"
+    # are wrong does not. A node that already failed is not asked again.
+    [ "$rpcA" = ok ] && rpc 12 "$A" uptime > /dev/null 2>&1 || rpcA=FAIL
+    [ "$rpcB" = ok ] && rpc 12 "$B" uptime > /dev/null 2>&1 || rpcB=FAIL
 
     # Pod phase, readiness and restart count, read straight from the API with
     # the probe's own ServiceAccount token.
@@ -200,6 +228,7 @@ data:
     line="$ts | $hA | $hB | $tA | $tB | $pA | $pB | $tipsA | $mA | $phases | $rpcA | $rpcB | $health"
     echo "$line" >> /observe/observe.log
     echo "$line"
+    # END OBSERVE READS
 
     # Keep block key state separate from the established 17-field log. The
     # default RPC omits public keys; only fingerprints are needed here.
@@ -417,9 +446,13 @@ data:
         ref = at_or_before(obs, cur["ts"] - STALL)
         if ref is not None and cur["hA"] is not None and ref["hA"] is not None and cur["hA"] <= ref["hA"]:
             found["stall"] = "node A has been at height %d since %s or earlier" % (cur["hA"], iso(ref["ts"]))
-        if last2 and all(o["hA"] is not None and o["hB"] is not None and o["tA"] != o["tB"] for o in last2):
-            found["split"] = "the nodes are on different tips in the last two samples: A %d %s, B %d %s" % (
-                cur["hA"], cur["tA"], cur["hB"], cur["tB"])
+        # Unreadable comparisons neither establish nor clear a split.
+        readable = [o for o in obs if o["hA"] is not None and o["hB"] is not None
+                    and o["tA"] != "ERR" and o["tB"] != "ERR"][-2:]
+        if len(readable) == 2 and all(o["tA"] != o["tB"] for o in readable):
+            before, after = readable
+            found["split"] = "the nodes had different tips in both samples at %s and %s; latter sample: A %d %s, B %d %s" % (
+                iso(before["ts"]), iso(after["ts"]), after["hA"], after["tA"], after["hB"], after["tB"])
 
         if soak:
             f = [x.strip() for x in soak[-1].split(" | ")]
@@ -1008,7 +1041,7 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 1
-      activeDeadlineSeconds: 120
+      activeDeadlineSeconds: 300
       template:
         spec:
           restartPolicy: Never

@@ -438,9 +438,26 @@ After appending `observe.log`, each observe run invokes
 `alert.py --ordinary-only`, from the same ConfigMap, to deliver the existing
 log alerts and send the heartbeat. Only then does it collect block key state and
 invoke `alert.py --blockkeys-only`. A failed block key probe, read or
-evaluation cannot hold up the earlier alerts or heartbeat. The Job keeps its
-120-second deadline. Both phases use the same delivery state, lock and
-webhook; ordinary recoveries say that observation problems cleared.
+evaluation cannot hold up the earlier alerts or heartbeat. The Job's deadline
+is 300 seconds, above the worst case worked out below. Both phases use the
+same delivery state, lock and webhook; ordinary recoveries say that
+observation problems cleared.
+
+Every shell RPC uses a ten-second client timeout inside coreutils `timeout`.
+The first `uptime` call keeps `-rpcwait -rpcwaittimeout=20` and has a
+32-second outer limit; later reads have a 12-second outer limit. The outer
+limit sends SIGKILL so a client cannot ignore it. Once any read fails, the
+shell makes no more calls to that node during the run. Earlier fields are
+kept, remaining fields are `ERR` and its RPC health is `FAIL`; the line keeps
+all 17 fields. The block key sampler still asks both nodes under its own
+limits. The node reads take at most 64 s if both nodes are silent from the
+start, 88 s if both waits answer late and the nodes then go silent, and 184 s
+if both nodes answer every call just inside its limit (two waits of 32 s and
+ten reads of 12 s). The pod API read, both alert posts, the heartbeat and the
+block key sampler add at most 70 s, so the worst run takes 254 s before local
+work, inside the Job's 300-second deadline. These are timeout budgets, worked
+out above the first wait in `observe.sh`: HTTPS timeouts bound network steps
+rather than whole operations.
 
 | Key | Reported when |
 |---|---|
@@ -448,11 +465,18 @@ webhook; ordinary recoveries say that observation problems cleared.
 | `pod-<name>` | a node or the producer was not Running and ready in the last two samples |
 | `restart-<name>` | its restart count went up within the last hour |
 | `stall` | node A's height has not moved for 30 minutes |
-| `split` | the two nodes were on different tips in the last two samples |
+| `split` | the tips differ in each of the two most recent samples with both heights and both tips read |
 | `tips` | node A lists more chain tips than an hour earlier: a fork or a rejected block |
 | `soak` | the last line of `soak.log` is a failure, `dims FAIL` included |
 | `soak-stale` | `soak.log` has had no line for ten hours; the job runs every six and may take 3 h 20 min. A missing or empty `soak.log` counts once `observe.log` goes back further than that: the soak job derives its address index from the lines in `soak.log`, so the file is never rotated, and missing or empty means a new volume or a lost log |
 | `observe` | the newest observe line is more than 20 minutes old |
+
+`split` uses the samples already loaded from `observe.log`, skipping unreadable
+comparisons with no age limit on the readable pair. With fewer than two such
+samples it is not reported. Once reported, it persists through unreadable
+comparisons and clears when a later sample reads both heights and equal tips.
+Its message names both sample times so an old pair is not taken for the present
+state.
 
 A problem is posted when it appears, again every six hours while any lasts,
 and once more when the last one clears; `/observe/alert-state.json` holds what
@@ -633,7 +657,7 @@ A run that misses the intent decision sends no invented intent notice;
 Notices are shared by the nodes and remain once per anchor across reorgs.
 
 Before rolling this observer, first run its fixture suite on Linux
-(Python 3, standard library only):
+(Python 3, standard library only, the Job's `/bin/sh` and coreutils):
 
 ```bash
 python3 contrib/k3s/ark0/test_observe_alerts.py
@@ -645,7 +669,20 @@ cover the anchor rule before and after completion, unreadable nodes, rebuilds,
 missing anchors, lower tips, reorgs, lost state, plan failures, counter
 thresholds and cooldowns, stale/missing samples, lifecycle notices, RPC
 redaction, atomic publication and archive rotation. The ordinary alerts and
-heartbeat are checked throughout. It contacts no nodes, Slack or Kubernetes.
+heartbeat are checked throughout. A shell harness extracts the section from
+`# BEGIN OBSERVE READS` through `# END OBSERVE READS` and uses the command
+from the manifest's CronJob, replacing its script path with a temporary file.
+It puts a fake `bitcoin-cli` first in `PATH`, records calls and their outer
+limits, and uses a control file to answer, fail or report status 137 for a
+timeout without sleeping. It checks the unchanged line, first-wait failures,
+failures at each node read, retained earlier fields, skipped later reads and a
+failed mempool read even when its output is valid JSON. Temporary paths include
+a missing ServiceAccount token, so the pod API follows its existing error path
+without a request. Split fixtures reject `ERR` tips beside good heights when
+no earlier readable pair differs, detect splits across alternating unreadable
+samples, retain them through unreadable tips or heights, and clear them on a
+later readable agreement. An old pair is reported with its own times and
+heights. The suite contacts no nodes, Slack or Kubernetes.
 
 The webhook is optional; without it `alert.py` prints what it would have sent
 and records no delivery, so the first run after the Secret appears posts
@@ -684,7 +721,7 @@ without it leaves the job as it was. Its URL is a credential too: it is
 fetched with a plain GET and never printed, and a failed fetch is logged by
 its error class and HTTP status only and made again by the next run. Each
 network step of the fetch may take ten seconds. It runs before block key
-work; a fetch slow enough to meet the Job's two-minute deadline marks that Job
+work; a fetch slow enough to meet the Job's five-minute deadline marks that Job
 failed after ordinary alert delivery. A Job
 past its deadline is not retried, so no line is written twice. To add the key
 to the Secret created above, from a file:
