@@ -1572,6 +1572,11 @@ printf 'unlisted image input\n' > "$source_context/bin/extra"
 refuses with_image_context "$root" "$source_context" "$images" node true callback_must_not_run
 assert_no_private_context
 rm "$source_context/bin/extra"
+printf 'unlisted hidden image input\n' > "$source_context/.extra"
+refuses with_image_context "$root" "$source_context" "$images" node true callback_must_not_run
+grep -Fq 'no hash for context/.extra' "$scratch/refusal.log" || fail "unlisted hidden image input was not identified"
+assert_no_private_context
+rm "$source_context/.extra"
 cp "$source_context/PROVENANCE.txt" "$scratch/full-provenance"
 cp "$prov" "$source_context/PROVENANCE.txt"
 refuses with_image_context "$root" "$source_context" "$images" node true callback_must_not_run
@@ -1962,27 +1967,130 @@ seed_same="$scratch/seed-same"
 seed_changed="$scratch/seed-changed"
 cp "$default/imgctx/node/Dockerfile.node" "$seed_same"
 printf 'FROM changed-fixture\nCOPY bin/ /usr/local/bin/\n' > "$seed_changed"
+# Kill the entire helper transaction group after receipt, at the entry to cmp.
+# A private file may survive that untrappable stop, but never in the context.
+(
+    seed_crash="$scratch/seed-crash"
+    mkdir -p "$seed_crash/work/imgctx/builder" "$seed_crash/tmp" \
+        "$seed_crash/source/patches" "$seed_crash/source/imgctx/builder" "$seed_crash/source/imgctx/node"
+    cp -a -- "$default/imgctx/node" "$seed_crash/work/imgctx/node"
+    printf 'FROM builder-fixture\n' > "$seed_crash/source/imgctx/builder/Dockerfile.builder"
+    cp -p -- "$seed_crash/source/imgctx/builder/Dockerfile.builder" "$seed_crash/work/imgctx/builder/"
+    cp -p -- "$seed_same" "$seed_crash/source/imgctx/node/Dockerfile.node"
+    tar -C "$seed_crash/source" -cf "$seed_crash/seed.tar" patches imgctx
+    crash_hash="$(sha256sum < "$seed_crash/seed.tar")"
+    crash_hash="${crash_hash%% *}"
+    WORK="$seed_crash/work"
+    HELPER_TIMEOUT=10
+    export TMPDIR="$seed_crash/tmp"
+    export SEED_RECEIVED_FILE="$seed_same" SEED_RECEIVED_GROUP="$seed_crash/group"
+    export SEED_RECEIVED_PATH="$seed_crash/incoming" SEED_RECEIVED_DEST="$WORK/imgctx/node/Dockerfile.node"
+    mkfifo "$seed_crash/ready" "$seed_crash/release"
+    exec {seed_ready}<> "$seed_crash/ready"
+    exec {seed_release}<> "$seed_crash/release"
+    export SEED_READY_FD="$seed_ready" SEED_RELEASE_FD="$seed_release"
+    cmp() {
+        [ "$#" = 4 ] && [ "$1" = -s ] && [ "$2" = -- ] || return 97
+        if [ "$4" != "$SEED_RECEIVED_DEST" ]; then command cmp "$@"; return $?; fi
+        command cmp -s -- "$3" "$SEED_RECEIVED_FILE" || return 98
+        printf '%s\n' "$3" > "$SEED_RECEIVED_PATH" || return 1
+        command awk '{ print $5 }' "/proc/$BASHPID/stat" > "$SEED_RECEIVED_GROUP" || return 1
+        printf 'received\n' >&"$SEED_READY_FD" || return 1
+        IFS= read -r -t 10 reply <&"$SEED_RELEASE_FD" || return 1
+        command cmp "$@"
+    }
+    export -f cmp
+    crash_before="$(tree_state "$WORK/imgctx/node")"
+    crash_metadata="$(find "$WORK/imgctx/node" -printf '%y %m %i %T@ %P\n' | LC_ALL=C sort)"
+    seed_workspace_on_volume 0 "$crash_hash" < "$seed_crash/seed.tar" > "$seed_crash/helper.log" 2>&1 &
+    seed_helper=$!
+    IFS= read -r -t 5 event <&"$seed_ready" && [ "$event" = received ] \
+        || fail "seed helper did not receive the Dockerfile before comparison"
+    seed_group="$(cat "$SEED_RECEIVED_GROUP")"
+    [[ "$seed_group" =~ ^[0-9]+$ ]] && [ "$seed_group" -gt 1 ] || fail "invalid seed transaction group"
+    kill -KILL -- "-$seed_group"
+    rc=0
+    wait "$seed_helper" || rc=$?
+    [ "$rc" = 137 ] || fail "whole seed group death lost its status: $rc"
+    [ "$crash_before" = "$(tree_state "$WORK/imgctx/node")" ] \
+        && [ "$crash_metadata" = "$(find "$WORK/imgctx/node" -printf '%y %m %i %T@ %P\n' | LC_ALL=C sort)" ] \
+        || fail "whole seed group death changed the context inventory or metadata"
+    received_path="$(cat "$SEED_RECEIVED_PATH")"
+    case "$received_path" in
+        "$WORK"/.seed-context.*/Dockerfile.node) ;;
+        *) fail "seed received the Dockerfile inside a context" ;;
+    esac
+    verify_published_files "$WORK/imgctx/node" "$WORK/imgctx/node/PROVENANCE.txt" context/ \
+        || fail "whole seed group death invalidated the context"
+    command flock -n -x "$WORK/.publish.lock" true || fail "whole seed group death left the root locked"
+    command flock -n -x "$WORK/.build.lock" true || fail "whole seed group death left WORK locked"
+    exec {seed_ready}>&-
+    exec {seed_release}>&-
+)
+ok "whole seed transaction death after receipt leaves the context inventory unchanged and verification passing"
+
+seed_before="$(tree_state "$default/imgctx/node")"
+seed_metadata="$(find "$default/imgctx/node" -printf '%y %m %i %T@ %P\n' | LC_ALL=C sort)"
 dockerfile_state="$(stat -c '%i %a %s %y' "$default/imgctx/node/Dockerfile.node")"
 default_marker="$(sha256sum < "$default/imgctx/node/PROVENANCE.txt")"
 seed_node_dockerfile "$default" 0 < "$seed_same"
 [ "$dockerfile_state" = "$(stat -c '%i %a %s %y' "$default/imgctx/node/Dockerfile.node")" ] \
     || fail "identical seed rewrote the Dockerfile"
+[ "$seed_before" = "$(tree_state "$default/imgctx/node")" ] \
+    && [ "$seed_metadata" = "$(find "$default/imgctx/node" -printf '%y %m %i %T@ %P\n' | LC_ALL=C sort)" ] \
+    || fail "identical seed touched the context inventory or metadata"
+verify_published_files "$default/imgctx/node" "$default/imgctx/node/PROVENANCE.txt" context/ \
+    || fail "identical seed invalidated the context"
 refuses seed_node_dockerfile "$default" 0 < "$seed_changed"
 [[ "$(cat "$scratch/refusal.log")" = *"seed.sh --replace-node-dockerfile"* ]] || fail "seed refusal omitted the flag"
 same_file "$seed_same" "$default/imgctx/node/Dockerfile.node" || fail "implicit seed changed the Dockerfile"
 [ "$default_marker" = "$(sha256sum < "$default/imgctx/node/PROVENANCE.txt")" ] || fail "refused seed removed provenance"
-seed_node_dockerfile "$default" 1 < "$seed_changed"
+[ "$seed_before" = "$(tree_state "$default/imgctx/node")" ] \
+    && [ "$seed_metadata" = "$(find "$default/imgctx/node" -printf '%y %m %i %T@ %P\n' | LC_ALL=C sort)" ] \
+    || fail "refused seed touched the context inventory or metadata"
+seed_expected="$scratch/seed-expected"
+cp -a -- "$default/imgctx/node" "$seed_expected"
+rm -- "$seed_expected/PROVENANCE.txt"
+before_rename="$(tree_state "$seed_expected")"
+install -m 0644 -- "$seed_changed" "$seed_expected/Dockerfile.node"
+after_rename="$(tree_state "$seed_expected")"
+# Keep the old inode open: a rename must preserve its old bytes for this reader.
+exec {old_dockerfile}< "$default/imgctx/node/Dockerfile.node"
+(
+    mv() {
+        [ "$#" = 4 ] && [ "$1" = -f ] && [ "$2" = -- ] \
+            && [ "$4" = "$default/imgctx/node/Dockerfile.node" ] || fail "unexpected seed rename"
+        case "$3" in
+            "$default"/.seed-context.*/Dockerfile.node) ;;
+            *) fail "seed replacement was prepared inside a context" ;;
+        esac
+        [ "$(stat -c %d -- "$3")" = "$(stat -c %d -- "$default/imgctx/node")" ] \
+            || fail "seed replacement crosses filesystems"
+        [ "$before_rename" = "$(tree_state "$default/imgctx/node")" ] \
+            || fail "seed changed the context before its atomic rename"
+        command flock -n -s "$default/.publish.lock" true && fail "seed renamed without the exclusive lock"
+        prepared_inode="$(stat -c %i -- "$3")"
+        command mv "$@" || return 1
+        [ "$prepared_inode" = "$(stat -c %i -- "$4")" ] || fail "seed copied instead of renaming the prepared file"
+        printf 'renamed\n' >> "$scratch/seed-atomic-rename"
+    }
+    seed_node_dockerfile "$default" 1 < "$seed_changed"
+)
+[ "$(wc -l < "$scratch/seed-atomic-rename")" -eq 1 ] || fail "seed did not use exactly one rename"
+same_file "$seed_same" "/dev/fd/$old_dockerfile" || fail "seed overwrote the old Dockerfile inode"
+exec {old_dockerfile}<&-
+[ "$after_rename" = "$(tree_state "$default/imgctx/node")" ] || fail "explicit seed left unexpected context files"
 same_file "$seed_changed" "$default/imgctx/node/Dockerfile.node" || fail "explicit seed did not replace the Dockerfile"
 for marker in "$default/out/bin/PROVENANCE.txt" "$default/out/miner/PROVENANCE.txt" "$default/imgctx/node/PROVENANCE.txt"; do
     [ ! -e "$marker" ] || fail "changed Dockerfile kept an affected publication marker"
 done
 (
     shopt -s nullglob
-    for file in "$default/imgctx/node"/.Dockerfile.node.*; do fail "seed left a temporary file"; done
+    for file in "$default"/.seed-context.* "$default/imgctx/node"/.Dockerfile.node.*; do fail "seed left a temporary file"; done
 )
 seed_node_dockerfile "$default" 1 < "$seed_same"
 publish_binaries "$default" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
-ok "seed skips identical files, refuses a differing file without the flag and invalidates before explicit replacement"
+ok "seed leaves identical contexts untouched, refuses implicit changes and invalidates before one atomic replacement"
 
 # The seed helper used by seed.sh owns both locks, not a host-side flock whose
 # inode might differ from the PVC. Patches always replace without a flag;

@@ -896,21 +896,21 @@ exchange_miner_files() (
     return "$status"
 )
 
-# An identical seeded file is untouched. The existing explicit flag governs
-# replacements in both image contexts; only node changes invalidate runtime markers.
+# Receive and compare outside the contexts, on the same volume for an atomic
+# rename. Identical files stay untouched; only permitted node changes invalidate markers.
 seed_context_file_locked() (
-    local root="$1" replace="$2" relative="$3" dest="$1/$3" incoming="" rc
+    local root="$1" replace="$2" relative="$3" dest="$1/$3" private="" incoming rc
     case "$relative" in
         imgctx/node/Dockerfile.node|imgctx/builder/Dockerfile.builder) ;;
         *) echo "unknown seeded context file: $relative" >&2; return 1 ;;
     esac
-    trap '[ -z "$incoming" ] || rm -f -- "$incoming"' EXIT
+    trap '[ -z "$private" ] || rm -rf -- "$private"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
     validate_publish_root "$root" "$dest" || return 1
-    mkdir -p -- "${dest%/*}" || return 1
-    incoming="$(mktemp "${dest%/*}/.${dest##*/}.XXXXXX")" || return 1
+    private="$(mktemp -d "$root/.seed-context.XXXXXX")" || return 1
+    incoming="$private/${dest##*/}"
     cat > "$incoming" || return 1
     if [ -f "$dest" ]; then
         rc=0
@@ -925,10 +925,11 @@ seed_context_file_locked() (
             return 1
         }
     fi
+    chmod 0644 "$incoming" || return 1
+    mkdir -p -- "${dest%/*}" || return 1
     if [ "$relative" = imgctx/node/Dockerfile.node ]; then
         rm -f -- "$root/out/bin/PROVENANCE.txt" "$root/out/miner/PROVENANCE.txt" "$root/imgctx/node/PROVENANCE.txt" || return 1
     fi
-    chmod 0644 "$incoming" || return 1
     mv -f -- "$incoming" "$dest"
 )
 
