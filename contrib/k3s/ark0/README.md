@@ -434,10 +434,13 @@ descriptor back out of it with `listdescriptors` at run time.
 
 ## Alerts
 
-Each observe run ends by handing `observe.log`, `soak.log` and `blockkeys.log`
-to `alert.py`, from the same
-ConfigMap. It posts the problems it finds in the newest lines to a webhook,
-and says so again when they clear:
+After appending `observe.log`, each observe run invokes
+`alert.py --ordinary-only`, from the same ConfigMap, to deliver the existing
+log alerts and send the heartbeat. Only then does it collect block key state and
+invoke `alert.py --blockkeys-only`. A failed block key probe, read or
+evaluation cannot hold up the earlier alerts or heartbeat. The Job keeps its
+120-second deadline. Both phases use the same delivery state, lock and
+webhook; ordinary recoveries say that observation problems cleared.
 
 | Key | Reported when |
 |---|---|
@@ -482,7 +485,14 @@ them carry the same readings.
 
 Each run also calls `getblockkeyinfo` on A and B with the probe's existing
 RPC credentials, without `verbose`, and appends one JSON line to
-`/observe/blockkeys.log` on the observation volume. `observe.log` keeps its
+`/observe/blockkeys.log` on the observation volume. Before an append would
+exceed 2 MiB, the collector replaces `blockkeys.log.1` with the current file
+and starts a new current file. Each file is at most 2 MiB, including when an
+older observer left an oversized log: only its last complete lines within
+2 MiB are retained. A single sample larger than that limit fails collection.
+`alert.py` reads only these two files, at most 4 MiB per run, even for a
+rebuild; older rotated files are not read. Rotation never deletes the
+independent evidence ledger. `observe.log` keeps its
 17 fields in their original order. A block key line has `sequence` (a positive
 run number), `utc` (the run's UTC start, `YYYY-MM-DDTHH:MM:SSZ`), `A` and `B`.
 `observe.sh` reserves each number in `/observe/blockkey-sequence` before
@@ -491,8 +501,12 @@ counter, then fsync the volume directory. A separate
 `/observe/blockkey-sequence.lock` serializes reservation, RPC collection and
 the fsynced log append, including manual Jobs. A failed run can leave a gap;
 it never reuses a number. The counter is initialized only on a volume with
-neither a retained block key log nor an evidence ledger. A missing, unreadable
-or malformed counter on an existing volume fails collection; restore it
+no current or previous block key log, evidence ledger or evidence-reset marker.
+That true first start initializes an empty evidence ledger before probing.
+A crash after reserving its first number but before ledger initialization
+is evidence loss on the next run, not another silent initialization.
+A missing, unreadable or malformed counter on an existing volume fails
+collection; restore it
 from a trusted counter backup before resuming, never reset it to zero.
 Each node holds either
 `{"result": <getblockkeyinfo object>}` or
@@ -503,6 +517,9 @@ requested. Only error code `-32601` means the RPC is absent. Other errors,
 including rules not enabled on the network, count as failures.
 When both nodes report `-32601`, there are no new RPC/plan alerts or notices,
 even with a malformed plan; the existing observation alerts still work.
+This is fully silent only after a true first start with no counter yet, or
+with healthy retained evidence. An existing counter with missing or unreadable
+evidence always raises the evidence alert, even with both RPCs absent.
 An already observed unplanned change continues to alert if the RPC disappears.
 
 The shell passes the collector's exit status, run number and UTC start to
@@ -517,10 +534,14 @@ continue to run. A failed collection also breaks consecutive-sample rules,
 including after a Job restart.
 
 Samples are ordered by sequence, never by UTC. The collector's locked append
-order must have strictly increasing positive sequence numbers; duplicates,
-regressions, malformed JSON or invalid timestamps raise `blockkey-data`.
-Each bad line is a gap and skipped; a missing sequence number also breaks
-consecutive-sample rules. Later valid samples and the existing RPC, pod,
+order must have strictly increasing positive sequence numbers within the
+trusted counter snapshot read for that evaluation. Duplicates, regressions,
+numbers above that counter, malformed JSON or invalid timestamps raise
+`blockkey-data`. An out-of-range line is only a gap: it never advances the
+previous sequence or any evidence checkpoint. Normal samples after one huge
+corrupted sequence are still processed. An unreadable or invalid counter
+cannot confirm collection. Each bad line is skipped; a missing sequence
+number also breaks consecutive-sample rules. Later valid samples and the existing RPC, pod,
 stall and soak alerts are still evaluated. Collection and data faults are
 reported regardless of rollout state.
 
@@ -533,6 +554,18 @@ intent bit if the ten-minute schedule skipped E minus 1. A header failure
 does not discard the primary RPC result; it is reported after two failed
 samples, with the other RPC failures. No new ServiceAccount permissions are
 needed.
+
+For a pending change, the probe also records
+`"anchor_block": {"hash": <creation block hash>, "height": <created_height>}`
+using `getblockhash` in the same run. It verifies the sampled tip's block hash
+again after the extra reads, so a branch change during collection discards
+the extra evidence. For retained entries whose anchor differs from the node's
+current anchor, it checks one creation block per node per run by hash with
+`getblockheader`, cycling through candidates. Only `confirmations: -1` is
+published as `orphaned_block` with that hash and height. A failed lookup
+preserves the primary RPC result and records a redacted `branch_error`;
+consecutive intent or branch lookup failures use `blockkey-rpc`. Extra RPCs
+keep the five-second client timeout and a fixed call count.
 
 The operator keeps a plan JSON file in the internal Git server. Update,
 review and apply it **before the cold-key ceremony signs a change**. It is an
@@ -588,10 +621,10 @@ observation history and its completion notices.
 | Alert or notice | Severity | When; operator action | Cooldown |
 |---|---|---|---|
 | `blockkey-collection` | Error | This run has no confirmed fresh block key sample; check the observation volume, append permissions and collector before trusting block key monitoring | 6 hours |
-| `blockkey-data` | Error | The retained block key log contains malformed lines or invalid sequences; inspect storage and repair the log without discarding change evidence | 6 hours |
-| `blockkey-evidence` | Error | The independent evidence ledger is missing, unreadable or cannot be committed; preserve the log, repair storage and confirm recovery with fresh node samples | 6 hours |
+| `blockkey-data` | Error | Either retained block key log contains malformed lines or invalid sequences, including one above the trusted counter; inspect storage and repair the log without discarding change evidence | 6 hours |
+| `blockkey-evidence` | Error | Evidence recovery is incomplete after ledger loss; preserve both logs, repair storage and restore trusted evidence or explicitly reset it as below. Commit failures also alert | Every run while recovery is incomplete; otherwise 6 hours for commit failures |
 | `blockkey-plan` | Error | The mounted plan is unreadable or malformed; fix it to the format above and reapply the ConfigMap | 6 hours |
-| `blockkey-unplanned-A/B` | Critical | A record and anchor have unresolved pending evidence on that node; verify the cold key and ceremony record, withhold intent approval and investigate before authorizing anything | Every run until that node's fresh readable, validated sample proves removal at a higher tip or a different block at the same height, or confirms the same pending change fully matches the plan at any height |
+| `blockkey-unplanned-A/B` | Critical | Unresolved pending evidence on that node; verify the cold key and ceremony record and withhold intent approval | Every run until a qualifying current sample proves removal or full plan approval, including a different current anchor plus an orphaned creation block at any tip height; never marked resolved during incomplete recovery |
 | Planned pending appeared | Notice | One matching change appears; verify E, the record hash and both fingerprints against the ceremony and producer allowlist | Once per record and anchor, shared by A and B |
 | Planned intent decided | Notice | `pending.intent` becomes true or false, or the header lookup recovers it; true means check readiness before E, false means the change will lapse and must be rescheduled if still wanted | Once per intent block and decision per record and anchor |
 | Planned landed or lapsed | Notice | `last_change` decides a previously identified planned record; confirm the keys in force after landing, or investigate and reschedule a lapse | Once per result block per record and anchor |
@@ -601,7 +634,7 @@ observation history and its completion notices.
 | `blockkey-blocked-A/B` | Warning | Two consecutive samples wait on the same `blocked_on_intent.hash`; inspect peers and fetch the missing intent before dependent blocks | 6 hours |
 | `blockkey-disagreement` | Critical | A and B report different anchors or pending state at the same full tip hash and height; compare builds, configuration and chainstate before approving a change | 6 hours |
 | `blockkey-roll` | Warning | The RPC is present on only one node for over 2 hours; finish or roll back the rollout | 6 hours |
-| `blockkey-rpc-A/B` | Warning | Non-`-32601` RPC errors, malformed results or intent-header failures in two consecutive samples; check RPC connectivity, credentials and block availability | 6 hours |
+| `blockkey-rpc-A/B` | Warning | Non-`-32601` RPC errors, malformed results or intent/branch lookup failures in two consecutive samples; check RPC connectivity, credentials and block availability | 6 hours |
 
 Block key cooldowns are per alert; other notifications do not shorten the
 24-hour pre-H5 warning. Recovery is posted once. Lifecycle delivery and
@@ -616,10 +649,13 @@ format has `sequence` (the last processed run, including when no entry
 remains) and `entries`. Each entry is keyed by
 `<record_sha256>:<anchor-outpoint>` and stores the record hash, anchor, E and
 a `samples` map for the nodes that observed it. Each node's sample keeps its
-sequence, UTC for display, and full tip height and hash. The sample at the
-highest observed tip is retained, so a lower reobservation cannot lower the
-removal requirement. Different records and anchors never replace each
-other's evidence.
+sequence, UTC for display, and full tip height and hash. When collected in
+that run, it also stores `created_height` and `created_block` for the entry's
+anchor. The sample at the highest observed tip is retained, so a lower
+reobservation cannot lower the existing tip-based removal requirement.
+Older version 1 samples without a creation hash remain valid; they use the
+existing clearing rules until creation evidence is available. Different
+records and anchors never replace each other's evidence.
 
 Holding `/observe/alert.lock`, evaluation writes the ledger to a sibling
 file, flushes and fsyncs it, atomically replaces the ledger, and fsyncs the
@@ -627,8 +663,7 @@ volume directory **before** attempting delivery. Evidence therefore survives
 a missing or corrupted `alert-state.json`, an absent webhook, a failed post,
 Job restarts and log rotation. If committing fails or the lock is unavailable,
 the run reports `blockkey-evidence`, retains unresolved evidence and announces
-no recovery that it could not save. There is no older evidence format to
-migrate.
+no recovery that it could not save.
 
 For an existing ledger, only a confirmed sample of the current run on the
 same node can clear that node's evidence. Its anchor must be unspent,
@@ -637,40 +672,73 @@ true. It must then satisfy one of these conditions:
 
 - No pending change, with a tip above the evidence tip or a different block
   at that same height.
+- A different current anchor, with the entry's recorded creation block
+  confirmed off the active chain by `getblockheader` (`confirmations: -1`)
+  in this run. The hash and creation height must match the same node's
+  evidence. This works at a lower tip and requires no tip-height threshold.
 - The same record at the same anchor still pending, with E, record hash and
   both 1-of-1 public-key fingerprints matching the current plan field by
   field. This approval has **no tip-height condition**.
 
 A plan edit alone, replayed history, another node, a missing RPC, an
 unreadable anchor or a rebuild never clears a surviving ledger entry.
-`pending: null` at the identical tip is not proof. Even a real reorganization
-below the evidence tip retains the entry until a qualifying sample arrives;
-a different block at the old height or a higher tip can prove removal.
+`pending: null` at the identical tip is not proof. A lower reorganization
+without matching current orphan proof retains the entry. Historical orphan
+status cannot clear a surviving ledger; the branch-removal check must be
+from this run.
 The sequence checkpoint prevents old log lines from reviving cleared
 evidence after a clock rollback.
 
-A missing, unreadable or invalid ledger produces its own
-`blockkey-evidence` alert and is rebuilt conservatively from the **entire
-retained log**, streamed in sequence order. Every historical pending change
-is evidence again, whether or not today's plan approves it. Only a later
-readable, validated sample proving no pending change at a higher tip or a
-different block at the same height removes historical evidence. Historical
-approval is never inferred from today's plan; a confirmed current sample
-can still establish full approval of the same pending record. A rebuild can
-therefore report a previously planned change again when that node cannot
-currently confirm it. A missing log cannot recreate pruned evidence; the
-alert explicitly reports the loss rather than claiming historical coverage.
-If the log cannot be read, an empty rebuild is not committed. Preserve the
-counter, evidence ledger and retained log together. With neither RPC and no
-unresolved evidence, initial ledger creation stays silent; existing evidence
-continues to alert when both RPCs disappear.
+If the counter exists and the ledger is missing, unreadable or invalid,
+evaluation durably stores `"recovery_incomplete": true` in the rebuilt ledger,
+using the same fsynced atomic commit. An empty rebuild is not healthy evidence.
+`blockkey-evidence` repeats **every run**, even when both RPCs are absent,
+the retained logs are empty or unreadable, or delivery state is lost.
+Previously delivered unplanned alarms remain firing, with an evidence-unavailable
+message if their details cannot be reconstructed; none is marked resolved
+while recovery is incomplete. Successful subsequent collections, a plan edit
+and an apparently complete replay do not acknowledge the loss.
 
-Routine lifecycle and grace checks use the most recent 1024 parsed samples.
-Migration and rollout grace periods measure elapsed UTC duration; sequence
-alone determines sample order. RPC errors do not erase elapsed evidence,
-while a validated migration or a completed/reversed rollout resets its timer.
-Retain at least two hours of history when rotating; retain all history
-needed to reconstruct unresolved evidence if the ledger is lost.
+Reconstruction reads only `blockkeys.log.1` then `blockkeys.log`, in sequence
+order. Historical pending changes are evidence again regardless of today's
+plan. The existing higher-tip/same-height removal rules still apply during
+replay; historical approval is never inferred from today's plan. Bounded logs
+may not cover lost evidence, and a fresh sample cannot prove that absent
+history never contained an unresolved change. Recovery stays incomplete until
+the operator restores a trusted ledger without the incomplete flag, or
+explicitly resets the evidence. Preserve the counter, ledger and both logs
+together.
+
+For recovery, stop scheduled and manual observe Jobs and wait for them to
+finish before accessing the mounted observation volume. Prefer restoring
+`/observe/blockkey-evidence.json` from a trusted backup whose checkpoint does
+not exceed `/observe/blockkey-sequence`. Do not remove the incomplete flag
+as an acknowledgement of lost history.
+
+If the evidence cannot be restored, investigate and explicitly acknowledge
+discarding all earlier unplanned-change evidence. With Jobs still stopped
+and the volume mounted at `/observe`, create a reset marker containing the
+**current counter's JSON integer**:
+
+```sh
+cp /observe/blockkey-sequence /observe/blockkey-evidence-reset
+sync
+```
+
+Resume the observer. Before reserving its next sequence, the collector takes
+the alert lock, requires the marker to equal the current counter, atomically
+writes an empty ledger at that checkpoint, and removes the marker. A stale,
+malformed or non-integer marker fails collection without resetting anything;
+recheck the counter before replacing it. The counter itself is never reset.
+Any unplanned change still visible in the next fresh sample alerts again.
+A reset explicitly permits prior alarms to resolve.
+
+Routine lifecycle and grace checks use the most recent 1024 parsed samples
+from the two bounded logs. Migration and rollout grace periods measure
+elapsed UTC duration; sequence alone determines sample order. RPC errors do
+not erase elapsed evidence, while validated migration or a completed/reversed
+rollout resets its timer. The independent ledger carries unresolved evidence
+past log rotation; retained logs alone are not a complete recovery archive.
 
 `last_change` contains no record hash and describes only the current anchor.
 A completion notice therefore needs a matching pending record at that same
@@ -691,9 +759,11 @@ logs, delivery/evidence files and plans, and replaces the webhook and
 heartbeat. It also extracts the collector from `observe.sh` to check durable
 counter allocation and fsync ordering. Fixtures cover independent and
 combined file loss, unreadable storage, clock rollback followed by restart
-and RPC failure, plans added after an alert, deep plan nesting, and real
-reorganizations below the old tip. It does not contact nodes, Slack or
-Kubernetes.
+and RPC failure, plans added after an alert, deep plan nesting, persistent
+incomplete recovery and sequence-named resets, lower-tip removal with current
+orphan proof, a huge sequence followed by normal samples, two-file rotation
+and oversized legacy logs, and ordinary delivery/heartbeat before new work.
+It does not contact nodes, Slack or Kubernetes.
 
 The webhook is optional; without it `alert.py` prints what it would have sent
 and records no delivery, so the first run after the Secret appears posts
@@ -718,21 +788,22 @@ kubectl -n ark0 create job alert-test --from=cronjob/ark0-observe --dry-run=clie
 
 What this cannot report is its own absence: with the host or the cluster
 down, or the observe CronJob not running at all, nothing runs `alert.py`.
-That takes a monitor outside the cluster. A run that gets to the end, one
-whose evaluation failed included, then fetches the URL in the Secret's
+That takes a monitor outside the cluster. After ordinary alert delivery,
+including an ordinary evaluation failure, the run fetches the URL in the Secret's
 `heartbeat-url` key, and a heartbeat service alerts when the fetches stop. On
 this cluster that is a check on healthchecks.io which expects a fetch every
 ten minutes and allows 30 minutes' grace, so a stop is reported about 40
 minutes after the last fetch that arrived, through a Slack webhook of its
 own. The heartbeat
-says only that the job runs to the end; that the webhook works is what
+says only that the ordinary alert phase reached its end, not that block key
+collection or evaluation succeeded; that the webhook works is what
 `alert.py --test` checks. The key is optional like the Secret, and a Secret
 without it leaves the job as it was. Its URL is a credential too: it is
 fetched with a plain GET and never printed, and a failed fetch is logged by
 its error class and HTTP status only and made again by the next run. Each
-network step of the fetch may take ten seconds, and it comes after
-everything else the run does, so a fetch slow enough to meet the Job's
-two-minute deadline costs only its own ping and marks that Job failed; a Job
+network step of the fetch may take ten seconds. It runs before block key
+work; a fetch slow enough to meet the Job's two-minute deadline marks that Job
+failed after ordinary alert delivery. A Job
 past its deadline is not retried, so no line is written twice. To add the key
 to the Secret created above, from a file:
 
