@@ -247,9 +247,9 @@ def fake_signer(env, name, body):
     """A stand-in for signet-slh-sign, executable from its creation (no chmod)."""
     path = os.path.join(env.tmp, name)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
-    os.write(fd, (f"#!{sys.executable}\nimport os, sys, time\n"
-                  f"sys.path.insert(0, {os.path.join(env.src, 'test', 'functional')!r})\n{body}\n").encode())
-    os.close(fd)
+    with os.fdopen(fd, "wb") as f:
+        f.write((f"#!{sys.executable}\nimport os, sys, time\n"
+                 f"sys.path.insert(0, {os.path.join(env.src, 'test', 'functional')!r})\n{body}\n").encode())
     return path
 
 
@@ -262,7 +262,9 @@ def test_signer_faults(env):
     os.execv({real!r}, [{real!r}] + sys.argv[1:])
 """
     signers = {
-        "a signer that hangs": (fake_signer(env, "sleeper", pubkey_answer + f"open({pidfile!r}, 'w').write(str(os.getpid())); time.sleep(600)"),
+        "a signer that hangs": (fake_signer(env, "sleeper", pubkey_answer + f"""with open({pidfile!r}, "w") as f:
+    f.write(str(os.getpid()))
+time.sleep(600)"""),
                                 "did not finish within 2 s"),
         "half a signature, exit 1": (fake_signer(env, "half", pubkey_answer + f"""msg = sys.stdin.read()
 import subprocess

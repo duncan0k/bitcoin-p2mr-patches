@@ -193,6 +193,7 @@ def unit_checks(src):
         test_full_template_unit(m, keys)
         test_boundary_unit(m, keys, following)
         test_recovery_unit(src, keys, following)
+        test_recovery_approval_unit(src, keys, following)
         test_trial_unit(m, keys)
         test_legacy_parity_unit(m)
     print("unit checks passed", flush=True)
@@ -448,7 +449,9 @@ def test_recovery_unit(src, keys, following):
         raw = block.serialize().hex()
         path = os.path.join(m.BLOCK_ATTEMPTS, block.hash_hex + ".json")
 
-        # Each refusal is replayed even when the node has no invalid tip.
+        with open(m.LANDING_ALLOWLIST, "w") as f:
+            f.write(record_hash + "\n")
+        # An approved attempt recovers each refusal even without an invalid tip.
         for refusal in ("bad-signet-pqblk", "bad-signet-slhblk", "bad-signet-keyland", "duplicate-invalid"):
             m.remember_attempt(block, template(), info, "land")
             fresh = unit_module(src, directory)
@@ -478,14 +481,18 @@ def test_recovery_unit(src, keys, following):
             with open(path) as f:
                 check(json.load(f)["result"] == refusal, "invalid-tip recovery preserves the original durable refusal reason")
             os.unlink(m.MANUAL_LAPSE)
-            # Also cover a crash after the result write but before the marker.
-            with patch.object(fresh, "cli_stdin", side_effect=AssertionError("completed refusal was resubmitted")):
+            # A known refusal still restores its marker after approval is withdrawn.
+            os.unlink(m.LANDING_ALLOWLIST)
+            with patch.object(fresh, "cli_stdin", side_effect=AssertionError("completed refusal was resubmitted")), \
+                    patch.object(fresh, "signing_keys", side_effect=AssertionError("known refusal needed a signing key")):
                 fresh.recover_attempts(info)
             check(fresh.lapse_requested(record_hash), "a durable refusal restores a lost lapse marker without resubmitting")
             os.unlink(m.MANUAL_LAPSE)
+            with open(m.LANDING_ALLOWLIST, "w") as f:
+                f.write(record_hash + "\n")
 
-        # A crash before submitblock reuses the exact candidate, without keys or
-        # fresh assembly. A known valid duplicate is also a completed attempt.
+        # An approved replay checks the following keys and reuses the exact
+        # candidate without reassembly. A valid duplicate also finishes it.
         for step in ("intent", "land"):
             info["next_block"]["step"] = step
             info["pending"]["effective_height"] = H5 + (step == "intent")
@@ -494,10 +501,12 @@ def test_recovery_unit(src, keys, following):
                 attempt = m.remember_attempt(candidate, template(), info, step)
                 fresh = unit_module(src, directory)
                 with patch.object(fresh, "cli_stdin", return_value=response) as submit, \
-                        patch.object(fresh, "signing_keys", side_effect=AssertionError("replay needed a signing key")), \
+                        patch.object(fresh, "signing_keys", return_value=b"secret") as selected, \
+                        patch.object(fresh, "cli_json", return_value=[]), \
                         patch.object(fresh, "prepare_key_block", side_effect=AssertionError("replay assembled another block")):
                     outcome = fresh.mine_key_block(template(), info, ())
                 submit.assert_called_once_with("submitblock", attempt["block_hex"], wallet=False)
+                selected.assert_called_once_with(following)
                 with open(os.path.join(m.BLOCK_ATTEMPTS, candidate.hash_hex + ".json")) as f:
                     saved = json.load(f)
                 check(outcome == (attempt["block_hex"], candidate.hash_hex, None) and saved["result"] == response
@@ -508,11 +517,13 @@ def test_recovery_unit(src, keys, following):
         info["next_block"]["step"] = "land"
         info["pending"]["effective_height"] = H5
         m.remember_attempt(block, template(), info, "land")
-        with patch.object(m, "cli_stdin", side_effect=RuntimeError("RPC unavailable")):
+        with patch.object(m, "cli_stdin", side_effect=RuntimeError("RPC unavailable")), \
+                patch.object(m, "signing_keys", return_value=b"secret"), patch.object(m, "cli_json", return_value=[]):
             check(raises(lambda: m.mine_key_block(template(), info, ()), "RPC unavailable"), "a temporary replay RPC error exits")
         with open(path) as f:
             check("result" not in json.load(f) and not m.lapse_requested(record_hash), "an uncertain RPC outcome stays unfinished without lapsing")
-        with patch.object(m, "cli_stdin", return_value="high-hash"):
+        with patch.object(m, "cli_stdin", return_value="high-hash"), \
+                patch.object(m, "signing_keys", return_value=b"secret"), patch.object(m, "cli_json", return_value=[]):
             check(m.recover_attempts(info)[2] == "high-hash" and not m.lapse_requested(record_hash),
                   "an unrelated replay rejection records its outcome without lapsing")
 
@@ -534,16 +545,68 @@ def test_recovery_unit(src, keys, following):
         changed.nTime += 1
         attempt["block_hex"] = changed.serialize().hex()
         m.write_state(path, json.dumps(attempt) + "\n")
-        with patch.object(m, "cli_stdin", side_effect=AssertionError("a different stored block was submitted")):
+        with patch.object(m, "cli_stdin", side_effect=AssertionError("a different stored block was submitted")), \
+                patch.object(m, "signing_keys", return_value=b"secret"), patch.object(m, "cli_json", return_value=[]):
             check(raises(lambda: m.recover_attempts(info), "does not match") and not m.lapse_requested(record_hash),
                   "the stored block hash must match its own attempt before replay")
 
         attempt = m.remember_attempt(block, template(), info, "land")
         del attempt["block_hex"]
         m.write_state(path, json.dumps(attempt) + "\n")
-        with patch.object(m, "cli_json", return_value=[]):
+        with patch.object(m, "cli_json", return_value=[]), patch.object(m, "signing_keys", return_value=b"secret"):
             check(raises(lambda: m.recover_attempts(info), "no stored block") and not m.lapse_requested(record_hash),
                   "an old identity-only unfinished attempt cannot fabricate a refusal or a replacement block")
+
+
+def test_recovery_approval_unit(src, keys, following):
+    from contextlib import ExitStack
+    from test_framework.messages import CBlock, from_hex
+    from test_framework.signet_keys import signet_key_next
+    for step in ("intent", "land"):
+        for reason in ("allowlist", "missing", "manual"):
+            with unit_directory() as directory:
+                m = unit_module(src, directory)
+                with m.producer_lock():
+                    pass
+                info = state(keys)
+                record_hash = "ab" * 32
+                info["pending"] = {"effective_height": H5 + (step == "intent"), "record_sha256": record_hash}
+                info["next_block"].update(step=step, announce=key_set(following), landing=key_set(following))
+                with open(m.LANDING_ALLOWLIST, "w") as f:
+                    f.write(record_hash + "\n")
+                candidate, _ = m.prepare_key_block(template(), b"\x51", info, intent=step == "intent", land=step == "land")
+                attempt = m.remember_attempt(candidate, template(), info, step)
+                if reason == "allowlist":
+                    os.unlink(m.LANDING_ALLOWLIST)
+                if reason == "manual":
+                    with open(m.MANUAL_LAPSE, "w"):
+                        pass
+                fresh = unit_module(src, directory)
+                events = []
+                with ExitStack() as stack:
+                    for p in fake_assembly(fresh, info, template(), events):
+                        stack.enter_context(p)
+                    if reason == "missing":
+                        stack.enter_context(patch.object(fresh, "signing_keys",
+                                                        side_effect=lambda k: None if k == following else b"secret"))
+                    stack.enter_context(patch.object(fresh, "invalid_landing",
+                                                    side_effect=AssertionError("lost approval checked a refusal")))
+                    stack.enter_context(patch.object(fresh, "record_attempt_result",
+                                                    side_effect=AssertionError("lost approval wrote a node outcome")))
+                    stack.enter_context(patch.object(fresh, "remember_refused_landing",
+                                                    side_effect=AssertionError("lost approval wrote a refusal")))
+                    alerts = stack.enter_context(patch.object(fresh, "alert"))
+                    signed = stack.enter_context(patch.object(fresh, "sign_key_block"))
+                    raw, block_hash, result = fresh.mine_key_block(template(), info, ())
+                block = from_hex(CBlock(), raw)
+                check(result is None and block_hash != candidate.hash_hex and raw != attempt["block_hex"]
+                      and events.count("submitblock") == 1 and not block.nVersion & 0x60 and signet_key_next(block) is None
+                      and signed.call_args.args[3] == keys, f"{step} {reason}: restart submits only an ordinary block with P")
+                with open(os.path.join(m.BLOCK_ATTEMPTS, candidate.hash_hex + ".json")) as f:
+                    saved = json.load(f)
+                check(saved == attempt and fresh.lapse_requested(record_hash) == (reason == "manual"),
+                      f"{step} {reason}: the saved attempt remains unfinished without a refusal or new lapse marker")
+                alerts.assert_called_once_with(f"{step} not authorized or new keys unavailable; letting this change lapse")
 
 
 def test_trial_unit(m, current):
@@ -932,6 +995,65 @@ def test_full_template(env):
     env.start()
 
 
+def test_recovery_approval(env):
+    """A saved boundary candidate still needs approval and N at restart."""
+    from test_framework.signet_keys import SignetKeySet
+    original = SignetKeySet(env.pq_pubkey, env.slh_pubkey)
+    target = env.following if env.keys == original else original
+    for step, reason in (("intent", "allowlist"), ("land", "allowlist"), ("land", "missing"), ("intent", "approved")):
+        tx, effective = env.change(target)
+        check(env.module().mine_block([tx.serialize().hex()])[2] is None, f"{step} {reason}: change included")
+        env.approve()
+        env.until(effective - (2 if step == "intent" else 1))
+        module = env.module()
+        info = module.block_key_info()
+        before = set(os.listdir(module.BLOCK_ATTEMPTS))
+        code = (f"import os, sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); "
+                "from test_m4b_producer import load_ark0; from test_m5k_producer import crash_before_submit; "
+                "crash_before_submit(load_ark0(dict(os.environ)))")
+        p = subprocess.run([sys.executable, "-B", "-c", code], env=env.producer_env(),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        check(p.returncode == -9 and env.height() == info["tip_height"] and not module.lapse_requested(info["pending"]["record_sha256"]),
+              f"{step} {reason}: process stops before submission without a refusal: {p.stderr.decode()[-400:]}")
+        created = set(os.listdir(module.BLOCK_ATTEMPTS)) - before
+        check(len(created) == 1, "the pre-submit crash leaves exactly one durable candidate")
+        attempt_path = os.path.join(module.BLOCK_ATTEMPTS, created.pop())
+        with open(attempt_path) as f:
+            attempt = json.load(f)
+        check("result" not in attempt and attempt["block_hex"]
+              and module.attempt_matches(attempt, attempt["block_hash"], info, step),
+              f"{step} {reason}: the complete candidate remains unfinished")
+        target_file = os.path.join(env.key_dir, "current" if target.mldsa44 == env.pq_pubkey else "new")
+        if reason == "allowlist":
+            os.unlink(module.LANDING_ALLOWLIST)
+        if reason == "missing":
+            shutil.move(target_file, os.path.join(env.tmp, "saved.seed"))
+        p = env.mine(1)
+        check(p.returncode == 0, f"{step} {reason}: restarted producer advances: {p.stderr.decode()[-400:]}")
+        approved = reason == "approved"
+        verify_block(env, env.block(), intent=approved, following=target if approved else None)
+        with open(attempt_path) as f:
+            outcome = json.load(f)
+        if approved:
+            check(env.block().hash_hex == attempt["block_hash"] and outcome["result"] in ("", "duplicate"),
+                  "an approved saved intent is replayed byte for byte")
+        else:
+            check(env.block().hash_hex != attempt["block_hash"] and outcome == attempt and p.stderr.count(b"ALERT:") == 1
+                  and not module.lapse_requested(attempt["record_sha256"]),
+                  f"{step} {reason}: no replay, exactly one alert and no recorded refusal")
+        if reason == "missing":
+            shutil.move(os.path.join(env.tmp, "saved.seed"), target_file)
+        env.until(effective)
+        verify_block(env, env.block(), land=approved, following=target if approved else None)
+        last_change = json.loads(env.cli("getblockkeyinfo"))["last_change"]
+        check(last_change["height"] == effective and last_change["result"] == ("landed" if approved else "lapsed"),
+              f"{step} {reason}: the node records the expected change outcome")
+        if approved:
+            env.keys, target = target, env.keys
+        env.until(effective + 1)
+        verify_block(env, env.block())
+
+
 def test_producer_boundary(env):
     """Fresh processes at E-2/E-1/E/E+1, denials, restarts and transient faults."""
     # Both ML-DSA seeds remain available for alternating changes.
@@ -1109,6 +1231,7 @@ def main():
         env.setup_chain()
         test_full_template(env)
         test_anchor_reorg(env)
+        test_recovery_approval(env)
         test_producer_boundary(env)
     finally:
         env.stop()
