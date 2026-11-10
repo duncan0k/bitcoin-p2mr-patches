@@ -243,7 +243,9 @@ def full_template_tx(outpoint, value, witness_script, weight):
     from test_framework.messages import CTransaction, CTxIn, CTxInWitness, CTxOut
     tx = CTransaction()
     tx.vin = [CTxIn(outpoint)]
-    tx.vout = [CTxOut(value - 100000, b"\x51")]
+    # A P2WSH output: with a bare OP_TRUE the transaction has 61 non-witness bytes, and the
+    # mempool refuses any below 65 (tx-size-small), even with -acceptnonstdtxn.
+    tx.vout = [CTxOut(value - 100000, b"\x00\x20" + hashlib.sha256(witness_script).digest())]
     tx.wit.vtxinwit = [CTxInWitness()]
     stack = tx.wit.vtxinwit[0].scriptWitness.stack = [b""] * 23 + [witness_script]
     for i in range(23):
