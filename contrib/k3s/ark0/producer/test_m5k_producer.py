@@ -630,7 +630,8 @@ class M5Env(Env):
     def setup_chain(self):
         from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut
         from test_framework.signet_keys import signet_key_anchor_script
-        self.cli("createwallet", "ark0", "false", "true")
+        # The node restarts with the block key rules below; as on node A, the wallet loads at every start.
+        self.cli("-named", "createwallet", "wallet_name=ark0", "disable_private_keys=false", "blank=true", "load_on_startup=true")
         desc = f"multi(1,{self.wif})"
         desc += "#" + json.loads(self.cli("getdescriptorinfo", desc))["checksum"]
         result = json.loads(self.cli("-rpcwallet=ark0", "importdescriptors", json.dumps([{"desc": desc, "timestamp": "now"}])))
