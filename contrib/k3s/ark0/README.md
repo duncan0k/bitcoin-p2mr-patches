@@ -219,8 +219,12 @@ fs="$(findmnt -n -o FSTYPE --target "$d")" || fail "findmnt"
 [ "$(printf '%s\n' "$fs" | tail -n 1)" = tmpfs ] || fail "$d is not on tmpfs"
 head -c 48 /dev/urandom > "$d/key" || fail "key generation"
 signet-slh-sign -pubkey "$d/key" > "$d/pub" || fail "signet-slh-sign -pubkey"
-python3 -c 'import hashlib, sys; print(hashlib.sha256(bytes.fromhex(open(sys.argv[1]).read())).hexdigest())' "$d/pub" \
-  || fail "public key hash"
+python3 - "$d/pub" <<'PY' || fail "public key hash"
+import hashlib
+import sys
+with open(sys.argv[1]) as f:
+    print(hashlib.sha256(bytes.fromhex(f.read())).hexdigest())
+PY
 # ^ ARK0_SLH_BLOCK_KEY_SHA256; the runbook and the release notes give the same SHA256
 #
 # The three backups go here, as the runbook records (option (b) above).
@@ -306,9 +310,13 @@ against a local node of the M4-B build and checks that and every gate.
    block hash, parent hash, height, record fingerprint and step. Submission
    outcomes are also written atomically and fsynced. At startup it resubmits an
    unfinished attempt only when its hash, current parent, height, pending record
-   and step match. Acceptance or a valid duplicate finishes the attempt; a
-   landing-related refusal durably lapses the change even if the node forgot
-   its invalid flag or never indexed the block. An absent outcome alone never
+   and step match. Replay applies the same current allowlist, manual lapse,
+   landing refusal and following signing key checks as a new block; if approval
+   is withdrawn or keys are missing, it leaves the attempt unfinished, emits one
+   ALERT and produces an ordinary block without recording a refusal.
+   Acceptance or a valid duplicate finishes the attempt; a landing-related
+   refusal durably lapses the change even if the node forgot its invalid flag
+   or never indexed the block. An absent outcome alone never
    means refusal: a crash before submission can still land the saved block.
    An invalid landing tip at E on the current parent only lapses the change
    when all identity fields match its own recorded landing attempt. Older
