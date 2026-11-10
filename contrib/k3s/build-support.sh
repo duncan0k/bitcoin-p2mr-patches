@@ -3,41 +3,10 @@
 # Publication helpers shared by the launcher, the build and the image scripts.
 # Sourced, never executed. No cluster or build is needed to exercise them.
 
-validate_publish_root() {
-    local root="$1" name
-    case "$root" in
-        /work|/work/*) ;;
-        *) echo "PUBLISH_ROOT must be /work or an absolute path below it" >&2; return 1 ;;
-    esac
-    # Keep the spelling unambiguous, including when put into sed and YAML.
-    case "$root" in
-        *[!a-zA-Z0-9_./-]*|*..*|*/./*|*/.|*//*|*/)
-            echo "PUBLISH_ROOT must use plain path components, with no .., dot component or trailing slash" >&2
-            return 1
-            ;;
-    esac
-    name="${root#/work/}"
-    name="${name%%/*}"
-    case "$name" in
-        src|ccache|test-cache|test-tmp|patches|out|logs|archive|archives|runs|img|imgctx)
-            echo "PUBLISH_ROOT is inside a directory reserved for build state: /work/$name" >&2
-            return 1
-            ;;
-    esac
-    if [ -n "${CCACHE_DIR:-}" ]; then
-        case "$root/" in
-            "${CCACHE_DIR%/}/"*) echo "PUBLISH_ROOT is inside CCACHE_DIR" >&2; return 1 ;;
-        esac
-    fi
-}
-
-# A different spelling must not lead back into the default context or source.
-# Run on the volume as well as checking the spelling on the launcher. realpath
-# -m also checks existing parents when the new directories do not exist yet.
+# Refuse aliases even when the last components do not exist yet.
 check_publish_paths() {
-    local root="$1" path resolved
-    for path in "$root" "$root/out/bin" "$root/imgctx/node/bin" \
-                "$root/imgctx/node/Dockerfile.node" "$root/imgctx/miner" "$root/img"; do
+    local path resolved
+    for path; do
         resolved="$(realpath -m -- "$path")" || return 1
         [ "$resolved" = "$path" ] || {
             echo "publish path resolves somewhere else: $path -> $resolved" >&2
@@ -46,101 +15,45 @@ check_publish_paths() {
     done
 }
 
-# publish_binaries <root> <staged bin> <provenance> <default Dockerfile.node>
-# The caller has already decided whether this run passed. Explicit returns
-# also keep a failed copy fatal when a test calls this function in a condition.
-publish_binaries() {
-    local root="$1" stage="$2" prov="$3" dockerfile="$4" file b
-    local published="$1/out/bin" ctx="$1/imgctx/node"
-    check_publish_paths "$root" || return 1
-    mkdir -p "$published" "$ctx/bin" || return 1
-    # Invalidate both destinations before changing a single binary. In
-    # particular the context marker must not survive a failed or interrupted cp.
-    rm -f "$published/PROVENANCE.txt" "$ctx/PROVENANCE.txt" || return 1
-    rm -f "$published"/* "$ctx/bin"/* || return 1
-    for file in "$stage"/*; do
-        # A reused run id can leave a marker in STAGE. Never copy it early.
-        [ "${file##*/}" != PROVENANCE.txt ] || continue
-        cp -p -- "$file" "$published/" || return 1
-    done
-    for b in bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet; do
-        if [ -f "$stage/$b" ]; then
-            cp -p -- "$stage/$b" "$ctx/bin/$b" || return 1
-        fi
-    done
-    if [ "$ctx/Dockerfile.node" != "$dockerfile" ]; then
-        cp -p -- "$dockerfile" "$ctx/Dockerfile.node" || return 1
-    fi
-    install -m 0644 "$prov" "$stage/PROVENANCE.txt" || return 1
-    # Rename complete markers into place; an interrupted install must not leave
-    # a partially written file that already says result: pass.
-    for file in "$published" "$ctx"; do
-        rm -f "$file/.PROVENANCE.txt.tmp" || return 1
-        install -m 0644 "$prov" "$file/.PROVENANCE.txt.tmp" || return 1
-        mv -f -- "$file/.PROVENANCE.txt.tmp" "$file/PROVENANCE.txt" || return 1
-    done
-}
-
-# The helper pod has bash and coreutils but no git. Resolve the HEAD of the
-# clone there from its loose ref or packed-refs, including detached HEADs.
-# This reads only git metadata, never a source file that could contain keys.
-built_tree_head() {
-    local src="$1" gitdir="$1/.git" head ref hash name rest
-    [ -d "$gitdir" ] || { echo "no git clone at $src" >&2; return 1; }
-    head="$(cat "$gitdir/HEAD")" || return 1
-    case "$head" in
-        "ref: "*)
-            ref="${head#ref: }"
-            case "$ref" in
-                refs/*) ;;
-                *) echo "invalid HEAD ref at $src" >&2; return 1 ;;
-            esac
-            case "$ref" in
-                *..*|*[!a-zA-Z0-9_./-]*) echo "invalid HEAD ref at $src" >&2; return 1 ;;
-            esac
-            if [ -f "$gitdir/$ref" ]; then
-                head="$(cat "$gitdir/$ref")" || return 1
-            else
-                head=""
-                if [ -f "$gitdir/packed-refs" ]; then
-                    while read -r hash name rest; do
-                        if [ "$name" = "$ref" ]; then head="$hash"; break; fi
-                    done < "$gitdir/packed-refs"
-                fi
-            fi
+validate_publish_root() {
+    local root="$1" work="${WORK:-/work}" name
+    shift
+    case "$work" in
+        /*) ;;
+        *) echo "WORK must be an absolute path" >&2; return 1 ;;
+    esac
+    case "$work" in
+        /|*[!a-zA-Z0-9_./-]*|*__*|*//*|*/.|*/./*|*/..|*/../*|*/)
+            echo "WORK must use plain path components, with no dot components, trailing slash or template tokens" >&2
+            return 1
             ;;
     esac
-    case "$head" in
-        ""|*[!0-9a-fA-F]*) echo "no head commit at $src" >&2; return 1 ;;
-    esac
-    case "${#head}" in
-        40|64) printf '%s\n' "$head" ;;
-        *) echo "invalid head commit at $src" >&2; return 1 ;;
-    esac
-}
-
-require_built_tree_head() {
-    local src="$1" prov="$2" head built_head="" line
-    [ -f "$prov" ] || { echo "no PROVENANCE.txt at $prov" >&2; return 1; }
-    while IFS= read -r line; do
-        if [[ "$line" =~ ^head[[:space:]]*:[[:space:]]*([0-9a-fA-F]{40}|[0-9a-fA-F]{64})[[:space:]]*$ ]]; then
-            built_head="${BASH_REMATCH[1]}"
-            break
-        fi
-    done < "$prov"
-    [ -n "$built_head" ] || { echo "no head commit in $prov" >&2; return 1; }
-    head="$(built_tree_head "$src")" || return 1
-    [ "$head" = "$built_head" ] || {
-        echo "BUILT_TREE HEAD $head differs from the binaries' head $built_head in $prov" >&2
-        return 1
-    }
+    if [ "$root" != "$work" ]; then
+        case "$root" in
+            "$work/pub/"*) name="${root#"$work/pub/"}" ;;
+            *) echo "PUBLISH_ROOT must be WORK ($work) or $work/pub/<name>" >&2; return 1 ;;
+        esac
+        [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || {
+            echo "PUBLISH_ROOT name must match [a-z0-9][a-z0-9-]*" >&2
+            return 1
+        }
+    fi
+    check_publish_paths "$root" "$root/out/bin" "$root/out/bin/PROVENANCE.txt" \
+        "$root/out/miner" "$root/out/miner/PROVENANCE.txt" \
+        "$root/imgctx/node/bin" "$root/imgctx/node/Dockerfile.node" \
+        "$root/imgctx/node/PROVENANCE.txt" "$root/imgctx/miner" "$root/img" "$@"
 }
 
 # Defaults derived from PUBLISH_ROOT. An explicit CONTEXT_ROOT keeps its old
 # meaning: one directory directly under /work, including its tarball layout.
 resolve_publish_context() {
-    PUBLISH_ROOT="${PUBLISH_ROOT:-/work}"
+    WORK="${WORK:-/work}"
+    PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
     validate_publish_root "$PUBLISH_ROOT" || return 1
+    case "$PUBLISH_ROOT" in
+        /work|/work/*) ;;
+        *) echo "image contexts must be on the volume mounted at /work" >&2; return 1 ;;
+    esac
     if [ -n "${CONTEXT_ROOT:-}" ]; then
         case "$CONTEXT_ROOT" in
             img|-*|*[!a-z0-9-]*)
@@ -159,41 +72,292 @@ resolve_publish_context() {
             POD_PREFIX="kaniko"
             IMG_SUBPATH="img"
         else
-            # Hash the full path so nested roots cannot share a pod name.
             POD_PREFIX="$(printf '%s' "$PUBLISH_ROOT" | sha256sum)" || return 1
             POD_PREFIX="kaniko-${POD_PREFIX:0:12}"
             IMG_SUBPATH="${PUBLISH_ROOT#/work/}/img"
         fi
     fi
     CONTEXT_PATH="/work/$CONTEXT_ROOT"
+    IMG_PATH="/work/$IMG_SUBPATH"
+    validate_publish_root "$PUBLISH_ROOT" "$CONTEXT_PATH" "$IMG_PATH"
 }
 
-# The work volume has bash and coreutils, but the helper pod has no git. Keep
-# this callable there, and in a temporary git clone in test-publish.sh.
-stage_miner_files() {
-    local src="$1" bin="$2" ctx="$3" root="$4" resolved
-    check_publish_paths "$root" || return 1
-    resolved="$(realpath -m -- "$ctx")" || return 1
-    [ "$resolved" = "$ctx" ] || { echo "miner context resolves somewhere else: $ctx" >&2; return 1; }
-    require_built_tree_head "$src" "$bin/PROVENANCE.txt" || return 1
-    [ -f "$src/contrib/signet/miner" ] || { echo "no built tree at $src" >&2; return 1; }
-    [ -x "$bin/bitcoin-cli" ] || { echo "no binaries at $bin" >&2; return 1; }
-    [ -x "$bin/signet-slh-sign" ] || {
-        echo "no signet-slh-sign at $bin: build with the M4-T and M4-B series (PATCH_SETS ending in m4r m4t m4b)" >&2
-        return 1
-    }
+# Keep the existing bare binary names; additional records use miner/ and
+# context/ prefixes so existing release readers still find the same names.
+provenance_sha256() {
+    local prov="$1" name="$2" line hash=""
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^\ \ ([0-9a-f]{64})\ \*(.+)$ ]] && [ "${BASH_REMATCH[2]}" = "$name" ]; then
+            [ -z "$hash" ] || { echo "duplicate hash for $name in $prov" >&2; return 1; }
+            hash="${BASH_REMATCH[1]}"
+        fi
+    done < "$prov"
+    [ -n "$hash" ] || { echo "no hash for $name in $prov; publish again" >&2; return 1; }
+    printf '%s\n' "$hash"
+}
+
+verify_file_hash() {
+    local prov="$1" name="$2" file="$3" expected actual
+    check_publish_paths "$file" || return 1
+    [ -f "$file" ] || { echo "missing published file: $file" >&2; return 1; }
+    expected="$(provenance_sha256 "$prov" "$name")" || return 1
+    actual="$(sha256sum < "$file")" || return 1
+    [ "${actual%% *}" = "$expected" ] || { echo "sha256 differs from $prov: $file" >&2; return 1; }
+}
+
+# Hash regular files recursively, without following links. The optional names
+# are temporary markers owned by the caller, never image inputs.
+write_file_hashes() (
+    local dir="$1" prefix="$2" file relative hash ignored skip
+    shift 2
+    shopt -s globstar dotglob nullglob
+    for file in "$dir"/**; do
+        [ ! -L "$file" ] || { echo "symbolic link in published files: $file" >&2; return 1; }
+        [ ! -d "$file" ] || continue
+        relative="${file#"$dir/"}"
+        skip=0
+        for ignored in PROVENANCE.txt "$@"; do
+            [ "$relative" != "$ignored" ] || skip=1
+        done
+        [ "$skip" = 0 ] || continue
+        [ -f "$file" ] || { echo "not a regular published file: $file" >&2; return 1; }
+        hash="$(sha256sum < "$file")" || return 1
+        printf '  %s *%s%s\n' "${hash%% *}" "$prefix" "$relative"
+    done
+)
+
+# Check both directions: every file needs a record, and every record needs a
+# file. Only PROVENANCE.txt itself is excluded from its own checksum list.
+verify_published_files() (
+    local dir="$1" prov="$2" prefix="$3" line name relative file actual count=0
+    local -A hashes=()
+    check_publish_paths "$dir" "$prov" || return 1
+    [ -f "$prov" ] || { echo "no PROVENANCE.txt at $prov; publish again" >&2; return 1; }
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^\ \ ([0-9a-f]{64})\ \*(.+)$ ]]; then
+            actual="${BASH_REMATCH[1]}"
+            name="${BASH_REMATCH[2]}"
+            [[ "$name" = "$prefix"* ]] || continue
+            relative="${name#"$prefix"}"
+            case "$relative" in
+                ""|/*|*[!a-zA-Z0-9_./-]*|*//*|.|./*|*/./*|*/.|..|../*|*/../*|*/..)
+                    echo "invalid published file name in $prov" >&2; return 1 ;;
+            esac
+            [ -z "${hashes[$relative]+present}" ] || { echo "duplicate hash for $name in $prov" >&2; return 1; }
+            hashes["$relative"]="$actual"
+            check_publish_paths "$dir/$relative" || return 1
+            [ -f "$dir/$relative" ] || { echo "missing published file: $dir/$relative" >&2; return 1; }
+            count=$((count + 1))
+        fi
+    done < "$prov"
+    [ "$count" -gt 0 ] || { echo "no $prefix hashes in $prov; publish again" >&2; return 1; }
+    shopt -s globstar dotglob nullglob
+    for file in "$dir"/**; do
+        [ ! -L "$file" ] || { echo "symbolic link in published files: $file" >&2; return 1; }
+        [ ! -d "$file" ] || continue
+        [ "$file" != "$dir/PROVENANCE.txt" ] || continue
+        relative="${file#"$dir/"}"
+        [ -f "$file" ] || { echo "not a regular published file: $file" >&2; return 1; }
+        [ -n "${hashes[$relative]+present}" ] || { echo "no hash for $prefix$relative in $prov; publish again" >&2; return 1; }
+        actual="$(sha256sum < "$file")" || return 1
+        [ "${actual%% *}" = "${hashes[$relative]}" ] || { echo "sha256 differs from $prov: $file" >&2; return 1; }
+    done
+)
+
+# Inspect the build tree, then copy the committed blobs. A checkout changing
+# after the check cannot change the bytes published for the recorded commit.
+snapshot_miner_files() {
+    local src="$1" dest="$2" head="$3" dirty entries mode kind object path
+    local -a paths=(contrib/signet/miner test/functional/test_framework)
+    dirty="$(git -C "$src" status --porcelain --untracked-files=all -- "${paths[@]}")" || return 1
+    [ -z "$dirty" ] || { echo "miner source paths have changes against HEAD; not publishing" >&2; return 1; }
+    git -C "$src" diff --quiet "$head" -- "${paths[@]}" \
+        || { echo "miner source paths differ from the recorded head; not publishing" >&2; return 1; }
+    entries="$(git -C "$src" ls-tree -r "$head" -- "${paths[@]}")" || return 1
+    [ -n "$entries" ] || { echo "no miner files at $src" >&2; return 1; }
+    while read -r mode kind object path; do
+        case "$mode:$kind:$path" in
+            100644:blob:*|100755:blob:*) ;;
+            *) echo "miner source is not a regular tracked file" >&2; return 1 ;;
+        esac
+        case "$path" in
+            *[!a-zA-Z0-9_./-]*|*/__pycache__/*) echo "invalid miner source path" >&2; return 1 ;;
+        esac
+        mkdir -p -- "$dest/${path%/*}" || return 1
+        git -C "$src" cat-file blob "$object" > "$dest/$path" || return 1
+        chmod "${mode#100}" "$dest/$path" || return 1
+    done <<< "$entries"
+    [ -f "$dest/contrib/signet/miner" ] && [ -d "$dest/test/functional/test_framework" ] \
+        || { echo "incomplete miner source paths at $src" >&2; return 1; }
+}
+
+# publish_binaries <root> <staged bin> <provenance> <default Dockerfile.node> <tree>
+# Explicit returns keep failures fatal when called in a test condition too.
+publish_binaries() {
+    local root="$1" stage="$2" prov="$3" dockerfile="$4" src="$5" file b head="" line
+    local published="$1/out/bin" ctx="$1/imgctx/node" miner="$1/out/miner"
+    validate_publish_root "$root" "$stage" "$prov" "$dockerfile" \
+        "$published/.PROVENANCE.txt.tmp" "$ctx/.PROVENANCE.txt.tmp" "$miner/.PROVENANCE.txt.tmp" || return 1
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^head[[:space:]]*:[[:space:]]*([0-9a-fA-F]{40}|[0-9a-fA-F]{64})[[:space:]]*$ ]]; then
+            head="${BASH_REMATCH[1]}"
+        fi
+    done < "$prov"
+    [ -n "$head" ] || { echo "no head commit in $prov" >&2; return 1; }
+    mkdir -p "$published" "$ctx/bin" "$miner" || return 1
+    # Invalidate every destination before changing any of its inputs.
+    rm -f "$published/PROVENANCE.txt" "$ctx/PROVENANCE.txt" "$miner/PROVENANCE.txt" \
+        "$published/.PROVENANCE.txt.tmp" "$ctx/.PROVENANCE.txt.tmp" "$miner/.PROVENANCE.txt.tmp" || return 1
+    rm -f "$published"/* "$ctx/bin"/* || return 1
+    rm -rf -- "$miner" || return 1
+    mkdir -p "$miner" || return 1
+    for file in "$stage"/*; do
+        [ "${file##*/}" != PROVENANCE.txt ] || continue
+        check_publish_paths "$file" || return 1
+        cp -p -- "$file" "$published/" || return 1
+        verify_file_hash "$prov" "${file##*/}" "$published/${file##*/}" || return 1
+    done
+    for b in bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet; do
+        if [ -f "$published/$b" ]; then
+            cp -p -- "$published/$b" "$ctx/bin/$b" || return 1
+            verify_file_hash "$prov" "$b" "$ctx/bin/$b" || return 1
+        fi
+    done
+    if [ "$ctx/Dockerfile.node" != "$dockerfile" ]; then
+        cp -p -- "$dockerfile" "$ctx/Dockerfile.node" || return 1
+    fi
+    snapshot_miner_files "$src" "$miner" "$head" || return 1
+    cat "$prov" > "$published/.PROVENANCE.txt.tmp" || return 1
+    {
+        echo "miner files         :"
+        write_file_hashes "$miner" miner/ || return 1
+        echo "context files       :"
+        write_file_hashes "$ctx" context/ || return 1
+    } >> "$published/.PROVENANCE.txt.tmp" || return 1
+    install -m 0644 "$published/.PROVENANCE.txt.tmp" "$stage/PROVENANCE.txt" || return 1
+    for file in "$miner" "$ctx"; do
+        install -m 0644 "$published/.PROVENANCE.txt.tmp" "$file/.PROVENANCE.txt.tmp" || return 1
+    done
+    # The node context marker is the last write of a complete publication.
+    for file in "$published" "$miner" "$ctx"; do
+        mv -f -- "$file/.PROVENANCE.txt.tmp" "$file/PROVENANCE.txt" || return 1
+    done
+}
+
+# Default staging needs neither the shared source tree nor git. BUILT_TREE is
+# the deliberate escape hatch for older publications and operator-owned trees.
+stage_miner_files() (
+    local src="$1" bin="$2" ctx="$3" root="$4" mode="$5" b file left right
+    validate_publish_root "$root" "$src" "$bin" "$bin/PROVENANCE.txt" "$ctx" || return 1
+    for file in "$src" "$bin"; do
+        case "$file/" in
+            "$ctx/"*) echo "miner context would replace its own input: $file" >&2; return 1 ;;
+        esac
+    done
+    [ -f "$bin/PROVENANCE.txt" ] || { echo "no PROVENANCE.txt at $bin; publish again" >&2; return 1; }
+    if [ "$mode" = published ]; then
+        [ -f "$src/PROVENANCE.txt" ] && [ -f "$src/contrib/signet/miner" ] \
+            && [ -d "$src/test/functional/test_framework" ] || {
+            echo "published miner files are missing at $src; publish again, or set BUILT_TREE explicitly to a tree you take responsibility for" >&2
+            return 1
+        }
+        left="$(sha256sum < "$src/PROVENANCE.txt")" || return 1
+        right="$(sha256sum < "$bin/PROVENANCE.txt")" || return 1
+        [ "$left" = "$right" ] || {
+            echo "miner files and binaries have different provenance; restore their matching publication, publish again, or set BUILT_TREE explicitly" >&2
+            return 1
+        }
+        verify_published_files "$src" "$src/PROVENANCE.txt" miner/ || return 1
+    else
+        echo "WARNING: BUILT_TREE=$src is not checked; the operator is responsible for this tree." >&2
+    fi
+    [ -f "$src/contrib/signet/miner" ] && [ -d "$src/test/functional/test_framework" ] \
+        || { echo "no miner source files at $src" >&2; return 1; }
+    for b in bitcoin-cli bitcoin-util signet-slh-sign; do
+        [ -x "$bin/$b" ] || { echo "no executable $b at $bin; publish a build with the M4-T and M4-B series" >&2; return 1; }
+        verify_file_hash "$bin/PROVENANCE.txt" "$b" "$bin/$b" || return 1
+    done
     rm -rf -- "$ctx" || return 1
     mkdir -p "$ctx/bin" "$ctx/bitcoin/contrib/signet" "$ctx/bitcoin/test/functional" "$ctx/demo" || return 1
-    cp "$src/contrib/signet/miner" "$ctx/bitcoin/contrib/signet/miner" || return 1
+    cp "$bin/PROVENANCE.txt" "$ctx/.PROVENANCE.txt.tmp" || return 1
+    cp -p "$src/contrib/signet/miner" "$ctx/bitcoin/contrib/signet/miner" || return 1
     cp -r "$src/test/functional/test_framework" "$ctx/bitcoin/test/functional/" || return 1
-    find "$ctx/bitcoin" -name __pycache__ -type d -prune -exec rm -rf {} + || return 1
-    cp "$bin/bitcoin-cli" "$bin/bitcoin-util" "$bin/signet-slh-sign" "$ctx/bin/" || return 1
-    cp "$bin/PROVENANCE.txt" "$ctx/PROVENANCE.txt" || return 1
+    shopt -s globstar nullglob
+    for file in "$ctx/bitcoin"/**/__pycache__; do
+        rm -rf -- "$file" || return 1
+    done
+    cp -p "$bin/bitcoin-cli" "$bin/bitcoin-util" "$bin/signet-slh-sign" "$ctx/bin/" || return 1
+    for b in bitcoin-cli bitcoin-util signet-slh-sign; do
+        verify_file_hash "$ctx/.PROVENANCE.txt.tmp" "$b" "$ctx/bin/$b" || return 1
+    done
+    if [ "$mode" = published ]; then
+        verify_published_files "$ctx/bitcoin" "$ctx/.PROVENANCE.txt.tmp" miner/ || return 1
+    fi
+)
+
+# The host has now added the Dockerfile, entry point, check and producer files.
+# Replace node-context records with hashes of every file the miner image takes.
+finalize_miner_context() {
+    local root="$1" ctx="$2" line
+    validate_publish_root "$root" "$ctx" "$ctx/.PROVENANCE.txt.tmp" "$ctx/.PROVENANCE.txt.final" || return 1
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^\ \ [0-9a-f]{64}\ \*context/ ]]; then continue; fi
+        printf '%s\n' "$line"
+    done < "$ctx/.PROVENANCE.txt.tmp" > "$ctx/.PROVENANCE.txt.final" || return 1
+    write_file_hashes "$ctx" context/ .PROVENANCE.txt.tmp .PROVENANCE.txt.final \
+        >> "$ctx/.PROVENANCE.txt.final" || return 1
+    rm -f -- "$ctx/.PROVENANCE.txt.tmp" || return 1
+    mv -f -- "$ctx/.PROVENANCE.txt.final" "$ctx/PROVENANCE.txt"
 }
 
-# Functions travel as code, paths as arguments. The helper pod only executes
-# these checked-in functions; it does not need a second uploaded script.
-collect_miner_files() {
-    in_shell bash -c "$(declare -f check_publish_paths built_tree_head require_built_tree_head stage_miner_files)
-stage_miner_files \"\$@\"" bash "$@"
+# Functions travel as code, paths as arguments. WORK is passed explicitly;
+# none of these commands depend on the helper pod inheriting the host's env.
+validate_publish_root_on_volume() {
+    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root)
+WORK=\$1; shift
+validate_publish_root \"\$@\"" bash "${WORK:-/work}" "$@"
 }
+
+collect_miner_files() {
+    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root provenance_sha256 verify_file_hash verify_published_files stage_miner_files)
+WORK=\$1; shift
+stage_miner_files \"\$@\"" bash "${WORK:-/work}" "$@"
+}
+
+finish_miner_context() {
+    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root write_file_hashes finalize_miner_context)
+WORK=\$1; shift
+finalize_miner_context \"\$@\"" bash "${WORK:-/work}" "$@"
+}
+
+copy_image_context() {
+    local root="$1" src="$2" dest="$3" target="$4"
+    validate_publish_root "$root" "$src" "$dest" || return 1
+    cp -a -- "$src/." "$dest/" || return 1
+    # The builder is a Dockerfile only, with no published build to attest to.
+    if [ "$target" != builder ]; then
+        verify_published_files "$dest" "$dest/PROVENANCE.txt" context/ || return 1
+    fi
+}
+
+# Own the private directory for the entire build, including error and signal
+# paths. Run the callback in a child shell so its EXIT trap cannot replace ours.
+with_image_context() (
+    local root="$1" src="$2" images="$3" target="$4" private
+    shift 4
+    validate_publish_root_on_volume "$root" "$src" "$images" "$images/p2mr-$target.tar" || return 1
+    in_shell mkdir -p -- "$images" || return 1
+    private="$(in_shell mktemp -d "$images/.context-$target.XXXXXX")" || return 1
+    remove_image_context() {
+        local status=$?
+        in_shell rm -rf -- "$private" || { echo "could not remove private image context: $private" >&2; status=1; }
+        exit "$status"
+    }
+    trap remove_image_context EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root verify_published_files copy_image_context)
+WORK=\$1; shift
+copy_image_context \"\$@\"" bash "${WORK:-/work}" "$root" "$src" "$private" "$target" || return 1
+    ( "$@" "$private" )
+)

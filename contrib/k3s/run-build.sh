@@ -19,11 +19,19 @@
 #   ./run-build.sh
 #
 # The Job itself is fire and forget: WAIT=0 returns as soon as it is created,
-# and the logs and summary stay on the work volume under /work/logs/$RUN_ID.
+# and the logs and summary stay on the work volume under $WORK/logs/$RUN_ID.
 set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+WORK="${WORK:-/work}"
+PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
+printf 'publish root: %s\n' "$PUBLISH_ROOT"
+validate_publish_root "$PUBLISH_ROOT" || die "invalid PUBLISH_ROOT"
+case "$WORK" in
+    /work|/work/*) ;;
+    *) die "WORK must be on the volume mounted at /work" ;;
+esac
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%d-%H%M%S)}"
 PATCH_SETS="${PATCH_SETS:-master}"
 FRESH_CLONE="${FRESH_CLONE:-0}"
@@ -39,8 +47,6 @@ FUNCTIONAL_JOBS="${FUNCTIONAL_JOBS:-16}"
 FUNCTIONAL_EXTRA_ARGS="${FUNCTIONAL_EXTRA_ARGS:-}"
 M4S_BITCOIND="${M4S_BITCOIND:-}"
 M4TB_BITCOIND="${M4TB_BITCOIND:-}"
-PUBLISH_ROOT="${PUBLISH_ROOT:-/work}"
-validate_publish_root "$PUBLISH_ROOT" || die "invalid PUBLISH_ROOT"
 CPU="${CPU:-32}"
 MEMORY="${MEMORY:-48Gi}"
 WAIT="${WAIT:-1}"
@@ -52,6 +58,7 @@ BUILDER_REF="$(builder_image_ref)" \
 BUILDER_REF_CANONICAL="$(canonical_image_ref "$BUILDER_REF")"
 
 ensure_workspace
+validate_publish_root_on_volume "$PUBLISH_ROOT" || die "invalid publish paths on the work volume"
 
 # The Job pulls nothing. build.yaml sets `imagePullPolicy: IfNotPresent` and
 # there is no registry behind this cluster, so a reference containerd does not
@@ -115,11 +122,12 @@ sed -e "s|__RUN_ID__|$RUN_ID|g" \
     -e "s|__FUNCTIONAL_EXTRA_ARGS__|$FUNCTIONAL_EXTRA_ARGS|g" \
     -e "s|__M4S_BITCOIND__|$M4S_BITCOIND|g" \
     -e "s|__M4TB_BITCOIND__|$M4TB_BITCOIND|g" \
-    -e "s|__PUBLISH_ROOT__|$PUBLISH_ROOT|g" \
     -e "s|__BUILD_SH_SHA256__|$BUILD_SH_SHA256|g" \
     -e "s|__BUILD_SUPPORT_SHA256__|$BUILD_SUPPORT_SHA256|g" \
     -e "s|__CPU__|$CPU|g" \
     -e "s|__MEMORY__|$MEMORY|g" \
+    -e "s|__WORK__|$WORK|g" \
+    -e "s|__PUBLISH_ROOT__|$PUBLISH_ROOT|g" \
     "$HERE/build.yaml" | $KUBECTL apply -f - > /dev/null
 
 if [ "$WAIT" != "1" ]; then
@@ -148,12 +156,12 @@ echo
 log "log tail"
 $KUBECTL -n "$NS" logs "job/$JOB" --tail=60 || true
 echo
-log "summary (/work/logs/$RUN_ID/summary.txt)"
-in_shell cat "/work/logs/$RUN_ID/summary.txt" || true
+log "summary ($WORK/logs/$RUN_ID/summary.txt)"
+in_shell cat "$WORK/logs/$RUN_ID/summary.txt" || true
 
 if [ "$rc" = "0" ]; then
     log "$JOB succeeded"
 else
-    log "$JOB failed; the full logs are on the volume under /work/logs/$RUN_ID"
+    log "$JOB failed; the full logs are on the volume under $WORK/logs/$RUN_ID"
 fi
 exit "$rc"

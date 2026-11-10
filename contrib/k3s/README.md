@@ -24,8 +24,10 @@ built with kaniko to a tarball on the volume and imported with `ctr`.
 | `build.yaml` | Job template for one build-and-test run |
 | `build.sh` | what the Job runs: clone, `git am`, configure, build, unit tests, functional tests |
 | `common.sh` | shared settings for the host-side scripts |
+| `build-support.sh` | shared root validation, publication, checksum and context-copy helpers |
+| `test-publish.sh` | local publication, staging, private-context and script-identity checks |
 | `seed.sh` | create the namespace and volume, copy the patches and Dockerfiles onto it |
-| `stage-miner.sh` | assemble the producer image's build context from the built tree and `ark0/producer/` |
+| `stage-miner.sh` | assemble the producer image context from the checked publication and `ark0/producer/` |
 | `build-image.sh` | build one image with kaniko and import it into containerd |
 | `run-build.sh` | start one run, wait for it, print the log tail and the summary |
 | `ARK0-MIGRATION.md` | step by step plan for moving the experimental signet nodes into the cluster, and the records of the runs that followed it |
@@ -187,6 +189,8 @@ tests.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `WORK` | `/work` | build state directory on the volume mounted at `/work` |
+| `PUBLISH_ROOT` | `$WORK` | `$WORK` itself or `$WORK/pub/<name>`, with the name matching `[a-z0-9][a-z0-9-]*` |
 | `RUN_ID` | UTC timestamp | names the Job and the log directory |
 | `PATCH_SETS` | `master` | directories under `/work/patches`, applied in order |
 | `FRESH_CLONE` | `0` | `1` deletes the source tree and clones again |
@@ -203,6 +207,58 @@ tests.
 | `M4S_BITCOIND` | empty | absolute path of an M4-S `bitcoind` on the volume, the late node of `feature_p2mr_rescue.py`; empty, the test stands in for it with this build |
 | `CPU` / `MEMORY` | `32` / `48Gi` | request and limit of the build container |
 | `WAIT` | `1` | `0` returns as soon as the Job is created |
+
+A passing build publishes to `$PUBLISH_ROOT/out/bin`,
+`$PUBLISH_ROOT/out/miner` and `$PUBLISH_ROOT/imgctx/node`. With the defaults
+these are `/work/out/bin`, `/work/out/miner` and `/work/imgctx/node`.
+The miner source files come from the build's recorded commit, after Git checks
+that `contrib/signet/miner` and `test/functional/test_framework/` have no
+changes against it. The publication records the sha256 of every source file
+and node context file. No list of reserved directories is used: an alternate
+root always has its own name below `$WORK/pub/`. Every consumer refuses
+symbolic links in the root and selected paths, also on the mounted volume.
+
+For a separate trial publication, use the same root for every operation:
+
+```bash
+PUBLISH_ROOT=/work/pub/trial contrib/k3s/run-build.sh
+PUBLISH_ROOT=/work/pub/trial NODE_IMAGE=p2mr-node:v31.1-trial contrib/k3s/build-image.sh node
+PUBLISH_ROOT=/work/pub/trial contrib/k3s/stage-miner.sh
+PUBLISH_ROOT=/work/pub/trial contrib/k3s/build-image.sh miner
+```
+
+A release script sets `PUBLISH_ROOT` itself and does not inherit it. For
+example, a release that validates `/work/out/bin` sets and exports
+`PUBLISH_ROOT=/work` before both its checks and its child scripts. An inherited
+trial root must never decide which files a release packages. Each launcher,
+build driver and staging script prints its publish root as its first line.
+
+`CONTEXT_ROOT` still explicitly selects a directory directly below `/work`;
+`BUILT_BIN` still explicitly selects the miner's binaries. Without
+`BUILT_TREE`, miner staging reads `$PUBLISH_ROOT/out/miner`, verifies its files
+and binaries against their provenance, and checks the copied files again.
+It reads no shared source tree or Git metadata. A publication predating these
+source snapshots refuses miner staging. A saved publication must include its
+`out/miner` snapshot as well as its binaries and node context. Publish again, or explicitly set
+`BUILT_TREE` to a tree for which the operator takes responsibility. That
+explicit override is not checked and prints one loud warning. Staging writes
+its final provenance only after the complete miner context is assembled.
+
+Image builds copy their selected context to a private directory under their
+image-output directory, check every file against the copy's `PROVENANCE.txt`,
+and use that copy for both provenance reads and kaniko. The private directory
+is removed on success, failure or a handled interruption. The builder remains
+the exception to provenance checks: it has a Dockerfile but no published build.
+Runtime contexts need a complete `context/` checksum list, including the
+Dockerfile. Older provenance listed only bare binary names, so those contexts
+must be published again; an older miner context must also be staged again.
+
+The publication helpers can be checked without a cluster, with bash,
+coreutils and Git:
+
+```bash
+bash contrib/k3s/test-publish.sh
+```
 
 Apart from the two ccache launchers, the configure flags are exactly the ones
 `apply.sh` uses:
@@ -232,6 +288,8 @@ compiled; the default build leaves it out, as `apply.sh` does.
 /work/test-tmp/<run>/   functional test framework --tmpdir
 /work/out/runs/<run>/   every run's binaries, published or not
 /work/out/bin/          the last set that passed, plus its PROVENANCE.txt
+/work/out/miner/        the published miner module and test framework, with their provenance
+/work/pub/<name>/       an alternate publication, apart from all build state
 /work/logs/<run>/       summary.txt plus one log per phase
 ```
 
@@ -327,12 +385,12 @@ and clones again, so the source cannot carry anything from an earlier run or
 from anyone's editor. Use it for any build whose image will be deployed.
 
 A patch-set list with no tag defined is an error rather than a guess; add it to
-`node_image_for_patch_sets` in `common.sh`. `NODE_IMAGE` in the environment
-overrides the whole lookup, including the refusal, for anyone who really means
-to. Because both builds
-publish to the same `/work/imgctx/node/bin`, build each image directly after
-its own run, before the next run overwrites it. `ARK0-MIGRATION.md` step 2 has
-the ordered sequence and the digest checks.
+`node_image_for_patch_sets` in `common.sh`, or set `NODE_IMAGE` explicitly.
+That changes the name only; all provenance and checksum checks still apply.
+When two builds use the same publish root, start each image build after its
+own run, before another publication replaces its context. Once the private
+copy is verified, later publication cannot change the image's inputs.
+`ARK0-MIGRATION.md` step 2 has the ordered sequence and the digest checks.
 
 **A tag this tooling writes is never replaced.** `ctr images import` moves a
 tag onto new content in place, so rebuilding a tag a running workload uses
@@ -463,8 +521,9 @@ drives a node instead of being one, plus python3, the upstream
 `contrib/signet/miner`, the functional test framework that module imports, and
 the two producer scripts from `ark0/producer/`.
 
-Building the image is two steps, because the binaries and the miner module come
-off the work volume while everything else comes from here. `stage-miner.sh`
+Building the image is two steps, because the published binaries and checked
+miner source snapshot come off the work volume while everything else comes
+from here. `stage-miner.sh`
 collects it all into the build context, checking first that neither producer
 script carries key material:
 

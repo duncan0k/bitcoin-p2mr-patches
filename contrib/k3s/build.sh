@@ -20,7 +20,7 @@
 # and the check results. build-image.sh refuses a context without one.
 #
 #   WORK                   root of the work PVC mount                 (/work)
-#   PUBLISH_ROOT           root of the published binaries and contexts (/work)
+#   PUBLISH_ROOT           root of the published binaries and contexts ($WORK)
 #   RUN_ID                 names the log and tmp directories          (timestamp)
 #   CORE_REPO/CORE_TAG     upstream to clone           (bitcoin/bitcoin, v31.1)
 #   CORE_COMMIT            short commit the tag must resolve to       (9be056a)
@@ -59,9 +59,9 @@ set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/build-support.sh"
 
 WORK="${WORK:-/work}"
-PUBLISH_ROOT="${PUBLISH_ROOT:-/work}"
+PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
+printf 'publish root: %s\n' "$PUBLISH_ROOT"
 validate_publish_root "$PUBLISH_ROOT" || exit 1
-check_publish_paths "$PUBLISH_ROOT" || exit 1
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%d-%H%M%S)}"
 CORE_REPO="${CORE_REPO:-https://github.com/bitcoin/bitcoin.git}"
 CORE_TAG="${CORE_TAG:-v31.1}"
@@ -561,7 +561,7 @@ fi
 # Built in $LOGDIR and copied out from there, so that hashing the staged
 # binaries never has to hash the half-written provenance file itself.
 write_provenance() {
-    local out="$LOGDIR/provenance.txt" head_full commit_list
+    local out="$LOGDIR/provenance.txt" head_full commit_list file
     head_full="$(git -C "$SRC" rev-parse HEAD)"
     # The ordered list of commits on top of the base tag, hashed. Two builds
     # sharing this value applied the same patches in the same order; a
@@ -592,10 +592,16 @@ write_provenance() {
         echo "head                : $head_full"
         echo "commit list sha256  : $commit_list"
         echo "binaries            :"
-        ( cd "$STAGE" && sha256sum -b -- * | sed 's/^/  /' )
+        (
+            cd "$STAGE" || exit 1
+            for file in *; do
+                [ "$file" != PROVENANCE.txt ] || continue
+                sha256sum -b -- "$file" || exit 1
+            done
+        ) | sed 's/^/  /' || return 1
         echo "checks              :"
         sed 's/^/  /' "$SUMMARY"
-    } > "$out"
+    } > "$out" || return 1
     printf '%s\n' "$out"
 }
 
@@ -603,7 +609,7 @@ if [ "$fn_rc" = "0" ]; then
     record TOTAL ok "$(hms "$(secs_since "$RUN_START")")"
     say "publishing $STAGE to $PUBLISHED and $IMGCTX/bin"
     prov="$(write_provenance)"
-    publish_binaries "$PUBLISH_ROOT" "$STAGE" "$prov" "$WORK/imgctx/node/Dockerfile.node"
+    publish_binaries "$PUBLISH_ROOT" "$STAGE" "$prov" "$WORK/imgctx/node/Dockerfile.node" "$SRC"
     record published ok "$PUBLISHED, $IMGCTX/bin"
 else
     record TOTAL FAILED "$(hms "$(secs_since "$RUN_START")")"

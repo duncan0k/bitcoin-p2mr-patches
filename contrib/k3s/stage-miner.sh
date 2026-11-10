@@ -2,7 +2,7 @@
 #
 # Assemble the build context for the block producer image on the work volume.
 #
-# Two sources come together: the built tree already on the volume supplies the
+# Two sources come together: a passing publication on the volume supplies the
 # signet miner module, the functional test framework it imports, and the three
 # binaries the producer calls (bitcoin-cli, bitcoin-util and, since M4-B,
 # signet-slh-sign); and this repository supplies everything else --
@@ -19,12 +19,11 @@
 #
 # Then build it with ./build-image.sh miner.
 #
-# PUBLISH_ROOT defaults to /work; its out/bin supplies the binaries, and its
-# imgctx/miner receives the context. BUILT_TREE still defaults to /work/src.
-# CONTEXT_ROOT, BUILT_TREE and BUILT_BIN change where the context goes and where
-# the built tree and the published binaries are read from (imgctx, /work/src and
-# /work/out/bin unless set): the M3 development images are staged in m3-imgctx
-# from an M3 run (m3-dev/README.md), apart from everything the release images use.
+# PUBLISH_ROOT defaults to WORK (/work); its out/bin supplies the binaries,
+# out/miner supplies the checked source files, and imgctx/miner gets the context.
+# CONTEXT_ROOT and BUILT_BIN keep their explicit overrides. An explicit
+# BUILT_TREE names an unchecked tree for which the operator is responsible;
+# without it no shared source tree or git metadata is read.
 #
 # --self-test exercises the key material scanner below against files it makes
 # itself and exits. It reaches no cluster, copies nothing, and does not need the
@@ -33,9 +32,15 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+WORK="${WORK:-/work}"
+PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
+printf 'publish root: %s\n' "$PUBLISH_ROOT"
 PRODUCER_DIR="$HERE/ark0/producer"
 resolve_publish_context || die "invalid publish context"
-BUILT_TREE="${BUILT_TREE:-/work/src}"
+BUILT_TREE="${BUILT_TREE:-}"
+MINER_SOURCE="${BUILT_TREE:-$PUBLISH_ROOT/out/miner}"
+MINER_SOURCE_MODE=published
+[ -z "$BUILT_TREE" ] || MINER_SOURCE_MODE=tree
 BUILT_BIN="${BUILT_BIN:-$PUBLISH_ROOT/out/bin}"
 MINER_CTX="$CONTEXT_PATH/miner"
 
@@ -451,8 +456,8 @@ done
 ensure_workspace
 
 log "collecting the pieces already on the volume"
-# The HEAD guard runs before the context is removed or any source is copied.
-collect_miner_files "$BUILT_TREE" "$BUILT_BIN" "$MINER_CTX" "$PUBLISH_ROOT"
+# Checks precede context removal and also cover the copied bytes.
+collect_miner_files "$MINER_SOURCE" "$BUILT_BIN" "$MINER_CTX" "$PUBLISH_ROOT" "$MINER_SOURCE_MODE"
 
 # The copy in the image context, streamed out of the pod into check-signer.sh
 # (Python, which the shell pod lacks). Dockerfile.miner checks the same file again
@@ -469,6 +474,8 @@ log "copying the Dockerfile and the entry point"
 push_file "$HERE/Dockerfile.miner" "$MINER_CTX"
 push_file "$HERE/miner-entrypoint.sh" "$MINER_CTX"
 push_file "$HERE/check-signer.sh" "$MINER_CTX"
+
+finish_miner_context "$PUBLISH_ROOT" "$MINER_CTX"
 
 log "staged"
 in_shell sh -c 'find "$1" -maxdepth 3 -not -path "*/test_framework/*" | sort; du -sh "$1"' sh "$MINER_CTX"
