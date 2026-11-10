@@ -204,8 +204,40 @@ data:
     # Keep block key state separate from the established 17-field log. The
     # default RPC omits public keys; only fingerprints are needed here.
     blockkey_status=0
-    python3 - "$ts" <<'PY' || blockkey_status=$?
-    import json, re, subprocess, sys
+    blockkey_sequence="$(python3 - "$ts" <<'PY'
+    import fcntl, json, os, re, subprocess, sys
+
+    BLOCKKEY_LOG = "/observe/blockkeys.log"
+    SEQUENCE = "/observe/blockkey-sequence"
+    SEQUENCE_LOCK = "/observe/blockkey-sequence.lock"
+    EVIDENCE = "/observe/blockkey-evidence.json"
+
+    def sync_directory():
+        directory = os.open(os.path.dirname(SEQUENCE), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def next_sequence():
+        try:
+            with open(SEQUENCE) as handle:
+                previous = json.load(handle)
+            if type(previous) is not int or previous < 1:
+                raise ValueError("invalid block key sequence counter")
+        except FileNotFoundError:
+            # Never restart numbering over retained evidence or samples.
+            if os.path.exists(BLOCKKEY_LOG) or os.path.exists(EVIDENCE):
+                raise ValueError("block key sequence counter missing on an existing volume")
+            previous = 0
+        sequence = previous + 1
+        with open(SEQUENCE + ".next", "w") as handle:
+            handle.write(str(sequence) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(SEQUENCE + ".next", SEQUENCE)
+        sync_directory()
+        return sequence
 
     def failure(stderr, status):
         match = re.search(r"^error code:\s*(-?\d+)\s*$", stderr, re.MULTILINE)
@@ -263,14 +295,27 @@ data:
                 value["intent_error"] = {"code": None, "kind": "client"}
         return value
 
-    sample = {"utc": sys.argv[1], "A": result("a"), "B": result("b")}
-    with open("/observe/blockkeys.log", "a") as handle:
-        handle.write(json.dumps(sample, separators=(",", ":")) + "\n")
+    def collect(utc):
+        # Reserve the number durably before probing. A crash leaves a gap,
+        # never a reused number. This also serializes manual collectors.
+        with open(SEQUENCE_LOCK, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            sequence = next_sequence()
+            sample = {"sequence": sequence, "utc": utc, "A": result("a"), "B": result("b")}
+            with open(BLOCKKEY_LOG, "a") as handle:
+                handle.write(json.dumps(sample, separators=(",", ":")) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            sync_directory()
+        return sequence
+
+    print(collect(sys.argv[1]))
     PY
+    )" || blockkey_status=$?
 
     # Its own failure must not fail this run: the Job would be retried and
     # append a second line for the same ten minutes.
-    python3 /script/alert.py --blockkey-run "$ts" --blockkey-status "$blockkey_status" || echo "alert.py exited $?" >&2
+    python3 /script/alert.py --blockkey-run "$ts" --blockkey-sequence "${blockkey_sequence:-0}" --blockkey-status "$blockkey_status" || echo "alert.py exited $?" >&2
 
   alert.py: |
     #!/usr/bin/env python3
@@ -282,7 +327,9 @@ data:
     when the last one clears, and again every six hours while any persists. What
     it last sent is kept in /observe/alert-state.json, so an unchanged problem is
     not repeated every ten minutes. Block key rules have their own cooldowns
-    and lifecycle notices in that same file. Only a post that went through is recorded:
+    and lifecycle notices in that same file. Unplanned-change evidence is kept
+    independently in /observe/blockkey-evidence.json before delivery.
+    Only a post that went through is recorded in the delivery state:
     without the Secret it prints what it would have sent and records nothing, and a
     failed post is retried by the next run. Delivery is at least once: a run that
     dies between a post and its record, or cannot rename the record into place,
@@ -300,6 +347,8 @@ data:
     """
 
     import argparse
+    import collections
+    import copy
     import datetime
     import fcntl
     import json
@@ -312,6 +361,7 @@ data:
     OBSERVE_LOG = "/observe/observe.log"
     SOAK_LOG = "/observe/soak.log"
     BLOCKKEY_LOG = "/observe/blockkeys.log"
+    EVIDENCE = "/observe/blockkey-evidence.json"
     PLAN = "/blockkey-plan/plan.json"
     STATE = "/observe/alert-state.json"
     LOCK = "/observe/alert.lock"
@@ -567,25 +617,56 @@ data:
                 "intent_error": value.get("intent_error")}
 
 
+    def is_sequence(value, minimum=1):
+        return type(value) is int and value >= minimum
+
+
     def blockkey_gap():
-        """An unreadable run cannot establish two consecutive observations."""
-        return {"ts": None, "nodes": {node: {"status": "unreadable"} for node in ("A", "B")}}
+        """An unreadable or missing run cannot establish consecutive observations."""
+        return {"sequence": None, "ts": None,
+                "nodes": {node: {"status": "unreadable"} for node in ("A", "B")}}
 
 
     def blockkey_observations(lines):
-        out, faults = [], 0
+        """Yield samples in sequence order, with a fault count for malformed lines."""
+        previous = 0
         for raw in lines:
             try:
                 sample = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
-                if not isinstance(sample, dict) or not {"utc", "A", "B"} <= set(sample):
-                    raise ValueError("invalid block key sample")
-                observation = {"ts": parse_ts(sample["utc"]),
+                if (not isinstance(sample, dict) or not {"sequence", "utc", "A", "B"} <= set(sample)
+                        or not is_sequence(sample["sequence"]) or sample["sequence"] <= previous):
+                    raise ValueError("invalid block key sample or sequence")
+                observation = {"sequence": sample["sequence"], "ts": parse_ts(sample["utc"]),
                                "nodes": {node: blockkey_result(sample[node]) for node in ("A", "B")}}
+                # The collector appends under a lock in counter order. Reject
+                # duplicates/regressions; a reserved but unwritten run is a gap.
+                if previous and sample["sequence"] != previous + 1:
+                    yield blockkey_gap(), 0
+                previous = sample["sequence"]
             except (KeyError, TypeError, ValueError, RecursionError):
-                faults += 1
-                observation = blockkey_gap()
-            out.append(observation)
-        return out, faults
+                yield blockkey_gap(), 1
+            else:
+                yield observation, 0
+
+
+    def read_blockkeys(evidence, rebuilding):
+        # Stream the entire retained log for evidence recovery. Keep a bounded
+        # recent window for lifecycle notices, grace periods and two-run rules.
+        recent = collections.deque(maxlen=1024)
+        faults = 0
+        try:
+            with open(BLOCKKEY_LOG, encoding="utf-8", errors="replace") as handle:
+                for sample, fault in blockkey_observations(handle):
+                    if (recent and recent[-1]["sequence"] is not None
+                            and recent[-1]["sequence"] > evidence["sequence"]):
+                        evidence = advance_evidence([recent[-1]], evidence, [], None, rebuilding)
+                    recent.append(sample)
+                    faults += fault
+        except FileNotFoundError:
+            return [], 0, evidence
+        # The newest sample is left for decide(), which confirms this run
+        # before allowing it to clear any evidence.
+        return list(recent), faults, evidence
 
 
     def planned(pending, entries):
@@ -602,39 +683,131 @@ data:
         return next((entry for entry in entries if entry == expected), None)
 
 
-    def blockkey_problems(samples, stored):
-        """Current problems, lifecycle notices and the planned records seen at each anchor."""
-        found, events, known = {}, {}, {}
-        unplanned = {}
-        for node, value in stored.get("unplanned", {}).items():
-            if (node not in ("A", "B") or not isinstance(value, dict)
-                    or not height(value.get("effective_height")) or not sha256(value.get("record_sha256"))):
-                continue
-            evidence = {k: value[k] for k in ("effective_height", "record_sha256")}
-            if height(value.get("tip_height"), 0) and sha256(value.get("tip_hash")):
-                evidence.update(tip_height=value["tip_height"], tip_hash=value["tip_hash"])
-            if type(value.get("ts")) in (int, float) and math.isfinite(value["ts"]):
-                evidence["ts"] = value["ts"]
-            unplanned[node] = evidence
+    def empty_evidence():
+        return {"version": 1, "sequence": 0, "entries": {}}
 
-        def unresolved():
-            return {"blockkey-unplanned-" + node: (
-                "CRITICAL node %s has an unresolved unplanned pending change for E %d; verify the cold "
-                "key and ceremony record, and withhold intent approval until a readable, validated "
-                "state proves recovery" % (node, evidence["effective_height"]), 0)
-                for node, evidence in unplanned.items()}
 
-        if not samples:
-            return unresolved(), events, stored.get("known", {}), unplanned
-        absent = all(samples[-1]["nodes"][n]["status"] == "absent" for n in ("A", "B"))
+    def load_evidence():
+        """Only the current ledger format is accepted; failure requires conservative replay."""
         try:
-            entries = load_plan()
-        except (OSError, ValueError) as error:
-            entries = []
-            if not absent:
-                say("alert: block key plan rejected: " + type(error).__name__, sys.stderr)
-                found["blockkey-plan"] = (
-                    "ERROR plan.json is unreadable or malformed; fix the ConfigMap using the README format", REMIND)
+            with open(EVIDENCE) as handle:
+                evidence = json.load(handle, object_pairs_hook=unique_object, parse_constant=reject_constant)
+            if (not isinstance(evidence, dict) or set(evidence) != {"version", "sequence", "entries"}
+                    or type(evidence["version"]) is not int or evidence["version"] != 1
+                    or not is_sequence(evidence["sequence"], 0) or not isinstance(evidence["entries"], dict)):
+                raise ValueError("invalid evidence ledger")
+            for identity, entry in evidence["entries"].items():
+                if (not isinstance(entry, dict)
+                        or set(entry) != {"record_sha256", "anchor", "effective_height", "samples"}
+                        or not sha256(entry["record_sha256"]) or not outpoint(entry["anchor"])
+                        or identity != entry["record_sha256"] + ":" + entry["anchor"]
+                        or not height(entry["effective_height"]) or not isinstance(entry["samples"], dict)
+                        or not entry["samples"] or set(entry["samples"]) - {"A", "B"}):
+                    raise ValueError("invalid evidence entry")
+                for sample in entry["samples"].values():
+                    if (not isinstance(sample, dict)
+                            or set(sample) != {"sequence", "utc", "tip_height", "tip_hash"}
+                            or not is_sequence(sample["sequence"]) or sample["sequence"] > evidence["sequence"]
+                            or not height(sample["tip_height"], 0) or not sha256(sample["tip_hash"])):
+                        raise ValueError("invalid evidence sample")
+                    parse_ts(sample["utc"])
+            return evidence, None
+        except Exception as error:  # noqa: BLE001
+            return empty_evidence(), type(error).__name__
+
+
+    def save_evidence(evidence):
+        """Commit evidence and its replay checkpoint independently of webhook delivery."""
+        try:
+            with open(EVIDENCE + ".next", "w") as handle:
+                json.dump(evidence, handle, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(EVIDENCE + ".next", EVIDENCE)
+            directory = os.open(os.path.dirname(EVIDENCE), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return True
+        except OSError as error:
+            say("alert: cannot save block key evidence: " + type(error).__name__, sys.stderr)
+            return False
+
+
+    def advance_evidence(samples, evidence, entries, current, rebuilding, clear=True):
+        updated = copy.deepcopy(evidence)
+        for sample in samples:
+            if sample["sequence"] is None or sample["sequence"] <= evidence["sequence"]:
+                continue
+            for node, value in sample["nodes"].items():
+                if value["status"] != "ok":
+                    continue
+                info = value["info"]
+                pending = info["pending"]
+                point = info["anchor"]["outpoint"]
+                approved = planned(pending, entries) if sample is current else None
+                readable = (info["anchor"]["state"] == "unspent"
+                            and info["anchor"]["created_height"] is not None
+                            and not info["anchor"].get("error") and info["migration"]["validated"])
+                # A surviving ledger is cleared only by this run. On ledger
+                # loss, replay can prove removal, but cannot retroactively
+                # approve history using today's plan.
+                if clear and readable and (rebuilding or sample is current):
+                    for identity, entry in list(updated["entries"].items()):
+                        seen = entry["samples"].get(node)
+                        if seen is None or sample["sequence"] <= seen["sequence"]:
+                            continue
+                        removed = (pending is None and (
+                            info["tip_height"] > seen["tip_height"]
+                            or (info["tip_height"] == seen["tip_height"] and info["tip_hash"] != seen["tip_hash"])))
+                        same = (approved is not None and point == entry["anchor"]
+                                and approved["record_sha256"] == entry["record_sha256"]
+                                and approved["effective_height"] == entry["effective_height"])
+                        if removed or same:
+                            del entry["samples"][node]
+                            if not entry["samples"]:
+                                del updated["entries"][identity]
+                if pending is None or approved is not None:
+                    continue
+                identity = pending["record_sha256"] + ":" + point
+                entry = updated["entries"].setdefault(identity, {
+                    "record_sha256": pending["record_sha256"], "anchor": point,
+                    "effective_height": pending["effective_height"], "samples": {},
+                })
+                seen = entry["samples"].get(node)
+                # Keep the actual sample at the highest observed tip. A lower
+                # reobservation cannot lower the removal requirement.
+                if seen is None or info["tip_height"] >= seen["tip_height"]:
+                    entry["samples"][node] = {
+                        "sequence": sample["sequence"], "utc": iso(sample["ts"]),
+                        "tip_height": info["tip_height"], "tip_hash": info["tip_hash"],
+                    }
+            updated["sequence"] = sample["sequence"]
+        return updated
+
+
+    def unresolved_changes(evidence):
+        details = {"A": [], "B": []}
+        for identity, entry in sorted(evidence["entries"].items()):
+            for node, sample in entry["samples"].items():
+                details[node].append("E %d, record %s, anchor %s, sample %d at %s (tip %d/%s)" % (
+                    entry["effective_height"], entry["record_sha256"], entry["anchor"],
+                    sample["sequence"], sample["utc"], sample["tip_height"], sample["tip_hash"]))
+        return {"blockkey-unplanned-" + node: (
+            "CRITICAL node %s has unresolved unplanned changes: %s; verify the cold key and ceremony "
+            "record, and withhold intent approval until a readable, validated current sample proves "
+            "removal or full plan approval" % (node, "; ".join(items)), 0)
+            for node, items in details.items() if items}
+
+
+    def blockkey_problems(samples, stored, entries, evidence):
+        """Current problems, lifecycle notices and planned records seen at each anchor."""
+        found, events, known = unresolved_changes(evidence), {}, {}
+        if not samples:
+            return found, events, stored.get("known", {})
+        if all(samples[-1]["nodes"][n]["status"] == "absent" for n in ("A", "B")):
+            return found, events, stored.get("known", {})
 
         for point, entry in stored.get("known", {}).items():
             try:
@@ -647,51 +820,12 @@ data:
         # last_change has no record hash. Only a matching pending record at the
         # same anchor, from this log or delivered state, can identify its plan.
         for sample in samples:
-            for node, value in sample["nodes"].items():
+            for value in sample["nodes"].values():
                 if value["status"] == "ok":
                     info = value["info"]
                     entry = planned(info["pending"], entries)
                     if entry is not None:
                         known[info["anchor"]["outpoint"]] = entry
-                    evidence = unplanned.get(node)
-                    # Replaying older log lines must not erase delivered evidence.
-                    # The current run can still advance after a clock step back.
-                    if (evidence is not None and sample is not samples[-1]
-                            and sample["ts"] <= evidence.get("ts", 0)):
-                        continue
-                    if info["pending"] is not None and entry is None:
-                        remembered = {k: info["pending"][k] for k in ("effective_height", "record_sha256")}
-                        remembered.update(tip_height=info["tip_height"], tip_hash=info["tip_hash"],
-                                          ts=max(sample["ts"], evidence.get("ts", 0) if evidence else 0))
-                        # A rebuild may show the same record at a lower tip.
-                        # Keep the highest tip at which any unresolved change was seen.
-                        if evidence is not None and evidence.get("tip_height", 0) > info["tip_height"]:
-                            remembered.update(tip_height=evidence["tip_height"], tip_hash=evidence["tip_hash"])
-                        unplanned[node] = remembered
-                    elif evidence is not None:
-                        # pending:null also means "anchor unreadable". Certification
-                        # is cleared by Core before a rebuild and restored only at its end.
-                        readable = (info["anchor"]["state"] == "unspent"
-                                    and info["anchor"]["created_height"] is not None
-                                    and not info["anchor"].get("error")
-                                    and info["migration"]["validated"])
-                        # Old state has no observed tip; pending could only have
-                        # been seen below E, so require at least E for that state.
-                        seen_height = evidence.get("tip_height", evidence["effective_height"] - 1)
-                        approved = (sample is samples[-1] and entry is not None
-                                    and entry["record_sha256"] == evidence["record_sha256"])
-                        advanced = info["tip_height"] > seen_height
-                        reorganized = (info["tip_height"] == seen_height
-                                       and sha256(evidence.get("tip_hash"))
-                                       and info["tip_hash"] != evidence["tip_hash"])
-                        if (readable and info["tip_height"] >= seen_height
-                                and (advanced or reorganized or approved)):
-                            unplanned.pop(node)
-
-        if absent:
-            # Pending evidence in the log also survives a failed webhook.
-            # A pre-M5 history with no such evidence remains silent.
-            return unresolved(), events, known, unplanned
 
         def notice(identity, message, node):
             event = events.setdefault(identity, {"message": message, "nodes": set()})
@@ -730,7 +864,7 @@ data:
 
         cur = samples[-1]
         previous = samples[-2] if len(samples) >= 2 else None
-        found.update(unresolved())
+
         for node, value in cur["nodes"].items():
             if value["status"] == "error":
                 before = previous["nodes"][node] if previous else None
@@ -805,7 +939,7 @@ data:
                         "and chainstate before approving a change" % (" and ".join(fields), a["tip_hash"]), REMIND)
         messages = {key: value["message"] + " (nodes " + ", ".join(sorted(value["nodes"])) + ")"
                     for key, value in events.items()}
-        return found, messages, known, unplanned
+        return found, messages, known
 
 
     def secret_url(path):
@@ -875,7 +1009,7 @@ data:
         try:
             with open(STATE) as handle:
                 state = json.load(handle)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return {}
         if not isinstance(state, dict):
             return {}
@@ -885,7 +1019,6 @@ data:
         sent = blockkeys.get("sent")
         events = blockkeys.get("events")
         known = blockkeys.get("known")
-        unplanned = blockkeys.get("unplanned")
         return {
             "firing": {str(k): str(v) for k, v in firing.items()} if isinstance(firing, dict) else {},
             "sent": timestamp(state.get("sent"), now),
@@ -893,7 +1026,6 @@ data:
                 "sent": {str(k): timestamp(v, now) for k, v in sent.items()} if isinstance(sent, dict) else {},
                 "events": [v for v in events if isinstance(v, str)] if isinstance(events, list) else [],
                 "known": known if isinstance(known, dict) else {},
-                "unplanned": unplanned if isinstance(unplanned, dict) else {},
                 "collection_failed": blockkeys.get("collection_failed") is True,
             },
         }
@@ -927,6 +1059,7 @@ data:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--test", action="store_true")
         parser.add_argument("--blockkey-run")
+        parser.add_argument("--blockkey-sequence", type=int)
         parser.add_argument("--blockkey-status", type=int)
         args = parser.parse_args(argv[1:])
         if args.test:
@@ -952,7 +1085,7 @@ data:
                     say("alert: cannot lock %s: %s; keeping no state" % (LOCK, type(error).__name__),
                         sys.stderr)
             try:
-                plan = decide(now, args.blockkey_run, args.blockkey_status)
+                plan = decide(now, args.blockkey_run, args.blockkey_status, args.blockkey_sequence, locked)
             except Exception as error:  # noqa: BLE001
                 # Alerting that breaks has to say so where the alerts go. This covers
                 # the decision only, so nothing after a post can be reported as a
@@ -984,7 +1117,7 @@ data:
         return None
 
 
-    def decide(now, blockkey_run=None, blockkey_status=None):
+    def decide(now, blockkey_run=None, blockkey_status=None, blockkey_sequence=None, locked=False):
         """The lines to post and the state that posting them leaves, or None when nothing changed."""
         obs = observations(tail(OBSERVE_LOG) or [])
         found = problems(obs, tail(SOAK_LOG), now)
@@ -995,31 +1128,68 @@ data:
         due = bool(found) and now - state.get("sent", 0) >= REMIND
         ordinary = bool(new or gone or due)
 
-        # Non-verbose RPC results are larger than observe lines. Keep enough
-        # history for both two-hour grace periods, including transient errors.
+        evidence, evidence_error = load_evidence()
+        log_readable = True
         try:
-            samples, faults = blockkey_observations(tail(BLOCKKEY_LOG, 1024 * 1024) or [])
+            samples, faults, replayed = read_blockkeys(evidence, evidence_error is not None)
         except OSError:
-            samples, faults = [], 0
+            samples, faults, replayed = [], 0, evidence
             blockkey_status = None
+            log_readable = False
         try:
             run_ts = parse_ts(blockkey_run)
         except (TypeError, ValueError):
             run_ts = None
         fresh = (blockkey_status == 0 and run_ts is not None and bool(samples)
+                 and is_sequence(blockkey_sequence) and samples[-1]["sequence"] == blockkey_sequence
+                 and blockkey_sequence > evidence["sequence"]
                  and samples[-1]["ts"] == run_ts and now - OBSERVE_STALE <= run_ts <= now + 300)
         stored = state.get("blockkeys", {})
+        latest = samples[-1] if samples else None
         if not fresh:
             # Even a matching line is unacknowledged if the writer failed.
             # Never use the newest stale sample as this run's current state.
-            if samples and run_ts is not None and samples[-1]["ts"] == run_ts:
+            if samples and samples[-1]["sequence"] == blockkey_sequence:
                 samples[-1] = blockkey_gap()
             else:
                 samples.append(blockkey_gap())
         elif stored.get("collection_failed"):
             # A failed append leaves no line, but it still separates runs.
             samples.insert(len(samples) - 1, blockkey_gap())
-        key_found, events, known, unplanned = blockkey_problems(samples, stored)
+        current = samples[-1] if fresh else None
+        absent = all(samples[-1]["nodes"][node]["status"] == "absent" for node in ("A", "B"))
+        entries, plan_error = [], None
+        if not absent:
+            try:
+                entries = load_plan()
+            except Exception as error:  # noqa: BLE001
+                # A plan is independent input. Even parser recursion or an
+                # unexpected read failure must not suppress any other alerts.
+                plan_error = type(error).__name__
+                say("alert: block key plan rejected: " + plan_error, sys.stderr)
+        updated = advance_evidence([latest] if latest else [], replayed, entries, current,
+                                   evidence_error is not None, clear=fresh)
+        if locked and (log_readable or evidence_error is None) and save_evidence(updated):
+            evidence = updated
+        else:
+            # Without a durable commit, keep every previously recorded node's
+            # evidence and add newly observed changes. Never announce a clear
+            # that was not saved.
+            for identity, entry in evidence["entries"].items():
+                kept = replayed["entries"].setdefault(identity, copy.deepcopy(entry))
+                for node, seen in entry["samples"].items():
+                    kept["samples"].setdefault(node, seen)
+            evidence = advance_evidence([latest] if latest else [], replayed, entries, current, False, clear=False)
+            evidence_error = "cannot commit evidence"
+        key_found, events, known = blockkey_problems(samples, stored, entries, evidence)
+        if evidence_error is not None and (not absent or evidence["entries"]):
+            key_found["blockkey-evidence"] = (
+                "ERROR blockkey-evidence.json is missing, unreadable or cannot be saved; rebuilt "
+                "conservatively from the retained log where possible; check storage, preserve the log "
+                "and confirm recovery with fresh node samples", REMIND)
+        if plan_error is not None:
+            key_found["blockkey-plan"] = (
+                "ERROR plan.json is unreadable or malformed; fix the ConfigMap using the README format", REMIND)
         if not fresh:
             key_found["blockkey-collection"] = (
                 "ERROR this run has no confirmed fresh block key sample; check the observation volume, "
@@ -1057,7 +1227,6 @@ data:
                 "sent": {k: now if k in key_due else sent[k] for k in key_found},
                 "events": sorted(delivered | set(notices)),
                 "known": known,
-                "unplanned": unplanned,
                 "collection_failed": not fresh,
             },
         }
