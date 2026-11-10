@@ -300,12 +300,20 @@ against a local node of the M4-B build and checks that and every gate.
    lapse: an empty file or `*` applies to every pending change; otherwise it
    lists record fingerprints. The producer also durably adds a fingerprint
    there after `submitblock` rejects its own landing with `bad-signet-pqblk`,
-   `bad-signet-slhblk` or `bad-signet-keyland`. Before submitting an intent or
-   landing it atomically writes and fsyncs a 0600 JSON attempt in
-   `/producer/state/attempts` (0700): block hash, parent hash, height, record
-   fingerprint and step. At startup an invalid landing tip at E on the current
-   parent only lapses the change when all these fields match its own recorded
-   landing attempt. This recovers a crash between refusal and the marker.
+   `bad-signet-slhblk`, `bad-signet-keyland` or `duplicate-invalid`. Before
+   submitting an intent or landing it atomically writes and fsyncs a 0600 JSON
+   attempt in `/producer/state/attempts` (0700): the complete candidate block,
+   block hash, parent hash, height, record fingerprint and step. Submission
+   outcomes are also written atomically and fsynced. At startup it resubmits an
+   unfinished attempt only when its hash, current parent, height, pending record
+   and step match. Acceptance or a valid duplicate finishes the attempt; a
+   landing-related refusal durably lapses the change even if the node forgot
+   its invalid flag or never indexed the block. An absent outcome alone never
+   means refusal: a crash before submission can still land the saved block.
+   An invalid landing tip at E on the current parent only lapses the change
+   when all identity fields match its own recorded landing attempt. Older
+   unfinished records without a saved block require an attributed invalid tip
+   or operator recovery before another block can be made.
    Other invalid landing tips emit `ALERT` and are ignored. A proposal failure,
    timeout or RPC error exits for the loop's retry and never writes this marker.
 7. The producer no longer mounts `/signer`. Rebuilding the classical wallet
