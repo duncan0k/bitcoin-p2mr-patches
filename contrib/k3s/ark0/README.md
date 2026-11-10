@@ -642,13 +642,15 @@ A planned anchor with no pending change is allowed. With an absent or
 invalid plan, only `initial_anchor` is allowed. This also detects a changed
 anchor first seen after it landed or lapsed.
 
-For each non-optional plan item, the intent block is at `E - 1`, where E
-is its `effective_height`. Once the node's active `tip_height` reaches that
-height, `blockkey-missed-A/B` reports the absence of any chain evidence for
-the item. A current anchor that is the item's anchor, or the anchor of an
-item later in the `changes` list, accounts for it even if its `pending` or
-`last_change` is no longer available. Later means list position in
-anchor-spend order, not effective height; an optional item counts when used.
+The missed-change rule is judged only when the current anchor is
+`initial_anchor` or an anchor in the plan. For each non-optional plan item,
+the intent block is at `E - 1`, where E is its `effective_height`. Once the
+node's active `tip_height` reaches that height, `blockkey-missed-A/B`
+reports the absence of any chain evidence for the item. A current anchor
+that is the item's anchor, or the anchor of an item later in the `changes`
+list, accounts for it even if its `pending` or `last_change` is no longer
+available. Later means list position in anchor-spend order, not effective
+height; an optional item counts when used.
 The following table follows Core's `doc/signet-blockkeys.md`; `P` and `N`
 are the old and new key sets.
 
@@ -659,7 +661,7 @@ are the old and new key sets.
 | Later plan item reached | The later item's anchor; `pending` and `last_change` describe only that current anchor, not earlier items | No for the earlier items | Key changes, K-4/K-5; getblockkeyinfo, known limitations |
 | Lapsed | The item's anchor; `pending.intent: false` at `E - 1`, or `last_change` at E with `result: lapsed`; keys P remain | No | Landing, lapse and L-3/L-4; getblockkeyinfo |
 | Cancelled or null change | A new planned anchor for the `N = P` record, later in spend order for a cancellation; both `pending` and `last_change` are null and keys P remain | No | Formats / Key record (PQR1); Landing; getblockkeyinfo, known limitations |
-| Nothing for the due item | No matching `pending`, no item/later planned anchor and no lapse or cancellation evidence | Critical, every run | Landing (`E - 1`); getblockkeyinfo |
+| Nothing for the due item | The current anchor is `initial_anchor` or an earlier planned anchor, with no evidence for the due item | Critical, every run | Landing (`E - 1`); getblockkeyinfo |
 
 The producer's `ALERT:` lines remain log diagnostics; the observer reads no
 producer log and reports outcomes as follows. Transient errors that recover
@@ -676,7 +678,7 @@ before an alert condition holds need not produce any notification.
 | Alert or notice | Severity | When; operator action | Repeat |
 |---|---|---|---|
 | `blockkey-unplanned-A/B` | Critical | A trustworthy reading violates the anchor/plan rule; verify the cold key and ceremony record and withhold intent approval. During unreadable, rebuilding, missing-anchor or lower-tip runs, inspect the stated reason while the remembered change remains firing | Every run |
-| `blockkey-missed-A/B` | Critical | A trustworthy tip has reached a non-optional planned item's `E - 1` without the chain evidence listed above; inspect the producer queue, logs, approval and key readiness, then correct or reschedule the plan | Every run |
+| `blockkey-missed-A/B` | Critical | A trustworthy tip with the initial or a planned anchor has reached a non-optional planned item's `E - 1` without the chain evidence listed above; inspect the producer queue, logs, approval and key readiness, then correct or reschedule the plan | Every run |
 | `blockkey-disagreement` | Critical | Both readings are trustworthy at the same full tip hash but have different anchor outpoints or `pending`; compare builds, configuration and chainstate before approving a change | Every run |
 | `blockkey-anchor-A/B` | Critical | Two consecutive RPC readings have `anchor.state` other than `unspent`, with the current tip at or above `height` (H5); inspect the UTXO anchor and migration | 6 hours |
 | `blockkey-anchor-A/B` | Warning | The same two-run condition below H5; establish and verify A0 before activation | 24 hours |
@@ -702,9 +704,12 @@ The missed-change rule uses only the current reading and plan. Its entry in
 `severity`; it adds no history, counter or separate record. A trustworthy
 reading that shows the item or a later planned anchor clears it. An item
 removed from the plan, marked optional, or no longer due after a reorg no
-longer violates the rule. An untrustworthy reading neither starts nor clears
-it: an existing entry remains firing each run with the reason it could not
-be checked, even after a failed post. Failed resolution delivery is retried.
+longer violates the rule. An untrustworthy reading or an unplanned current
+anchor neither starts nor clears it: an existing entry remains firing each
+run with the reason it could not be checked, even after a failed post.
+With an unplanned anchor, the message states that reason without judging
+the plan anew; `blockkey-unplanned-A/B` alone reports the unplanned anchor.
+Failed resolution delivery is retried.
 Losing the state file loses that retained alert until a trustworthy reading
 can raise it again, as with the unplanned alert.
 

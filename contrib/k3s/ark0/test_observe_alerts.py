@@ -239,6 +239,56 @@ class AlertTests(unittest.TestCase):
                 self.assertIn(point(3) + " (intent height 79999)", text)
                 self.assertNotIn("blockkey-unplanned", text)
 
+    def test_unplanned_anchor_after_landing_does_not_raise_missed(self):
+        self.plan()
+        landed = completed("landed")
+        landed["next_block"].update(mldsa44=algorithm(11), slhdsa128s=algorithm(12))
+        unplanned = info(83000, anchor=point(99))
+        unplanned["anchor"]["created_height"] = 82900
+        unplanned["next_block"].update(mldsa44=algorithm(11), slhdsa128s=algorithm(12))
+        for observed in (False, True):
+            with self.subTest(observed=observed):
+                self.files["STATE"].unlink(missing_ok=True)
+                if observed:
+                    text = self.evaluate(self.sample(a=success(info(79999))))
+                    self.assertIn("blockkey-missed-A: CRITICAL", text)
+                    text = self.evaluate(self.sample(600, success(landed)))
+                    self.assertIn("resolved: blockkey-missed-A, blockkey-missed-B", text)
+                for offset in (1200, 1800):
+                    text = self.evaluate(self.sample(offset, success(unplanned)))
+                    for node in ("A", "B"):
+                        self.assertIn("blockkey-unplanned-" + node + ": CRITICAL", text)
+                    self.assertNotIn("blockkey-missed", text)
+                    self.assertEqual(set(self.state()["blockkeys"]["alerts"]),
+                                     {"blockkey-unplanned-A", "blockkey-unplanned-B"})
+
+    def test_unplanned_anchor_neither_changes_nor_clears_an_existing_missed_alert(self):
+        self.plan()
+        text = self.evaluate(self.sample(a=success(info(80001))))
+        for node in ("A", "B"):
+            self.assertIn("blockkey-missed-" + node + ": CRITICAL", text)
+        self.restart()
+        unplanned = info(83000, anchor=point(99))
+        unplanned["anchor"]["created_height"] = 82900
+        for offset in (600, 1200):
+            text = self.evaluate(self.sample(offset, success(unplanned)))
+            for node in ("A", "B"):
+                key = "blockkey-missed-" + node
+                self.assertIn(key + ": CRITICAL node " + node
+                              + " cannot check whether the planned change appeared: current anchor is unplanned", text)
+                self.assert_not_resolved(text, key)
+                self.assertEqual(set(self.state()["blockkeys"]["alerts"][key]), {"sent", "severity"})
+                self.assertIn("blockkey-unplanned-" + node + ": CRITICAL", text)
+            self.assertNotIn("shows no planned change for", text)
+        landed = info(84000, anchor=point(3))
+        landed["last_change"] = {"height": 80000, "result": "landed", "block": digest(80000)}
+        landed["next_block"].update(mldsa44=algorithm(11), slhdsa128s=algorithm(12))
+        text = self.evaluate(self.sample(1800, success(landed)))
+        self.assertIn("resolved: blockkey-missed-A, blockkey-missed-B", text)
+        self.assertNotIn("blockkey-missed-A:", text)
+        self.assertNotIn("blockkey-missed-B:", text)
+        self.assertEqual(self.state()["blockkeys"]["alerts"], {})
+
     def test_optional_item_is_not_missed(self):
         self.plan([{**entry(), "optional": True}])
         for offset, tip in ((0, 79999), (600, 90000), (1200, 90000)):

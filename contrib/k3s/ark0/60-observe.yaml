@@ -687,6 +687,9 @@ data:
 
             key = "blockkey-missed-" + node
             reason = untrustworthy(value)
+            if (reason is None and info["anchor"]["outpoint"] != info["initial_anchor"]
+                    and info["anchor"]["outpoint"] not in entries):
+                reason = "current anchor is unplanned"
             if reason is not None:
                 if key in alerts:
                     found[key] = (
