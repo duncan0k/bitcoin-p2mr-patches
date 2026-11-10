@@ -199,20 +199,86 @@ data:
     echo "$line" >> /observe/observe.log
     echo "$line"
 
+    # Keep block key state separate from the established 17-field log. The
+    # default RPC omits public keys; only fingerprints are needed here.
+    statusA=0
+    statusB=0
+    $A -rpcclienttimeout=10 getblockkeyinfo > /tmp/blockkeys-a.json 2> /tmp/blockkeys-a.err || statusA=$?
+    $B -rpcclienttimeout=10 getblockkeyinfo > /tmp/blockkeys-b.json 2> /tmp/blockkeys-b.err || statusB=$?
+    python3 - "$ts" "$statusA" "$statusB" <<'PY'
+    import json, re, subprocess, sys
+
+    def failure(stderr, status):
+        match = re.search(r"^error code:\s*(-?\d+)\s*$", stderr, re.MULTILINE)
+        code = int(match[1]) if match else None
+        # Do not copy arbitrary stderr, which can carry credentials.
+        return {"code": code, "exit_status": status,
+                "kind": "rpc" if code is not None else "client"}
+
+    def header(node, block):
+        call = subprocess.run(["bitcoin-cli", "-conf=/tmp/%s.conf" % node, "-datadir=/tmp",
+                               "-rpcclienttimeout=5", "getblockheader", block],
+                              capture_output=True, text=True, check=False)
+        if call.returncode:
+            return None, failure(call.stderr, call.returncode)
+        return json.loads(call.stdout), None
+
+    def result(node, status):
+        if status:
+            with open("/tmp/blockkeys-%s.err" % node) as handle:
+                return {"error": failure(handle.read(), status)}
+        try:
+            with open("/tmp/blockkeys-%s.json" % node) as handle:
+                info = json.load(handle)
+        except ValueError:
+            return {"error": {"code": None, "kind": "invalid-result"}}
+        value = {"result": info}
+        # A ten-minute sample can skip E - 1. Read its header by the landing
+        # block's parent hash, so a reorg cannot mix two branches. No keys or
+        # signatures are fetched. Keep the state even if this extra RPC fails.
+        if isinstance(info, dict) and isinstance(info.get("last_change"), dict):
+            try:
+                last = info["last_change"]
+                landing, error = header(node, last["block"])
+                if error is None:
+                    intent, error = header(node, landing["previousblockhash"])
+                if error is not None:
+                    value["intent_error"] = error
+                elif (landing["hash"] != last["block"] or landing["height"] != last["height"]
+                      or intent["hash"] != landing["previousblockhash"] or intent["height"] != last["height"] - 1
+                      or type(intent["version"]) is not int or type(info["intent_bit"]) is not int
+                      or not 0 <= info["intent_bit"] < 32):
+                    raise ValueError("invalid intent header")
+                else:
+                    value["decided_intent"] = {"hash": intent["hash"], "height": intent["height"],
+                                               "value": bool(intent["version"] & (1 << info["intent_bit"]))}
+            except (KeyError, TypeError, ValueError):
+                value["intent_error"] = {"code": None, "kind": "invalid-result"}
+            except OSError:
+                value["intent_error"] = {"code": None, "kind": "client"}
+        return value
+
+    sample = {"utc": sys.argv[1], "A": result("a", int(sys.argv[2])),
+              "B": result("b", int(sys.argv[3]))}
+    with open("/observe/blockkeys.log", "a") as handle:
+        handle.write(json.dumps(sample, separators=(",", ":")) + "\n")
+    PY
+
     # Its own failure must not fail this run: the Job would be retried and
     # append a second line for the same ten minutes.
     python3 /script/alert.py || echo "alert.py exited $?" >&2
 
   alert.py: |
     #!/usr/bin/env python3
-    """Turn what observe.log and soak.log say into notifications.
+    """Turn what observe.log, soak.log and blockkeys.log say into notifications.
 
-    Runs at the end of every observe run. It reads the last lines of both logs,
+    Runs at the end of every observe run. It reads the last lines of the logs,
     works out which problems are present now, and posts to the webhook in
     /alert/webhook-url when that set changes: once when a problem appears, once
     when the last one clears, and again every six hours while any persists. What
     it last sent is kept in /observe/alert-state.json, so an unchanged problem is
-    not repeated every ten minutes. Only a post that went through is recorded:
+    not repeated every ten minutes. Block key rules have their own cooldowns
+    and lifecycle notices in that same file. Only a post that went through is recorded:
     without the Secret it prints what it would have sent and records nothing, and a
     failed post is retried by the next run. Delivery is at least once: a run that
     dies between a post and its record, or cannot rename the record into place,
@@ -234,11 +300,14 @@ data:
     import json
     import math
     import os
+    import re
     import sys
     import urllib.request
 
     OBSERVE_LOG = "/observe/observe.log"
     SOAK_LOG = "/observe/soak.log"
+    BLOCKKEY_LOG = "/observe/blockkeys.log"
+    PLAN = "/blockkey-plan/plan.json"
     STATE = "/observe/alert-state.json"
     LOCK = "/observe/alert.lock"
     WEBHOOK = "/alert/webhook-url"
@@ -250,6 +319,8 @@ data:
     OBSERVE_STALE = 20 * 60    # the newest observe line older than this
     SOAK_STALE = 10 * 3600     # soak runs every six hours and may take 3 h 20 min
     WINDOW = 3600              # restarts and chain tips are compared with an hour ago
+    BLOCKKEY_GRACE = 2 * 3600  # migration and an incomplete roll may take this long
+    ANCHOR_REMIND = 24 * 3600  # a missing anchor before H5 is not yet a chain failure
 
 
     def say(message, stream=None):
@@ -377,6 +448,302 @@ data:
         return found
 
 
+    def unique_object(pairs):
+        """Reject duplicate JSON keys rather than trusting the last value."""
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError("duplicate JSON key")
+            out[key] = value
+        return out
+
+
+    def reject_constant(value):
+        raise ValueError("non-finite JSON number")
+
+
+    def sha256(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+    def height(value, minimum=1):
+        return type(value) is int and minimum <= value <= 2147483647
+
+
+    def validate_plan_entry(entry):
+        fields = {"effective_height", "record_sha256", "mldsa44_sha256", "slhdsa128s_sha256"}
+        if not isinstance(entry, dict) or set(entry) != fields:
+            raise ValueError("plan entry fields differ from the format")
+        if not height(entry["effective_height"]) or not all(sha256(entry[k]) for k in fields - {"effective_height"}):
+            raise ValueError("invalid plan height or SHA256")
+        return entry
+
+
+    def load_plan():
+        """An absent optional plan approves nothing; every malformed file is an error."""
+        try:
+            with open(PLAN) as handle:
+                plan = json.load(handle, object_pairs_hook=unique_object, parse_constant=reject_constant)
+        except FileNotFoundError:
+            return []
+        if not isinstance(plan, dict) or set(plan) != {"version", "changes"}:
+            raise ValueError("plan fields differ from the format")
+        if type(plan["version"]) is not int or plan["version"] != 1 or not isinstance(plan["changes"], list):
+            raise ValueError("unsupported plan version or changes")
+        records = set()
+        for entry in plan["changes"]:
+            validate_plan_entry(entry)
+            if entry["record_sha256"] in records:
+                raise ValueError("duplicate plan record")
+            records.add(entry["record_sha256"])
+        return plan["changes"]
+
+
+    def outpoint(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}:[0-9]+", value) is not None
+
+
+    def validate_info(info):
+        """Validate the RPC fields used below; a broken result counts as an RPC failure."""
+        if not isinstance(info, dict) or not height(info["height"]) or not height(info["tip_height"], 0):
+            raise ValueError("invalid RPC heights")
+        if not sha256(info["tip_hash"]):
+            raise ValueError("invalid RPC tip")
+        anchor = info["anchor"]
+        if not outpoint(anchor["outpoint"]) or not isinstance(anchor["state"], str):
+            raise ValueError("invalid RPC anchor")
+        if anchor["created_height"] is not None and not height(anchor["created_height"], 0):
+            raise ValueError("invalid RPC anchor height")
+        if type(info["migration"]["validated"]) is not bool:
+            raise ValueError("invalid RPC migration")
+        pending = info["pending"]
+        if pending is not None:
+            if not height(pending["effective_height"]) or not sha256(pending["record_sha256"]):
+                raise ValueError("invalid RPC pending record")
+            if pending["intent"] is not None and type(pending["intent"]) is not bool:
+                raise ValueError("invalid RPC intent")
+            for name in ("mldsa44", "slhdsa128s"):
+                algorithm = pending[name]
+                if (type(algorithm["k"]) is not int or type(algorithm["n"]) is not int
+                        or not isinstance(algorithm["keys"], list)
+                        or not all(sha256(key["sha256"]) for key in algorithm["keys"])):
+                    raise ValueError("invalid RPC pending keys")
+        last = info["last_change"]
+        if last is not None and (not height(last["height"]) or last["result"] not in ("landed", "lapsed")
+                                 or not sha256(last["block"])):
+            raise ValueError("invalid RPC last change")
+        blocked = info["blocked_on_intent"]
+        if blocked is not None and (not sha256(blocked["hash"]) or not height(blocked["height"], 0)):
+            raise ValueError("invalid RPC blocked intent")
+
+
+    def blockkey_result(value):
+        if isinstance(value, dict) and set(value) == {"error"} and isinstance(value["error"], dict):
+            code = value["error"].get("code")
+            code = code if type(code) is int else None
+            return {"status": "absent" if code == -32601 else "error", "code": code}
+        try:
+            if (not isinstance(value, dict) or "result" not in value
+                    or set(value) - {"result", "decided_intent", "intent_error"}
+                    or {"decided_intent", "intent_error"} <= set(value)):
+                raise ValueError("invalid RPC envelope")
+            validate_info(value["result"])
+            decided = value.get("decided_intent")
+            if decided is not None:
+                last = value["result"]["last_change"]
+                if (last is None or not sha256(decided["hash"]) or type(decided["value"]) is not bool
+                        or not height(decided["height"], 0) or decided["height"] != last["height"] - 1):
+                    raise ValueError("invalid decided intent")
+            if "intent_error" in value and not isinstance(value["intent_error"], dict):
+                raise ValueError("invalid intent error")
+        except (KeyError, TypeError, ValueError):
+            return {"status": "error", "code": None}
+        return {"status": "ok", "info": value["result"], "decided_intent": value.get("decided_intent"),
+                "intent_error": value.get("intent_error")}
+
+
+    def blockkey_observations(lines):
+        out = []
+        for raw in lines:
+            sample = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+            out.append({"ts": parse_ts(sample["utc"]),
+                        "nodes": {node: blockkey_result(sample.get(node)) for node in ("A", "B")}})
+        return out
+
+
+    def planned(pending, entries):
+        if pending is None:
+            return None
+        hashes = {}
+        for name in ("mldsa44", "slhdsa128s"):
+            algorithm = pending[name]
+            if algorithm["k"] != 1 or algorithm["n"] != 1 or len(algorithm["keys"]) != 1:
+                return None
+            hashes[name + "_sha256"] = algorithm["keys"][0]["sha256"]
+        expected = {"effective_height": pending["effective_height"],
+                    "record_sha256": pending["record_sha256"], **hashes}
+        return next((entry for entry in entries if entry == expected), None)
+
+
+    def blockkey_problems(samples, stored):
+        """Current problems, lifecycle notices and the planned records seen at each anchor."""
+        found, events, known = {}, {}, {}
+        unplanned = {node: value for node, value in stored.get("unplanned", {}).items()
+                     if node in ("A", "B") and isinstance(value, dict)
+                     and height(value.get("effective_height")) and sha256(value.get("record_sha256"))}
+        if not samples or all(samples[-1]["nodes"][n]["status"] == "absent" for n in ("A", "B")):
+            return found, events, stored.get("known", {}), unplanned
+        try:
+            entries = load_plan()
+        except (OSError, ValueError) as error:
+            say("alert: block key plan rejected: " + type(error).__name__, sys.stderr)
+            entries = []
+            found["blockkey-plan"] = (
+                "ERROR plan.json is unreadable or malformed; fix the ConfigMap using the README format", REMIND)
+
+        for point, entry in stored.get("known", {}).items():
+            try:
+                validate_plan_entry(entry)
+            except ValueError:
+                continue
+            if outpoint(point) and entry in entries:
+                known[point] = entry
+
+        # last_change has no record hash. Only a matching pending record at the
+        # same anchor, from this log or delivered state, can identify its plan.
+        for sample in samples:
+            for node, value in sample["nodes"].items():
+                if value["status"] == "ok":
+                    info = value["info"]
+                    entry = planned(info["pending"], entries)
+                    if entry is not None:
+                        known[info["anchor"]["outpoint"]] = entry
+                    if info["pending"] is not None and entry is None:
+                        unplanned[node] = {k: info["pending"][k] for k in ("effective_height", "record_sha256")}
+                    else:
+                        unplanned.pop(node, None)
+
+        def notice(identity, message, node):
+            event = events.setdefault(identity, {"message": message, "nodes": set()})
+            event["nodes"].add(node)
+
+        for sample in samples:
+            for node, value in sample["nodes"].items():
+                if value["status"] != "ok":
+                    continue
+                info = value["info"]
+                point = info["anchor"]["outpoint"]
+                pending = info["pending"]
+                entry = planned(pending, entries)
+                if entry is not None:
+                    identity = entry["record_sha256"] + ":" + point
+                    label = "NOTICE planned change E %d, record %s" % (
+                        entry["effective_height"], entry["record_sha256"])
+                    notice(identity + ":pending", label + " appeared", node)
+                    if pending["intent"] is not None:
+                        decision = "true" if pending["intent"] else "false"
+                        notice(identity + ":intent:" + decision + ":" + info["tip_hash"],
+                               label + ": intent " + decision, node)
+                last = info["last_change"]
+                entry = known.get(point)
+                if last is not None and entry is not None and last["height"] == entry["effective_height"]:
+                    decided = value.get("decided_intent")
+                    if decided is not None:
+                        decision = "true" if decided["value"] else "false"
+                        notice(entry["record_sha256"] + ":" + point + ":intent:" + decision + ":" + decided["hash"],
+                               "NOTICE planned change E %d, record %s: intent %s" % (
+                                   entry["effective_height"], entry["record_sha256"], decision), node)
+                    identity = entry["record_sha256"] + ":" + point + ":last:"
+                    notice(identity + last["result"] + ":" + last["block"],
+                           "NOTICE planned change E %d %s in block %s" % (
+                               last["height"], last["result"], last["block"]), node)
+
+        cur = samples[-1]
+        previous = samples[-2] if len(samples) >= 2 else None
+        for node, value in cur["nodes"].items():
+            # An unreadable node is not proof that a cold-key change is gone.
+            if node in unplanned:
+                found["blockkey-unplanned-" + node] = (
+                    "CRITICAL node %s has an unresolved unplanned pending change for E %d; verify the cold "
+                    "key and ceremony record, and withhold intent approval%s" % (
+                        node, unplanned[node]["effective_height"],
+                        " (the latest RPC state is unreadable)" if value["status"] != "ok" else ""), 0)
+            if value["status"] == "error":
+                before = previous["nodes"][node] if previous else None
+                if before and (before["status"] == "error" or before.get("intent_error") is not None):
+                    found["blockkey-rpc-" + node] = (
+                        "WARNING getblockkeyinfo failed on node %s in the last two samples (code %s); "
+                        "check RPC connectivity, credentials and node logs" % (node, value["code"]), REMIND)
+                continue
+            if value["status"] != "ok":
+                continue
+            info = value["info"]
+            before = previous["nodes"][node] if previous else None
+            if (value.get("intent_error") is not None and before
+                    and (before["status"] == "error" or before.get("intent_error") is not None)):
+                found["blockkey-rpc-" + node] = (
+                    "WARNING intent-header RPC failed on node %s in the last two samples; check RPC "
+                    "and block availability so the intent notice can be delivered" % node, REMIND)
+
+            if info["anchor"]["state"] != "unspent":
+                if info["tip_height"] >= info["height"]:
+                    found["blockkey-anchor-" + node] = (
+                        "CRITICAL node %s has no unspent current anchor at or above H5; inspect its UTXO "
+                        "view and migration before resuming production" % node, REMIND)
+                else:
+                    found["blockkey-anchor-before-H5-" + node] = (
+                        "WARNING node %s has no unspent initial anchor before H5; establish and verify A0 "
+                        "before activation" % node, ANCHOR_REMIND)
+            since = None
+            for sample in samples:
+                past = sample["nodes"][node]
+                if past["status"] == "absent" or (past["status"] == "ok" and past["info"]["migration"]["validated"]):
+                    since = None
+                elif past["status"] == "ok" and since is None:
+                    since = sample["ts"]
+            if not info["migration"]["validated"] and since is not None and cur["ts"] - since > BLOCKKEY_GRACE:
+                found["blockkey-migration-" + node] = (
+                    "WARNING node %s migration has not validated for over two hours; inspect rebuild/IBD "
+                    "progress and do not treat it as certified" % node, REMIND)
+            blocked = info["blocked_on_intent"]
+            before = previous["nodes"][node] if previous else None
+            if (blocked is not None and before and before["status"] == "ok"
+                    and before["info"]["blocked_on_intent"] is not None
+                    and before["info"]["blocked_on_intent"]["hash"] == blocked["hash"]):
+                found["blockkey-blocked-" + node] = (
+                    "WARNING node %s is still waiting for intent block %s (height %d); inspect peers and "
+                    "fetch the missing intent before its dependent blocks" % (node, blocked["hash"], blocked["height"]), REMIND)
+
+        pair = tuple(cur["nodes"][n]["status"] for n in ("A", "B"))
+        if set(pair) == {"ok", "absent"}:
+            since = None
+            for sample in samples:
+                past = tuple(sample["nodes"][n]["status"] for n in ("A", "B"))
+                if past == pair and since is None:
+                    since = sample["ts"]
+                elif past != pair and "error" not in past:
+                    since = None
+            if since is not None and cur["ts"] - since > BLOCKKEY_GRACE:
+                found["blockkey-roll"] = (
+                    "WARNING getblockkeyinfo has been present only on node %s for over two hours; "
+                    "finish or roll back the node rollout" % ("A" if pair[0] == "ok" else "B"), REMIND)
+        if pair == ("ok", "ok"):
+            a, b = (cur["nodes"][n]["info"] for n in ("A", "B"))
+            if a["tip_hash"] == b["tip_hash"] and a["tip_height"] == b["tip_height"]:
+                fields = []
+                if any(a["anchor"][k] != b["anchor"][k] for k in ("outpoint", "state", "created_height")):
+                    fields.append("anchor")
+                if a["pending"] != b["pending"]:
+                    fields.append("pending")
+                if fields:
+                    found["blockkey-disagreement"] = (
+                        "CRITICAL nodes A and B disagree on %s at tip %s; compare builds, configuration "
+                        "and chainstate before approving a change" % (" and ".join(fields), a["tip_hash"]), REMIND)
+        messages = {key: value["message"] + " (nodes " + ", ".join(sorted(value["nodes"])) + ")"
+                    for key, value in events.items()}
+        return found, messages, known, unplanned
+
+
     def secret_url(path):
         """The https URL held in path: "" when there is none, None when the file cannot be used.
 
@@ -449,9 +816,21 @@ data:
         if not isinstance(state, dict):
             return {}
         firing = state.get("firing")
+        blockkeys = state.get("blockkeys")
+        blockkeys = blockkeys if isinstance(blockkeys, dict) else {}
+        sent = blockkeys.get("sent")
+        events = blockkeys.get("events")
+        known = blockkeys.get("known")
+        unplanned = blockkeys.get("unplanned")
         return {
             "firing": {str(k): str(v) for k, v in firing.items()} if isinstance(firing, dict) else {},
             "sent": timestamp(state.get("sent"), now),
+            "blockkeys": {
+                "sent": {str(k): timestamp(v, now) for k, v in sent.items()} if isinstance(sent, dict) else {},
+                "events": [v for v in events if isinstance(v, str)] if isinstance(events, list) else [],
+                "known": known if isinstance(known, dict) else {},
+                "unplanned": unplanned if isinstance(unplanned, dict) else {},
+            },
         }
 
 
@@ -544,18 +923,45 @@ data:
         new = sorted(k for k in found if k not in firing)
         gone = sorted(k for k in firing if k not in found)
         due = bool(found) and now - state.get("sent", 0) >= REMIND
-        if not new and not gone and not due:
+        ordinary = bool(new or gone or due)
+
+        # Non-verbose RPC results are larger than observe lines. Keep enough
+        # history for both two-hour grace periods, including transient errors.
+        samples = blockkey_observations(tail(BLOCKKEY_LOG, 1024 * 1024) or [])
+        stored = state.get("blockkeys", {})
+        key_found, events, known, unplanned = blockkey_problems(samples, stored)
+        sent = stored.get("sent", {})
+        key_due = sorted(k for k, (_, cooldown) in key_found.items()
+                         if cooldown == 0 or k not in sent or now - sent[k] >= cooldown)
+        key_gone = sorted(k for k in sent if k not in key_found)
+        delivered = set(stored.get("events", []))
+        notices = [k for k in events if k not in delivered]
+        if not ordinary and not key_due and not key_gone and not notices:
             return None
-        if found:
+        if key_found or key_gone or notices:
+            lines = ["*[ark0] observation and block keys*"]
+        elif found:
             lines = ["*[ark0] %d problem%s*" % (len(found), "" if len(found) == 1 else "s")]
-            lines += ["- %s%s: %s" % ("NEW " if k in new else "", k, found[k]) for k in sorted(found)]
         else:
             lines = ["*[ark0] all clear*"]
-        if gone:
-            lines.append("resolved: " + ", ".join(gone))
+        if ordinary:
+            lines += ["- %s%s: %s" % ("NEW " if k in new else "", k, found[k]) for k in sorted(found)]
+        lines += ["- %s: %s" % (k, key_found[k][0]) for k in key_due]
+        lines += ["- " + events[k] for k in notices]
+        if gone or key_gone:
+            lines.append("resolved: " + ", ".join(gone + key_gone))
         if obs:
             lines.append("latest: `" + obs[-1]["raw"] + "`")
-        return lines, {"firing": {k: firing.get(k, iso(now)) for k in found}, "sent": now if found else 0}
+        return lines, {
+            "firing": {k: firing.get(k, iso(now)) for k in found},
+            "sent": (now if found else 0) if ordinary else state.get("sent", 0),
+            "blockkeys": {
+                "sent": {k: now if k in key_due else sent[k] for k in key_found},
+                "events": sorted(delivered | set(notices)),
+                "known": known,
+                "unplanned": unplanned,
+            },
+        }
 
 
     def deliver(lines, state, locked):
@@ -640,6 +1046,7 @@ spec:
                 - { name: secrets, mountPath: /secrets, readOnly: true }
                 - { name: observe, mountPath: /observe }
                 - { name: alert, mountPath: /alert, readOnly: true }
+                - { name: blockkey-plan, mountPath: /blockkey-plan, readOnly: true }
           volumes:
             - name: script
               configMap:
@@ -670,3 +1077,11 @@ spec:
                   - { key: webhook-url, path: webhook-url }
                   - { key: heartbeat-url, path: heartbeat-url }
                 defaultMode: 0440
+            # Applied separately by the operator, before a cold-key ceremony.
+            - name: blockkey-plan
+              configMap:
+                name: ark0-blockkey-plan
+                optional: true
+                items:
+                  - { key: plan.json, path: plan.json }
+                defaultMode: 0444
