@@ -1,7 +1,7 @@
 From d17c2d94930a38cf9c2c34c9df7fd9430c50f38f Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 12:29:58 -0700
-Subject: [PATCH 148/167] doc: the record hash, the proposal check of the
+Subject: [PATCH 148/168] doc: the record hash, the proposal check of the
  reference, and the log of a key change that changes nothing
 
 ---

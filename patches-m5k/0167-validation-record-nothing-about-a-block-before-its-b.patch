@@ -1,7 +1,7 @@
 From d636342b9c295d51122837eba61e789123487eeb Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Tue, 10 Nov 2026 02:26:39 -0700
-Subject: [PATCH 167/167] validation: record nothing about a block before its
+Subject: [PATCH 167/168] validation: record nothing about a block before its
  block key signatures pass
 
 The block keys depend on a block's ancestors, so their signatures are

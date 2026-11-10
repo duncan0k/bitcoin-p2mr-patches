@@ -1,7 +1,7 @@
 From 8b030fb702f818a08fcc0af38e7bfcf76512bd7d Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 12:29:58 -0700
-Subject: [PATCH 146/167] rpc: record_sha256 is the SHA256 of the record's
+Subject: [PATCH 146/168] rpc: record_sha256 is the SHA256 of the record's
  payload
 
 getblockkeyinfo reported the SHA256 of the record's whole script, 2747 bytes. The operator's landing allowlist names a record by the SHA256 of its payload, the 2743 bytes between OP_PUSHDATA2 with its length and the final OP_RETURN, and the producer compares the two. SignetKeyRecordHash computes it in one place; a unit test checks it against both records of the test vectors.

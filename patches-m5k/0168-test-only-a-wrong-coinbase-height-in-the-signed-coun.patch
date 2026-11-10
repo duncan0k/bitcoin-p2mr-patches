@@ -1,0 +1,29 @@
+From 6b650f4173d2f0a6283d66d5b1d7421f88b9fac9 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Tue, 10 Nov 2026 05:34:21 -0700
+Subject: [PATCH 168/168] test: only a wrong coinbase height in the signed
+ counterexample
+
+create_coinbase() derives the lock time from the height it is given, so
+the block built with a wrong height was not final either, and the node
+answered bad-txns-nonfinal before it looked at the height. Keep the lock
+time of the right height.
+---
+ test/functional/feature_signet_blockkeys_time.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/test/functional/feature_signet_blockkeys_time.py b/test/functional/feature_signet_blockkeys_time.py
+index d23dc87..5c0b4c1 100644
+--- a/test/functional/feature_signet_blockkeys_time.py
++++ b/test/functional/feature_signet_blockkeys_time.py
+@@ -57,6 +57,7 @@ class SignetBlockKeysTimeTest(BitcoinTestFramework):
+         script = signet_key_anchor_script(self.cold_pubkey) if anchor else CScript([OP_TRUE])
+         height = tmpl["height"] if coinbase_height is None else coinbase_height
+         coinbase = create_coinbase(height, script_pubkey=script, halving_period=210_000)
++        coinbase.nLockTime = tmpl["height"] - 1  # final at the block's real height
+         block = create_block(tmpl=tmpl, coinbase=coinbase)
+         add_witness_commitment(block)
+         if tmpl["height"] >= H5:
+-- 
+2.49.0.windows.1
+

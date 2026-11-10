@@ -1,7 +1,7 @@
 From 0474be9e66c1ed955d55f2c2613a665ca347baa1 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 09:53:39 -0700
-Subject: [PATCH 136/167] test: add key_bits, single_source and migration_state
+Subject: [PATCH 136/168] test: add key_bits, single_source and migration_state
  to signet_blockkeys_tests
 
 key_bits checks rules L-1 and L-2 for the intent and landing bits, single_source that getblockkeyinfo reports the parameters the consensus code uses, and migration_state the startup decision, row by row, made before blocks are replayed; one more case checks that the stored intents load back.

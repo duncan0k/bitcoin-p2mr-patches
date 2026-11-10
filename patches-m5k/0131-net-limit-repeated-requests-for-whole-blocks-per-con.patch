@@ -1,7 +1,7 @@
 From 055ed778142a6fe97745feb91a7f9d2c659d05a9 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 07:08:00 -0700
-Subject: [PATCH 131/167] net: limit repeated requests for whole blocks, per
+Subject: [PATCH 131/168] net: limit repeated requests for whole blocks, per
  connection
 
 A node that rejects a block in CheckBlock does not mark it invalid, and

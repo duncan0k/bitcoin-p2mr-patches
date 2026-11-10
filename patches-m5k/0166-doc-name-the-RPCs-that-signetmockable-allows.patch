@@ -1,7 +1,7 @@
 From c11201beb18eaa66a53862473243eefbe68b2ac2 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Tue, 10 Nov 2026 01:27:26 -0700
-Subject: [PATCH 166/167] doc: name the RPCs that -signetmockable allows
+Subject: [PATCH 166/168] doc: name the RPCs that -signetmockable allows
 
 It allows setmocktime, mockscheduler and addconnection.
 ---
