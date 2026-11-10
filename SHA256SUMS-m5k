@@ -34,4 +34,4 @@ be684d8cc09f9aa5c9d3bcd1923db8ecc23350cd596fa42c66654f026f5fcd80 *0156-node-repo
 056a36129fb1b3f7476ad585f36a90d83ae26293620c8eae26cb965fba110933 *0159-doc-a-proposal-with-a-malformed-reference-is-refused.patch
 cff79daf3d7edbdb55b2cb4b8de54f92a5a6839969039bb9ebb7800913cd32e2 *0160-fuzz-the-form-checks-of-the-block-key-rules-in-Check.patch
 65a1c7949d47ca176f3ef72de5ca15dff3ce27600ff66593ed28f579f3557a08 *0161-test-block-keys-across-loadblock-orders-reindex-chec.patch
-9966e7f6b176f08848cbcd8207b2a506b59ba9e18fc93dcebb52ab5a8295af4f *0162-test-check-two-key-changes-signed-by-p2mr-ts-an-inde.patch
+7b9ffcd9918028f3e93b508c19edd6191fe120da350ac0224915cbac8f548cc3 *0162-test-check-two-key-changes-signed-by-p2mr-ts-an-inde.patch

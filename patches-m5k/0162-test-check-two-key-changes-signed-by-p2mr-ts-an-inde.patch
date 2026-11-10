@@ -1,4 +1,4 @@
-From e30e5732e2c47e101e31b87e1d274f5e25649e2e Mon Sep 17 00:00:00 2001
+From a250306142e48f4f7a8599166336dc49e931db9a Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 15:50:04 -0700
 Subject: [PATCH 162/162] test: check two key changes signed by p2mr-ts, an
@@ -243,7 +243,7 @@ index 0000000..b8f88a4
 + }
 +]
 diff --git a/src/test/signet_blockkeys_tests.cpp b/src/test/signet_blockkeys_tests.cpp
-index f7633b2..0e8da12 100644
+index f7633b2..14ad67c 100644
 --- a/src/test/signet_blockkeys_tests.cpp
 +++ b/src/test/signet_blockkeys_tests.cpp
 @@ -2,8 +2,10 @@
@@ -383,7 +383,7 @@ index f7633b2..0e8da12 100644
 +            CMutableTransaction tx;
 +            tx.version = 2;
 +            tx.nLockTime = given["locktime"].getInt<uint32_t>();
-+            tx.vin.emplace_back(anchor_point, CScript{}, CTxIn::MAX_SEQUENCE_NONFINAL);
++            tx.vin.emplace_back(anchor_point, CScript{}, uint32_t{CTxIn::MAX_SEQUENCE_NONFINAL});
 +            tx.vout = {spent, CTxOut{0, record_script}};
 +            DataStream unsigned_bytes;
 +            unsigned_bytes << TX_NO_WITNESS(tx);
