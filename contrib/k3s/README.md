@@ -49,7 +49,9 @@ needs its own name.
   image tarball into containerd. `CTR` defaults to `sudo -n k3s ctr`.
   The operator's `sudo` must not ask for a password. Every invocation uses
   `sudo -n`, including an exported `KUBECTL` or `CTR` beginning with `sudo`;
-  unavailable authorization fails immediately.
+  only the first command word is inspected, so a namespace argument on
+  kubectl or ctr cannot stand in for sudo's option. Unavailable authorization
+  fails immediately.
 - If the node reaches Docker Hub through a mirror rather than directly, pass
   the same host to `build-image.sh` as `REGISTRY_MIRROR`. kaniko does its own
   registry pulls and does not read containerd's mirror configuration, so a node
@@ -297,14 +299,16 @@ seconds for cleanup, force termination if necessary, and reap the worker.
 Cleanup closes descriptors and removes temporary files; it never opens a FIFO.
 Host snapshot preparation and cluster waits also run as background children
 with an interruptible parent wait and the same bounded local cancellation.
-The helper has its own 600-second total deadline. GNU `timeout` creates a
-separate process group, sends TERM to that group at 595 seconds, and sends
-KILL at 600 seconds. Its direct child stays alive after TERM even if an
-intermediate shell exits while cleanup is still running, so KILL remains
-armed for every process inheriting the lock. The bound includes lock
-acquisition, copying, input, verification, commit, rollback and cleanup,
+The helper has its own 600-second total deadline. The transaction and an
+independent watchdog start in separate sessions using `setsid`. The watchdog
+knows the transaction's process group, sends that group TERM at 595 seconds,
+allows five seconds for cleanup, then sends KILL at 600 seconds. Killing the
+direct transaction shell, or losing the shell that started the watchdog,
+does not disarm it. A normally completed transaction disarms and reaps its
+watchdog only after the whole transaction group has ended. The bound includes
+lock acquisition, copying, input, verification, commit, rollback and cleanup,
 independently of the host connection. Dockerfile seeding, workspace seeding
-and image-context copying use the same supervisor and 600-second bound.
+and image-context copying use the same watchdog and 600-second bound.
 Under the root's exclusive lock, the
 next staging removes earlier staging temporaries older than 600 seconds and
 leaves younger ones alone, restoring a saved previous context first if its
@@ -316,12 +320,30 @@ and use that copy for both provenance reads and kaniko. The private directory
 is removed on success, failure or a handled interruption, after confirming
 Kaniko has stopped. If stopping its pod fails, the copy is retained and its
 path is reported. The helper keeps ownership during copying and verification
-until the host acknowledges the completed copy; a lost connection before
-acknowledgement cleans up within the helper's deadline. All cluster and
-containerd operations in the build launcher, image builder, miner staging and
-seeding run in background groups with interruptible host waits and bounded
-local cancellation. The builder remains the exception to provenance checks:
-it has a Dockerfile but no published build.
+until the host acknowledges the completed copy. The supervisor then sends
+`context complete <status>` only after the transaction group has ended. A
+transport's exit status never proves completion. A missing, invalid or lost
+completion message, a failed lock wait, and cancellation all enter the owner's
+cleanup, including when the remote directory was created before an error.
+Cleanup uses a separate helper transaction with its own watchdog and the same
+root's exclusive lock before removing that private directory; it cannot remove
+a copy while its copier still holds the shared lock. Normal cleanup takes that
+exclusive lock too. Reclamation allows a 600-second lock wait, then a separate
+60-second margin, for a total 660-second deadline including TERM/KILL cleanup.
+Ordinary helpers have 630-second host waits; reclamation's host wait is 690
+seconds, including the same 30-second delivery margin.
+
+The next image build of that root collects private contexts older than 600
+seconds under the same exclusive lock, so an owner that never reclaims its
+directory leaves a recoverable copy. Younger copies and other roots are left
+alone. Copy completion refreshes the directory timestamp after `cp -a`, so an
+old source context does not make a fresh private copy look expired. Forced
+termination during a hung removal can leave files behind; the next locked
+collection removes that expired residue. All cluster and containerd operations
+in the build launcher, image builder, miner staging and seeding run in
+background groups with interruptible host waits and bounded local cancellation.
+The builder remains the exception to provenance checks: it has a Dockerfile
+but no published build.
 Runtime contexts need a complete `context/` checksum list, including the
 Dockerfile. Contexts published before this format are refused: their provenance
 listed only bare binary names and cannot attest to every image input. There is
@@ -354,13 +376,14 @@ both use these private copies.
 
 The build shell also holds `$WORK/.build.lock` exclusively for its whole run,
 covering checkout preparation, the export and both caches. Every lock
-acquisition uses `flock -w 60` and fails with a clear message at the bound.
+acquisition normally uses `flock -w 60` and fails with a clear message at
+the bound; private-context reclamation allows the copier's 600-second lifetime.
 Lock files are never removed. Publication and the build lock run in the Ubuntu
 24.04 builder image; context copying, staging and seeding run in the pinned
 Ubuntu 22.04 helper from `shell.yaml`. Both need `flock` from `util-linux`;
 confirm its presence and locking between two pods, one of each image, on the
-same PVC before acceptance. Check GNU `timeout` in that same helper pod;
-the supervisor uses its process-group mode and needs no `setsid`.
+same PVC before acceptance. Check GNU `timeout` and `setsid` from `util-linux`
+in that same helper pod; the host transport also needs GNU `timeout`.
 Kaniko only reads the completed private copy and takes no lock.
 
 The publication helpers can be checked on the test cluster's Linux machine,

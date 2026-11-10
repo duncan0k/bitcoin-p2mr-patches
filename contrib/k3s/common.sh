@@ -14,11 +14,7 @@ noninteractive_sudo_command() {
     local command="$1" executable arguments
     read -r executable arguments <<< "$command"
     if [ "${executable##*/}" = sudo ]; then
-        case " $arguments " in
-            *' -n '*) ;;
-            *) arguments="-n${arguments:+ $arguments}" ;;
-        esac
-        printf '%s %s\n' "$executable" "$arguments"
+        printf '%s -n%s\n' "$executable" "${arguments:+ $arguments}"
     else
         printf '%s\n' "$command"
     fi
