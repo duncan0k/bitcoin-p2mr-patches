@@ -44,9 +44,12 @@ needs its own name.
   internet access from pods (the builder pulls Ubuntu packages, the Job clones
   `bitcoin/bitcoin`).
 - `kubectl` access. On a k3s node without a kubeconfig in the invoking user's
-  home, export `KUBECTL="sudo k3s kubectl"`; every script honours it.
+  home, export `KUBECTL="sudo -n k3s kubectl"`; every script honours it.
 - Shell access to the node for the one step Kubernetes cannot do: importing an
-  image tarball into containerd. `CTR` defaults to `sudo k3s ctr`.
+  image tarball into containerd. `CTR` defaults to `sudo -n k3s ctr`.
+  The operator's `sudo` must not ask for a password. Every invocation uses
+  `sudo -n`, including an exported `KUBECTL` or `CTR` beginning with `sudo`;
+  unavailable authorization fails immediately.
 - If the node reaches Docker Hub through a mirror rather than directly, pass
   the same host to `build-image.sh` as `REGISTRY_MIRROR`. kaniko does its own
   registry pulls and does not read containerd's mirror configuration, so a node
@@ -66,7 +69,7 @@ or Ingress exists in the namespace: nothing here needs inbound connectivity.
 From a checkout of this repository, on a machine that can reach the cluster:
 
 ```bash
-export KUBECTL="sudo k3s kubectl"
+export KUBECTL="sudo -n k3s kubectl"
 contrib/k3s/seed.sh                 # namespace, volume, patches, build contexts
 contrib/k3s/build-image.sh builder  # p2mr-builder:v31.1-<hash of Dockerfile.builder>
 contrib/k3s/run-build.sh            # one build-and-test run
@@ -92,7 +95,7 @@ in this checkout. Give it the reference the tooling now resolves:
 
 ```bash
 REF="$( . contrib/k3s/common.sh && canonical_image_ref "$(builder_image_ref)" )"
-sudo k3s ctr -n k8s.io images tag --local \
+sudo -n k3s ctr -n k8s.io images tag --local \
     docker.io/library/p2mr-builder:v31.1 "$REF"
 ```
 
@@ -108,7 +111,7 @@ If it does fail that way, the reference is already there and the question is
 whether it names this image. Compare, and do not reach for `--force`:
 
 ```bash
-sudo k3s ctr -n k8s.io images ls \
+sudo -n k3s ctr -n k8s.io images ls \
   | awk -v r="$REF" '$1 == r || $1 == "docker.io/library/p2mr-builder:v31.1" { print $1, $3 }'
 ```
 
@@ -133,7 +136,7 @@ lock's bound.
 The consensus series alone (the ten patches in `patches/`, the default):
 
 ```bash
-KUBECTL="sudo k3s kubectl" contrib/k3s/run-build.sh
+KUBECTL="sudo -n k3s kubectl" contrib/k3s/run-build.sh
 ```
 
 The full M0.5 set (those ten plus the twenty-four in `patches-m05/`), from a fresh
@@ -141,7 +144,7 @@ clone, with the P2MR functional tests and then the whole default functional
 set:
 
 ```bash
-KUBECTL="sudo k3s kubectl" \
+KUBECTL="sudo -n k3s kubectl" \
 PATCH_SETS="master m05" \
 FRESH_CLONE=1 \
 RUN_DEFAULT_FUNCTIONAL=1 \
@@ -153,13 +156,13 @@ Either one with the retarget spacing patch on top, which is what the two Ark-0
 nodes ran from 2026-09-22 to 2026-09-25:
 
 ```bash
-KUBECTL="sudo k3s kubectl" \
+KUBECTL="sudo -n k3s kubectl" \
 PATCH_SETS="master spacing" \
 FRESH_CLONE=1 \
 FUNCTIONAL_TESTS="feature_p2mr.py feature_p2mr_signet.py feature_signet.py tool_signet_miner.py p2p_segwit.py" \
 contrib/k3s/run-build.sh
 
-KUBECTL="sudo k3s kubectl" \
+KUBECTL="sudo -n k3s kubectl" \
 PATCH_SETS="master m05 spacing" \
 FRESH_CLONE=1 \
 RUN_DEFAULT_FUNCTIONAL=1 \
@@ -171,7 +174,7 @@ The M1 series (`patches-m1/`, `OP_CHECKMLDSA44`) on top of all three, which is
 what both Ark-0 nodes run since 2026-09-25:
 
 ```bash
-KUBECTL="sudo k3s kubectl" \
+KUBECTL="sudo -n k3s kubectl" \
 PATCH_SETS="master m05 spacing m1" \
 FRESH_CLONE=1 \
 RUN_DEFAULT_FUNCTIONAL=1 \
@@ -294,10 +297,15 @@ seconds for cleanup, force termination if necessary, and reap the worker.
 Cleanup closes descriptors and removes temporary files; it never opens a FIFO.
 Host snapshot preparation and cluster waits also run as background children
 with an interruptible parent wait and the same bounded local cancellation.
-The helper has its own 600-second total deadline: TERM at 595 seconds permits
-five seconds of trapped rollback and temporary cleanup before forced exit.
-This deadline covers lock acquisition, copying, input, verification and commit,
-independently of the host connection. Under the root's exclusive lock, the
+The helper has its own 600-second total deadline. GNU `timeout` creates a
+separate process group, sends TERM to that group at 595 seconds, and sends
+KILL at 600 seconds. Its direct child stays alive after TERM even if an
+intermediate shell exits while cleanup is still running, so KILL remains
+armed for every process inheriting the lock. The bound includes lock
+acquisition, copying, input, verification, commit, rollback and cleanup,
+independently of the host connection. Dockerfile seeding, workspace seeding
+and image-context copying use the same supervisor and 600-second bound.
+Under the root's exclusive lock, the
 next staging removes earlier staging temporaries older than 600 seconds and
 leaves younger ones alone, restoring a saved previous context first if its
 target is absent or incomplete.
@@ -305,8 +313,15 @@ target is absent or incomplete.
 Image builds copy their selected context to a private directory under their
 image-output directory, check every file against the copy's `PROVENANCE.txt`,
 and use that copy for both provenance reads and kaniko. The private directory
-is removed on success, failure or a handled interruption. The builder remains
-the exception to provenance checks: it has a Dockerfile but no published build.
+is removed on success, failure or a handled interruption, after confirming
+Kaniko has stopped. If stopping its pod fails, the copy is retained and its
+path is reported. The helper keeps ownership during copying and verification
+until the host acknowledges the completed copy; a lost connection before
+acknowledgement cleans up within the helper's deadline. All cluster and
+containerd operations in the build launcher, image builder, miner staging and
+seeding run in background groups with interruptible host waits and bounded
+local cancellation. The builder remains the exception to provenance checks:
+it has a Dockerfile but no published build.
 Runtime contexts need a complete `context/` checksum list, including the
 Dockerfile. Contexts published before this format are refused: their provenance
 listed only bare binary names and cannot attest to every image input. There is
@@ -344,8 +359,9 @@ Lock files are never removed. Publication and the build lock run in the Ubuntu
 24.04 builder image; context copying, staging and seeding run in the pinned
 Ubuntu 22.04 helper from `shell.yaml`. Both need `flock` from `util-linux`;
 confirm its presence and locking between two pods, one of each image, on the
-same PVC before acceptance. Kaniko only reads the completed private copy and
-takes no lock.
+same PVC before acceptance. Check GNU `timeout` in that same helper pod;
+the supervisor uses its process-group mode and needs no `setsid`.
+Kaniko only reads the completed private copy and takes no lock.
 
 The publication helpers can be checked on the test cluster's Linux machine,
 with bash, coreutils, Git, GNU tar and `flock` (util-linux). Accept that test
@@ -394,9 +410,9 @@ compiled; the default build leaves it out, as `apply.sh` does.
 Reach any of it through the helper pod:
 
 ```bash
-sudo k3s kubectl -n p2mr-build exec p2mr-shell -- cat /work/logs/<run>/summary.txt
-sudo k3s kubectl -n p2mr-build exec p2mr-shell -- ls /work/logs
-sudo k3s kubectl -n p2mr-build cp p2mr-build/p2mr-shell:/work/logs/<run> ./logs
+sudo -n k3s kubectl -n p2mr-build exec p2mr-shell -- cat /work/logs/<run>/summary.txt
+sudo -n k3s kubectl -n p2mr-build exec p2mr-shell -- ls /work/logs
+sudo -n k3s kubectl -n p2mr-build cp p2mr-build/p2mr-shell:/work/logs/<run> ./logs
 ```
 
 `summary.txt` has one line per phase with its result and wall time, so the
@@ -411,7 +427,7 @@ passed. So the node image is always built from a tree that was tested, not
 merely from one that compiled:
 
 ```bash
-KUBECTL="sudo k3s kubectl" contrib/k3s/build-image.sh node
+KUBECTL="sudo -n k3s kubectl" contrib/k3s/build-image.sh node
 ```
 
 Beside the published binaries is a `PROVENANCE.txt` naming the patch sets, the
@@ -603,7 +619,7 @@ one workload file alone would ask for an untagged image that does not exist.
 Check it without starting a network:
 
 ```bash
-sudo k3s kubectl -n p2mr-build run p2mr-node-check --rm -i --restart=Never \
+sudo -n k3s kubectl -n p2mr-build run p2mr-node-check --rm -i --restart=Never \
   --image=p2mr-node:v31.1-p2mr-m0-b120da303df8 --image-pull-policy=IfNotPresent -- -version
 ```
 
@@ -622,8 +638,8 @@ collects it all into the build context, checking first that neither producer
 script carries key material:
 
 ```bash
-KUBECTL="sudo k3s kubectl" contrib/k3s/stage-miner.sh
-KUBECTL="sudo k3s kubectl" contrib/k3s/build-image.sh miner
+KUBECTL="sudo -n k3s kubectl" contrib/k3s/stage-miner.sh
+KUBECTL="sudo -n k3s kubectl" contrib/k3s/build-image.sh miner
 ```
 
 `ark0.py` and `miner_loop.sh` take every path and the wallet name from the
@@ -638,7 +654,7 @@ With no arguments the image runs the loop; with arguments it runs those
 instead, which is how it is checked without a cluster or a network:
 
 ```bash
-sudo k3s kubectl -n p2mr-build run p2mr-miner-check --rm -i --restart=Never \
+sudo -n k3s kubectl -n p2mr-build run p2mr-miner-check --rm -i --restart=Never \
   --image=p2mr-miner:v31.1-p2mr-ed54f802502c --image-pull-policy=IfNotPresent \
   -- python3 /opt/ark0/demo/ark0.py --help
 ```
@@ -652,8 +668,8 @@ The Job objects are only useful until their logs have been read; the logs
 themselves are on the volume.
 
 ```bash
-sudo k3s kubectl -n p2mr-build delete job --all
-sudo k3s kubectl -n p2mr-build exec p2mr-shell -- rm -rf /work/test-tmp/<run>
+sudo -n k3s kubectl -n p2mr-build delete job --all
+sudo -n k3s kubectl -n p2mr-build exec p2mr-shell -- rm -rf /work/test-tmp/<run>
 ```
 
 Images accumulate now, one tag per build, because none is ever reused. Three
@@ -670,16 +686,16 @@ grep -A2 '^  - name:' contrib/k3s/ark0/kustomization.yaml
 # The builder this checkout would use.
 ( . contrib/k3s/common.sh && builder_image_ref )
 # What exists.
-sudo k3s ctr -n k8s.io images ls | awk '/p2mr-(builder|node|miner)/ { print $1 }'
-sudo k3s ctr -n k8s.io images rm <the ones in neither list>
+sudo -n k3s ctr -n k8s.io images ls | awk '/p2mr-(builder|node|miner)/ { print $1 }'
+sudo -n k3s ctr -n k8s.io images rm <the ones in neither list>
 ```
 
 To remove everything, including the source tree and the caches:
 
 ```bash
-sudo k3s kubectl delete namespace p2mr-build     # takes the 200Gi volume with it
-sudo k3s ctr -n k8s.io images ls | awk '/p2mr-(builder|node|miner)/ { print $1 }'
-sudo k3s ctr -n k8s.io images rm <each of them>
+sudo -n k3s kubectl delete namespace p2mr-build     # takes the 200Gi volume with it
+sudo -n k3s ctr -n k8s.io images ls | awk '/p2mr-(builder|node|miner)/ { print $1 }'
+sudo -n k3s ctr -n k8s.io images rm <each of them>
 ```
 
 ## Verification record
@@ -751,7 +767,7 @@ pinning them changes no artifact, but it does mean a `kubectl cp` or a chain
 copy cannot quietly happen through a different `tar` than the one that was
 tested. No floating tag is pulled from a registry by anything here. Re-pinning
 is a deliberate edit: read the new digest off the node with
-`sudo k3s ctr -n k8s.io images ls`, do not reach for `:latest`.
+`sudo -n k3s ctr -n k8s.io images ls`, do not reach for `:latest`.
 
 The images built here are a different matter: they are named rather than
 digest-pinned. A name like `p2mr-node:v31.1-p2mr-m05-<head12>` identifies one

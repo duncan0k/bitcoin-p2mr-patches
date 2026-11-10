@@ -755,15 +755,15 @@ mkdir -p "$linked/imgctx/node"
 ln -s "$default/imgctx/node/bin" "$linked/imgctx/node/bin"
 refuses validate_publish_root "$linked"
 refuses stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$linked" published
-refuses with_image_context "$linked" "$root/imgctx/node" "$linked/img" node true
+refuses with_image_context "$linked" "$root/imgctx/node" "$linked/img" node true true
 ln -s "$root/imgctx/node" "$scratch/context-alias"
 ln -s "$root/img" "$scratch/image-alias"
-refuses with_image_context "$root" "$scratch/context-alias" "$root/img" node true
-refuses with_image_context "$root" "$root/imgctx/node" "$scratch/image-alias" node true
+refuses with_image_context "$root" "$scratch/context-alias" "$root/img" node true true
+refuses with_image_context "$root" "$root/imgctx/node" "$scratch/image-alias" node true true
 refuses validate_publish_root_on_volume "$root" "$scratch/context-alias"
 mkdir -p "$root/img"
 ln -s "$default/img/p2mr-node.tar" "$root/img/p2mr-node.tar"
-refuses with_image_context "$root" "$root/imgctx/node" "$root/img" node true
+refuses with_image_context "$root" "$root/imgctx/node" "$root/img" node true true
 rm "$root/img/p2mr-node.tar"
 [ "$before" = "$(default_hashes)" ] || fail "symlink changed a default destination"
 ok "all consumers reject root, context and output aliases"
@@ -838,27 +838,44 @@ ok "stale cleanup restores an interrupted installation before removing its tempo
 # Exercise the actual helper entry without a host collector. The timeout owns
 # a separate process group, as it does in a container, and stdin stays open
 # without supplying the archive. No host cancellation releases this lock.
+# Repeat with a cleanup that removes its temporary and then hangs while still
+# owning the lock descriptor. An early outer-shell exit must not disarm KILL.
+for deadline_cleanup in normal hung; do
 (
     MINER_STAGE_TIMEOUT=7
+    deadline_dir="$scratch/deadline-$deadline_cleanup"
+    mkdir -p "$deadline_dir"
+    if [ "$deadline_cleanup" = hung ]; then
+        rm() {
+            command rm "$@" || return 1
+            if [[ "${@: -1}" = "$root/imgctx/.miner-stage."* ]]; then
+                printf '%s\n' "$BASHPID" > "$HUNG_CLEANUP_PID"
+                trap '' HUP INT TERM
+                exec sleep 300
+            fi
+        }
+        export -f rm
+        export HUNG_CLEANUP_PID="$deadline_dir/cleanup-pid"
+    fi
     deadline_before="$(tree_state "$ctx")"
-    mkfifo "$scratch/deadline-input" "$scratch/deadline-output" "$scratch/deadline-done"
-    exec {deadline_input}<> "$scratch/deadline-input"
-    exec {deadline_output}<> "$scratch/deadline-output"
-    exec {deadline_done}<> "$scratch/deadline-done"
+    mkfifo "$deadline_dir/input" "$deadline_dir/output" "$deadline_dir/done"
+    exec {deadline_input}<> "$deadline_dir/input"
+    exec {deadline_output}<> "$deadline_dir/output"
+    exec {deadline_done}<> "$deadline_dir/done"
     in_shell_stdin() {
         "$@" <&0 &
         remote=$!
-        printf '%s\n' "$remote" > "$scratch/deadline-remote"
+        printf '%s\n' "$remote" > "$deadline_dir/remote"
         wait "$remote"
     }
     stage_miner_files_on_volume "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$payload_hash" \
-        <&"$deadline_input" >&"$deadline_output" 2> "$scratch/deadline.log" &
+        <&"$deadline_input" >&"$deadline_output" 2> "$deadline_dir/helper.log" &
     helper=$!
     (
         if ! IFS= read -r -t 9 reply <&"$deadline_done"; then
-            printf 'timeout\n' > "$scratch/deadline-timeout"
-            if [ -f "$scratch/deadline-remote" ]; then
-                remote="$(cat "$scratch/deadline-remote")"
+            printf 'timeout\n' > "$deadline_dir/timeout"
+            if [ -f "$deadline_dir/remote" ]; then
+                remote="$(cat "$deadline_dir/remote")"
                 kill -KILL -- "-$remote" 2>/dev/null || : # Stop a broken helper fixture too.
                 kill -KILL "$remote" 2>/dev/null || :
             fi
@@ -873,16 +890,23 @@ ok "stale cleanup restores an interrupted installation before removing its tempo
     wait "$helper" || rc=$?
     printf 'done\n' >&"$deadline_done"
     wait "$watchdog" || fail "deadline watchdog failed"
-    [ ! -e "$scratch/deadline-timeout" ] && [ $((SECONDS - started)) -lt 7 ] || fail "helper exceeded its total bound"
-    [ "$rc" = 124 ] || fail "helper deadline lost its timeout status: $rc"
-    grep -Fq 'helper deadline' "$scratch/deadline.log" || fail "helper deadline was not reported"
+    # SECONDS has one-second granularity; the independent watchdog stays at nine seconds.
+    [ ! -e "$deadline_dir/timeout" ] && [ $((SECONDS - started)) -le "$((MINER_STAGE_TIMEOUT + 1))" ] || fail "helper exceeded its total bound"
+    [ "$rc" = 137 ] || fail "helper deadline lost its group-kill status: $rc"
+    grep -Fq 'helper deadline' "$deadline_dir/helper.log" || fail "helper deadline was not reported"
     [ "$deadline_before" = "$(tree_state "$ctx")" ] || fail "deadline replaced the previous context"
     assert_no_miner_transaction
+    if [ "$deadline_cleanup" = hung ]; then
+        [ -f "$HUNG_CLEANUP_PID" ] || fail "cleanup did not enter its hanging command"
+        cleanup_pid="$(cat "$HUNG_CLEANUP_PID")"
+        if process_running "$cleanup_pid"; then fail "deadline left the cleanup process holding a descriptor"; fi
+    fi
     exec {deadline_input}>&-
     exec {deadline_output}>&-
     exec {deadline_done}>&-
 )
-ok "the helper deadline ends an isolated blocked receiver and leaves no temporary or lock"
+ok "the helper deadline ends an isolated receiver with $deadline_cleanup cleanup and leaves no process, temporary or lock"
+done
 
 # A broken output connection must enter the helper's cleanup as well.
 (
@@ -1164,13 +1188,16 @@ for signal_phase in before during after; do
     ok "signal $signal_phase the transfer exits within the bound, reaps transport and leaves no temporary files or lock"
 done
 
-# Run both complete host entry points with fixture inputs. Their fake cluster
+# Run all four complete host entry points with fixture inputs. Their fake cluster
 # stops at readiness, before any remote execution or signer check.
 (
     host_scripts="$scratch/host-scripts"
     host_bin="$scratch/host-bin"
-    mkdir -p "$host_scripts/ark0/producer" "$host_bin"
-    cp "$HERE/stage-miner.sh" "$HERE/run-build.sh" "$HERE/common.sh" "$HERE/build-support.sh" "$host_scripts/"
+    host_repo="$scratch/host-repo"
+    mkdir -p "$host_scripts/ark0/producer" "$host_bin" "$host_repo/patches"
+    printf 'patch fixture\n' > "$host_repo/patches/fixture.patch"
+    ( cd "$host_repo/patches" && sha256sum -b fixture.patch > ../SHA256SUMS )
+    cp "$HERE/stage-miner.sh" "$HERE/run-build.sh" "$HERE/seed.sh" "$HERE/build-image.sh" "$HERE/common.sh" "$HERE/build-support.sh" "$HERE/Dockerfile.builder" "$HERE/Dockerfile.node" "$host_scripts/"
     cp "$producer/demo/ark0.py" "$producer/demo/miner_loop.sh" "$host_scripts/ark0/producer/"
     cp "$producer/Dockerfile.miner" "$producer/miner-entrypoint.sh" "$producer/check-signer.sh" "$host_scripts/"
     cat > "$host_bin/python3" <<'SCRIPT'
@@ -1190,18 +1217,20 @@ for arg; do
 done
 SCRIPT
     chmod 755 "$host_bin/python3" "$host_bin/kubectl"
-    for script in stage-miner.sh run-build.sh; do
+    for script in stage-miner.sh run-build.sh seed.sh build-image.sh; do
+        args=()
+        if [ "$script" = build-image.sh ]; then args=(node); fi
         host_tmp="$scratch/host-wait-$script"
         mkdir -p "$host_tmp"
         mkfifo "$scratch/host-ready-$script" "$scratch/host-done-$script"
         exec {host_ready}<> "$scratch/host-ready-$script"
         exec {host_done}<> "$scratch/host-done-$script"
         env -u CONTEXT_ROOT -u BUILT_BIN -u BUILT_TREE -u BASH_ENV \
-            WORK=/work PUBLISH_ROOT=/work/pub/m5pre REPO_ROOT="$scratch" \
+            WORK=/work PUBLISH_ROOT=/work/pub/m5pre REPO_ROOT="$host_repo" \
             PATH="$host_bin:$PATH" TMPDIR="$host_tmp" KUBECTL="$host_bin/kubectl" BUILDER_IMAGE_REF=fixture \
             HOST_WAIT_PID="$scratch/host-wait-pid-$script" HOST_WORKER_PID="$scratch/host-worker-pid-$script" \
             HOST_READY="$scratch/host-ready-$script" \
-            "$BASH" "$host_scripts/$script" > "$scratch/host-wait-$script.log" 2>&1 &
+            "$BASH" "$host_scripts/$script" "${args[@]}" > "$scratch/host-wait-$script.log" 2>&1 &
         host=$!
         IFS= read -r -t 10 event <&"$host_ready" || fail "$script did not reach kubectl wait"
         (
@@ -1252,13 +1281,13 @@ host_allocation_signal() {
 }
 trap 'host_allocation_signal "$BASH_COMMAND"' DEBUG
 SCRIPT
-    for script in stage-miner.sh run-build.sh; do
+    for script in stage-miner.sh run-build.sh seed.sh; do
         for phase in before after; do
             host_tmp="$scratch/host-allocation-$script-$phase"
             mkdir -p "$host_tmp"
             rc=0
             timeout --kill-after=5 7 env -u CONTEXT_ROOT -u BUILT_BIN -u BUILT_TREE \
-                WORK=/work PUBLISH_ROOT=/work/pub/m5pre REPO_ROOT="$scratch" \
+                WORK=/work PUBLISH_ROOT=/work/pub/m5pre REPO_ROOT="$host_repo" \
                 PATH="$host_bin:$PATH" TMPDIR="$host_tmp" KUBECTL="$host_bin/kubectl" BUILDER_IMAGE_REF=fixture \
                 BASH_ENV="$scratch/host-allocation-env" HOST_ALLOCATION_PHASE="$phase" \
                 HOST_ALLOCATION_MARKER="$scratch/host-allocation-marker-$script-$phase" \
@@ -1270,6 +1299,58 @@ SCRIPT
         ok "$script handles a signal before and immediately after temporary allocation without leftovers"
     done
 )
+
+# A password-requiring sudo must refuse -n immediately. Without -n this fake
+# would stop at a prompt; the outer bound makes that a deterministic failure.
+(
+    sudo_bin="$scratch/sudo-bin"
+    mkdir -p "$sudo_bin"
+    cat > "$sudo_bin/sudo" <<'SCRIPT'
+#!/usr/bin/env bash
+if [ "${1:-}" = -n ]; then
+    printf 'noninteractive\n' >> "$SUDO_ATTEMPTS"
+    printf 'sudo: a password is required\n' >&2
+    exit 1
+fi
+printf 'prompted\n' > "$SUDO_PROMPTED"
+exec sleep 300
+SCRIPT
+    chmod 755 "$sudo_bin/sudo"
+    for script in run-build.sh stage-miner.sh seed.sh build-image.sh; do
+        args=()
+        if [ "$script" = build-image.sh ]; then args=(node); fi
+        sudo_tmp="$scratch/sudo-$script"
+        mkdir -p "$sudo_tmp"
+        started=$SECONDS
+        rc=0
+        timeout --kill-after=1 4 env -u CONTEXT_ROOT -u BUILT_BIN -u BUILT_TREE -u BASH_ENV \
+            WORK=/work PUBLISH_ROOT=/work/pub/m5pre REPO_ROOT="$scratch/host-repo" \
+            PATH="$sudo_bin:$scratch/host-bin:$PATH" TMPDIR="$sudo_tmp" \
+            KUBECTL='sudo k3s kubectl' CTR='sudo k3s ctr' BUILDER_IMAGE_REF=fixture \
+            SUDO_ATTEMPTS="$scratch/sudo-attempts" SUDO_PROMPTED="$scratch/sudo-prompted" \
+            "$BASH" "$scratch/host-scripts/$script" "${args[@]}" \
+            > "$scratch/sudo-$script.log" 2>&1 || rc=$?
+        [ "$rc" = 1 ] && [ $((SECONDS - started)) -lt 4 ] || fail "$script waited for sudo authorization"
+        [ ! -e "$scratch/sudo-prompted" ] || fail "$script allowed sudo to ask for a password"
+        [ -z "$(find "$sudo_tmp" -mindepth 1 -print -quit)" ] || fail "$script left a snapshot after sudo refusal"
+    done
+    # Exercise both command variables in the foreground as well, including
+    # an absolute sudo path and an override already containing -n.
+    for command_var in KUBECTL CTR; do
+        for sudo_command in 'sudo k3s' 'sudo -n k3s' "$sudo_bin/sudo k3s"; do
+            rc=0
+            timeout --kill-after=1 4 env -u BASH_ENV PATH="$sudo_bin:$PATH" \
+                KUBECTL="$sudo_command kubectl" CTR="$sudo_command ctr" \
+                SUDO_ATTEMPTS="$scratch/sudo-attempts" SUDO_PROMPTED="$scratch/sudo-prompted" \
+                "$BASH" -c '. "$1"; command_var="$2"; ${!command_var} version' \
+                bash "$HERE/common.sh" "$command_var" > "$scratch/sudo-foreground.log" 2>&1 || rc=$?
+            [ "$rc" = 1 ] || fail "$command_var did not fail immediately with noninteractive sudo"
+        done
+    done
+    [ "$(wc -l < "$scratch/sudo-attempts")" -eq 10 ] || fail "sudo coverage missed a command"
+    [ ! -e "$scratch/sudo-prompted" ] || fail "a foreground command asked for a password"
+)
+ok "all host entries and both foreground command overrides refuse password-requiring sudo immediately"
 
 printf 'context sentinel\n' > "$ctx/sentinel"
 printf 'changed published framework\n' >> "$root/out/miner/test/functional/test_framework/__init__.py"
@@ -1329,7 +1410,7 @@ consume_private_context() {
     same_file "$stage/bitcoind" "$private/bin/bitcoind" || fail "build reads the mutable context"
     verify_published_files "$private" "$private/PROVENANCE.txt" context/ || fail "private hashes changed"
 }
-with_image_context "$root" "$source_context" "$images" node consume_private_context
+with_image_context "$root" "$source_context" "$images" node true consume_private_context
 assert_no_private_context
 [ ! -e "$(cat "$scratch/private-path")" ] || fail "successful build left a private copy"
 cp "$stage/bitcoind" "$source_context/bin/bitcoind"
@@ -1340,17 +1421,17 @@ callback_must_not_run() {
     fail "unverified context reached the image build"
 }
 printf 'corrupt binary\n' >> "$source_context/bin/bitcoind"
-refuses with_image_context "$root" "$source_context" "$images" node callback_must_not_run
+refuses with_image_context "$root" "$source_context" "$images" node true callback_must_not_run
 [[ "$(cat "$scratch/refusal.log")" = *"sha256 differs"* ]] || fail "wrong image hash refusal"
 assert_no_private_context
 cp "$stage/bitcoind" "$source_context/bin/bitcoind"
 printf 'unlisted image input\n' > "$source_context/bin/extra"
-refuses with_image_context "$root" "$source_context" "$images" node callback_must_not_run
+refuses with_image_context "$root" "$source_context" "$images" node true callback_must_not_run
 assert_no_private_context
 rm "$source_context/bin/extra"
 cp "$source_context/PROVENANCE.txt" "$scratch/full-provenance"
 cp "$prov" "$source_context/PROVENANCE.txt"
-refuses with_image_context "$root" "$source_context" "$images" node callback_must_not_run
+refuses with_image_context "$root" "$source_context" "$images" node true callback_must_not_run
 [[ "$(cat "$scratch/refusal.log")" = *"no context/ hashes"* ]] || fail "old context without input hashes was accepted"
 [[ "$(cat "$scratch/refusal.log")" = *"rebuild an M4 image with the scripts kept with the M4 release"* ]] \
     || fail "old context refusal did not identify the release's own scripts"
@@ -1365,7 +1446,7 @@ failed_build() {
     return 23
 }
 rc=0
-with_image_context "$root" "$source_context" "$images" node failed_build || rc=$?
+with_image_context "$root" "$source_context" "$images" node true failed_build || rc=$?
 [ "$rc" = 23 ] || fail "failed image build lost its status (exit $rc)"
 [ -f "$scratch/callback-cleaned" ] || fail "callback cleanup did not run"
 [ ! -e "$(cat "$scratch/private-path")" ] || fail "failed image build left its private copy"
@@ -1374,7 +1455,7 @@ assert_no_private_context
     cp() { return 7; }
     # Export the injected failure to the same bash used by the helper transport.
     export -f cp
-    refuses with_image_context "$root" "$source_context" "$images" node callback_must_not_run
+    refuses with_image_context "$root" "$source_context" "$images" node true callback_must_not_run
 )
 assert_no_private_context
 [ ! -e "$scratch/unverified-callback" ] || fail "failed copy reached the callback"
@@ -1392,13 +1473,158 @@ ok "failed builds, their own EXIT traps and failed copies still remove the priva
         fi
         "$@"
     }
-    refuses with_image_context "$root" "$source_context" "$images" node callback_must_not_run
+    refuses with_image_context "$root" "$source_context" "$images" node true callback_must_not_run
 )
 [ -f "$scratch/created-before-error" ] || fail "private directory was not created before the injected error"
 [ ! -e "$(cat "$scratch/created-before-error")" ] || fail "creation transport failure left a private directory"
 [ ! -e "$scratch/unverified-callback" ] || fail "creation failure reached the callback"
 assert_no_private_context
 ok "an error immediately after remote private-directory creation leaves no copy"
+
+# No acknowledgement means the helper still owns and removes the copy, even
+# when copying and verification themselves succeeded.
+unclaimed="$images/.context-unclaimed"
+mkdir -p "$unclaimed"
+refuses helper_command_on_volume "$HELPER_TIMEOUT" "unclaimed image copy" \
+    "$(declare -f check_publish_paths validate_publish_root with_publish_lock verify_published_files copy_image_context copy_image_context_locked)
+WORK=\$1; shift
+copy_image_context \"\$@\"" "$WORK" "$root" "$source_context" "$unclaimed" node 1 < /dev/null
+[ ! -e "$unclaimed" ] || fail "a lost image-copy acknowledgement left a context"
+command flock -n -x "$root/.publish.lock" true || fail "unclaimed image copy left its lock"
+ok "the image helper cleans an unacknowledged completed copy under its deadline"
+
+# Test the complete image entry, with the real remote timeout in a group
+# separate from the host worker. Only transport and the slow copy are faked.
+(
+    image_scripts="$scratch/image-scripts"
+    image_bin="$scratch/image-bin"
+    mkdir -p "$image_scripts" "$image_bin"
+    cp "$HERE/build-image.sh" "$HERE/common.sh" "$HERE/Dockerfile.builder" "$image_scripts/"
+    sed 's/^HELPER_TIMEOUT=600$/HELPER_TIMEOUT=7/' "$HERE/build-support.sh" > "$image_scripts/build-support.sh"
+    cat > "$image_bin/cp" <<'SCRIPT'
+#!/usr/bin/env bash
+printf '%s\n' "$BASHPID" > "$IMAGE_COPY_PID"
+printf 'ready\n' > "$IMAGE_COPY_READY"
+exec sleep 300
+SCRIPT
+    cat > "$image_bin/kubectl" <<'SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+for arg; do
+    if [ "$arg" = exec ]; then
+        while [ "$1" != -- ]; do shift; done
+        shift
+        args=()
+        for arg; do
+            case "$arg" in
+                /work|/work/*) args+=("$IMAGE_WORK${arg#/work}") ;;
+                *) args+=("$arg") ;;
+            esac
+        done
+        if [ "${args[0]}" = timeout ]; then
+            "${args[@]}" <&0 &
+            remote=$!
+            printf '%s\n' "$remote" > "$IMAGE_REMOTE_PID"
+            printf '%s\n' "$BASHPID" > "$IMAGE_TRANSPORT_PID"
+            wait "$remote"
+        else
+            "${args[@]}"
+        fi
+        exit $?
+    fi
+done
+SCRIPT
+    chmod 755 "$image_bin/cp" "$image_bin/kubectl"
+    for image_case in deadline signal; do
+        image_work="$scratch/image-work-$image_case"
+        image_root="$image_work/pub/m5pre"
+        mkdir -p "$image_root/imgctx"
+        command cp -a -- "$source_context" "$image_root/imgctx/node"
+        mkfifo "$scratch/image-ready-$image_case" "$scratch/image-done-$image_case"
+        exec {image_ready}<> "$scratch/image-ready-$image_case"
+        exec {image_done}<> "$scratch/image-done-$image_case"
+        env -u CONTEXT_ROOT -u BUILT_BIN -u BUILT_TREE -u BASH_ENV \
+            WORK=/work PUBLISH_ROOT=/work/pub/m5pre PATH="$image_bin:$PATH" \
+            KUBECTL="$image_bin/kubectl" IMAGE_WORK="$image_work" \
+            IMAGE_COPY_PID="$scratch/image-copy-pid-$image_case" \
+            IMAGE_REMOTE_PID="$scratch/image-remote-pid-$image_case" \
+            IMAGE_TRANSPORT_PID="$scratch/image-transport-pid-$image_case" \
+            IMAGE_COPY_READY="$scratch/image-ready-$image_case" \
+            "$BASH" "$image_scripts/build-image.sh" node > "$scratch/image-$image_case.log" 2>&1 &
+        image_host=$!
+        IFS= read -r -t 10 event <&"$image_ready" || fail "image entry never reached its context copy"
+        command flock -n -x "$image_root/.publish.lock" true && fail "image copy did not hold the shared lock"
+        (
+            if ! IFS= read -r -t 10 reply <&"$image_done"; then
+                printf 'timeout\n' > "$scratch/image-timeout-$image_case"
+                remote="$(cat "$scratch/image-remote-pid-$image_case")"
+                kill -KILL -- "-$remote" 2>/dev/null || : # Bound a broken remote fixture.
+                kill -KILL "$image_host" 2>/dev/null || :
+            fi
+        ) &
+        watchdog=$!
+        started=$SECONDS
+        if [ "$image_case" = signal ]; then kill -TERM "$image_host"; fi
+        rc=0
+        wait "$image_host" || rc=$?
+        if [ "$image_case" = signal ]; then
+            [ "$rc" = 143 ] && [ $((SECONDS - started)) -lt 7 ] || fail "image entry deferred its cancellation"
+            transport="$(cat "$scratch/image-transport-pid-$image_case")"
+            if process_running "$transport"; then fail "image cancellation left the local transport"; fi
+        else
+            [ "$rc" != 0 ] || fail "an expired image copy reached Kaniko"
+            grep -Fq 'image context copy exceeded its 7-second helper deadline' "$scratch/image-$image_case.log" \
+                || fail "image helper deadline was not reported"
+        fi
+        # Host cancellation must not be what terminates this remote group.
+        # Its own seven-second deadline must kill any remaining copy process.
+        remote="$(cat "$scratch/image-remote-pid-$image_case")"
+        copier="$(cat "$scratch/image-copy-pid-$image_case")"
+        while process_running "$remote" || process_running "$copier"; do
+            [ $((SECONDS - started)) -le 8 ] || fail "image helper outlived its deadline"
+            sleep 0.1
+        done
+        printf 'done\n' >&"$image_done"
+        wait "$watchdog" || fail "image deadline watchdog failed"
+        [ ! -e "$scratch/image-timeout-$image_case" ] || fail "image entry or helper hung"
+        command flock -n -x "$image_root/.publish.lock" true || fail "image copy left its lock"
+        [ -z "$(find "$image_root/img" -maxdepth 1 -name '.context-*' -print -quit)" ] || fail "image copy left a private context"
+        exec {image_ready}>&-
+        exec {image_done}>&-
+        ok "the complete image entry handles $image_case during an isolated bounded context copy without leftovers"
+    done
+)
+
+# The outer owner must confirm that the consumer has stopped, including when
+# its callback's own cleanup failed. A failed stop retains the private copy.
+(
+    stop_fixture() {
+        rm -f -- "$scratch/context-consumer-running"
+        printf 'stopped\n' > "$scratch/context-consumer-stopped"
+    }
+    consumer_fixture() {
+        printf 'running\n' > "$scratch/context-consumer-running"
+        printf '%s\n' "$1" > "$scratch/private-path"
+        return 23
+    }
+    in_shell() {
+        if [ "$1" = rm ]; then
+            [ ! -e "$scratch/context-consumer-running" ] || fail "private context removed before consumer stop"
+        fi
+        "$@"
+    }
+    rc=0
+    with_image_context "$root" "$source_context" "$images" node stop_fixture consumer_fixture || rc=$?
+    [ "$rc" = 23 ] && [ -f "$scratch/context-consumer-stopped" ] || fail "consumer stop lost the callback status"
+    [ ! -e "$(cat "$scratch/private-path")" ] || fail "stopped consumer kept its private context"
+    refuses with_image_context "$root" "$source_context" "$images" node false consumer_fixture
+    retained="$(cat "$scratch/private-path")"
+    [ -d "$retained" ] || fail "a failed consumer stop removed its context"
+    command rm -rf -- "$retained"
+    command rm -f -- "$scratch/context-consumer-running"
+)
+assert_no_private_context
+ok "private-context cleanup confirms consumer stop and retains the copy if stop fails"
 
 publish_binaries "$default" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 verify_published_files "$default/imgctx/node" "$default/imgctx/node/PROVENANCE.txt" context/ || fail "default publication"

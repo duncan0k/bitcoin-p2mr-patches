@@ -5,9 +5,9 @@
 # tarball onto the work volume and `ctr images import` reads it from the node
 # path of that volume.
 #
-#   KUBECTL="sudo k3s kubectl" ./build-image.sh builder
-#   KUBECTL="sudo k3s kubectl" ./build-image.sh node
-#   KUBECTL="sudo k3s kubectl" ./build-image.sh miner
+#   KUBECTL="sudo -n k3s kubectl" ./build-image.sh builder
+#   KUBECTL="sudo -n k3s kubectl" ./build-image.sh node
+#   KUBECTL="sudo -n k3s kubectl" ./build-image.sh miner
 #   ./build-image.sh --self-test
 #
 # The builder image is self-contained. The node image needs the binaries of a
@@ -62,7 +62,12 @@ esac
 POD="$POD_PREFIX-$TARGET"
 TAR_NAME="p2mr-$TARGET.tar"
 
+run_image_build() {
 ensure_workspace
+
+stop_image_build() {
+    $KUBECTL -n "$NS" delete pod "$POD" --ignore-not-found --wait=true > /dev/null
+}
 
 # All provenance reads, identity choices and kaniko inputs below use this copy.
 # with_image_context owns it until this function and its cleanup have returned.
@@ -412,4 +417,9 @@ printf '\n%s\n' "$IMAGE"
 printf '%s\n' "$NEW_DIGEST"
 )
 
-with_image_context "$PUBLISH_ROOT" "$CONTEXT_PATH/$TARGET" "$IMG_PATH" "$TARGET" build_image_from_context
+with_image_context "$PUBLISH_ROOT" "$CONTEXT_PATH/$TARGET" "$IMG_PATH" "$TARGET" stop_image_build build_image_from_context
+}
+
+# Preparation, helper execution, Kaniko waits and containerd all belong to a
+# background group; the entry shell can cancel and reap it at every wait.
+run_host_command run_image_build

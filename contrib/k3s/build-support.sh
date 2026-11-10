@@ -3,8 +3,11 @@
 # Publication helpers shared by the launcher, the build and the image scripts.
 # Sourced, never executed. No cluster or build is needed to exercise them.
 
-# Total lifetime of a staging helper, including five seconds for TERM cleanup.
-MINER_STAGE_TIMEOUT=600
+# Total helper lifetimes, including five seconds for TERM cleanup.
+HELPER_TIMEOUT=600
+MINER_STAGE_TIMEOUT=$HELPER_TIMEOUT
+# Host waits include transport startup and delivery of the helper's report.
+HELPER_WAIT_MARGIN=30
 
 # Refuse aliases even when the last components do not exist yet.
 check_publish_paths() {
@@ -623,18 +626,34 @@ WORK=\$1; shift
 validate_publish_root \"\$@\"" bash "${WORK:-/work}" "$@"
 }
 
-# The deadline belongs to the helper, independently of the exec connection.
-# TERM reaches its entire group before the bound, leaving five seconds for
-# rollback and temporary cleanup; KILL at the bound releases inherited locks.
-stage_miner_files_on_volume() {
-    local status=0
-    in_shell_stdin timeout --kill-after=5 "$((MINER_STAGE_TIMEOUT - 5))" bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock receive_archive provenance_sha256 verify_file_hash verify_published_files write_file_hashes stage_miner_files stage_miner_files_locked finalize_miner_context)
-WORK=\$1; MINER_STAGE_TIMEOUT=\$2; shift 2
-stage_miner_files \"\$@\"" bash "${WORK:-/work}" "$MINER_STAGE_TIMEOUT" "$@" || status=$?
+# GNU timeout owns a process group containing the transaction and its cleanup.
+# Its direct child must stay alive after TERM even if an intermediate shell
+# exits first; otherwise timeout can cancel KILL while a cleanup still owns a
+# lock descriptor. The TERM handler parks until timeout kills the whole group.
+helper_command_on_volume() {
+    local seconds="$1" label="$2" code="$3" status=0
+    # in_shell_stdin bounds the host transport separately from the helper.
+    local helper_wait_seconds helper_wait_step="$label"
+    shift 3
+    [[ "$seconds" =~ ^[0-9]+$ ]] && [ "$seconds" -gt 5 ] || {
+        echo "helper deadline must be greater than five seconds" >&2
+        return 1
+    }
+    helper_wait_seconds=$((seconds + HELPER_WAIT_MARGIN))
+    in_shell_stdin timeout --kill-after=5 "$((seconds - 5))" bash -c "
+trap 'trap \"\" TERM; while :; do sleep 1; done' TERM
+$code" bash "$@" || status=$?
     case "$status" in
-        124|137) echo "miner staging exceeded its $MINER_STAGE_TIMEOUT-second helper deadline" >&2 ;;
+        124|137) echo "$label exceeded its $seconds-second helper deadline" >&2 ;;
     esac
     return "$status"
+}
+
+stage_miner_files_on_volume() {
+    helper_command_on_volume "$MINER_STAGE_TIMEOUT" "miner staging" \
+        "$(declare -f check_publish_paths validate_publish_root with_publish_lock receive_archive provenance_sha256 verify_file_hash verify_published_files write_file_hashes stage_miner_files stage_miner_files_locked finalize_miner_context)
+WORK=\$1; MINER_STAGE_TIMEOUT=\$2; shift 2
+stage_miner_files \"\$@\"" "${WORK:-/work}" "$MINER_STAGE_TIMEOUT" "$@"
 }
 
 # Own the exchange in a separate process group. wait is interruptible even
@@ -710,10 +729,14 @@ exchange_miner_files() (
         [ -z "$input_anchor" ] || exec {input_anchor}>&-
         [ -z "$output_anchor" ] || exec {output_anchor}>&-
         if [ -n "$transfer" ]; then
-            if kill -0 "$transfer" 2>/dev/null; then
-                kill -KILL "$transfer" 2>/dev/null || : # It may finish between the check and kill.
-            fi
-            wait "$transfer" 2>/dev/null || : # Reap the stopped transport; never open a FIFO here.
+            case "$status" in
+                129|130|143)
+                    kill -KILL "$transfer" 2>/dev/null || : # Cancellation still ends the local transport.
+                    ;;
+            esac
+            # Closed pipes let the helper finish cleanup and report its own
+            # deadline. The host transport has a separate, longer bound.
+            wait "$transfer" 2>/dev/null || : # Reap success, failure or cancellation; never open a FIFO here.
         fi
         exit "$status"
     }
@@ -816,9 +839,9 @@ seed_node_dockerfile_locked() {
 }
 
 seed_node_dockerfile_on_volume() {
-    in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock seed_context_file_locked seed_node_dockerfile seed_node_dockerfile_locked)
+    helper_command_on_volume "$HELPER_TIMEOUT" "Dockerfile seeding" "$(declare -f check_publish_paths validate_publish_root with_publish_lock seed_context_file_locked seed_node_dockerfile seed_node_dockerfile_locked)
 WORK=\$1; shift
-seed_node_dockerfile \"\$WORK\" \"\$@\"" bash "${WORK:-/work}" "$@"
+seed_node_dockerfile \"\$WORK\" \"\$@\"" "${WORK:-/work}" "$@"
 }
 
 # Patch inputs may contain regular files and directories, never links.
@@ -878,30 +901,110 @@ seed_workspace() (
 )
 
 seed_workspace_on_volume() {
-    in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root acquire_build_lock with_publish_lock receive_archive check_seed_inputs seed_context_file_locked seed_node_dockerfile_locked seed_workspace_locked seed_workspace)
+    helper_command_on_volume "$HELPER_TIMEOUT" "workspace seeding" "$(declare -f check_publish_paths validate_publish_root acquire_build_lock with_publish_lock receive_archive check_seed_inputs seed_context_file_locked seed_node_dockerfile_locked seed_workspace_locked seed_workspace)
 WORK=\$1; shift
-seed_workspace \"\$@\"" bash "${WORK:-/work}" "$@"
+seed_workspace \"\$@\"" "${WORK:-/work}" "$@"
 }
 
 copy_image_context() {
     with_publish_lock "$1" -s copy_image_context_locked "$@"
 }
 
-copy_image_context_locked() {
-    local root="$1" src="$2" dest="$3" target="$4"
+copy_image_context_locked() (
+    local root="$1" src="$2" dest="$3" target="$4" handoff="${5:-0}" copied=0 cleanup_armed=0 confirmation
+    cleanup_image_copy() {
+        local status=$?
+        trap - EXIT
+        trap '' HUP INT TERM PIPE
+        if [ "$cleanup_armed" = 1 ] && [ "$copied" = 0 ]; then rm -rf -- "$dest" || status=1; fi
+        exit "$status"
+    }
+    trap cleanup_image_copy EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 141' PIPE
     validate_publish_root "$root" "$src" "$dest" || return 1
+    cleanup_armed=1
     cp -a -- "$src/." "$dest/" || return 1
     # The builder is a Dockerfile only, with no published build to attest to.
     if [ "$target" != builder ]; then
         verify_published_files "$dest" "$dest/PROVENANCE.txt" context/ || return 1
     fi
-}
+    if [ "$handoff" = 1 ]; then
+        # Keep ownership until the host has seen the completed copy. A lost
+        # connection before this acknowledgement cleans up under the deadline.
+        printf 'context ready\n' || return 1
+        IFS= read -r confirmation && [ "$confirmation" = 'context accepted' ] || return 1
+    fi
+    copied=1
+)
+
+copy_image_context_on_volume() (
+    set +m
+    local transfer="" input="" output="" pipe_input="" pipe_output="" ready status=0
+    local host_wait=$((HELPER_TIMEOUT + HELPER_WAIT_MARGIN))
+    cleanup_image_transfer() {
+        local status=$?
+        trap - EXIT
+        trap '' HUP INT TERM
+        [ -z "$input" ] || exec {input}>&-
+        [ -z "$output" ] || exec {output}<&-
+        if [ -n "$transfer" ]; then
+            # Do not cut off the helper's report or return to context removal
+            # while its copy may still hold the lock.
+            wait "$transfer" 2>/dev/null || : # The host transport has its own, longer deadline.
+        fi
+        exit "$status"
+    }
+    trap cleanup_image_transfer EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    coproc IMAGE_COPY {
+        helper_command_on_volume "$HELPER_TIMEOUT" "image context copy" \
+            "$(declare -f check_publish_paths validate_publish_root with_publish_lock verify_published_files copy_image_context copy_image_context_locked)
+WORK=\$1; shift
+copy_image_context \"\$@\"" "${WORK:-/work}" "$@" 1
+    }
+    transfer="${IMAGE_COPY_PID:-}"
+    [ -n "$transfer" ] && [ -n "${IMAGE_COPY[1]:-}" ] && [ -n "${IMAGE_COPY[0]:-}" ] || return 1
+    pipe_input="${IMAGE_COPY[1]}"
+    pipe_output="${IMAGE_COPY[0]}"
+    # Duplicate the pipe ends before Bash discards the coprocess descriptors.
+    exec {input}>&"$pipe_input"
+    exec {output}<&"$pipe_output"
+    exec {pipe_input}>&-
+    exec {pipe_output}<&-
+    IFS= read -r -t "$host_wait" ready <&"$output" || {
+        status=$?
+        if [ "$status" -gt 128 ]; then
+            echo "image context copy exceeded its $host_wait-second host wait for context ready" >&2
+        fi
+        exec {input}>&-
+        input=""
+        wait "$transfer" || status=$?
+        transfer=""
+        return "$status"
+    }
+    [ "$ready" = 'context ready' ] || {
+        echo "image context copy supplied an unexpected context-ready response" >&2
+        return 1
+    }
+    printf 'context accepted\n' >&"$input" || return 1
+    exec {input}>&-
+    input=""
+    wait "$transfer" || status=$?
+    transfer=""
+    return "$status"
+)
 
 # Own the private directory for the entire build, including error and signal
 # paths. Run the callback in a child shell so its EXIT trap cannot replace ours.
 with_image_context() (
-    local root="$1" src="$2" images="$3" target="$4" private nonce
-    shift 4
+    local root="$1" src="$2" images="$3" target="$4" stop_consumer="$5" private nonce consumer_started=0
+    local copy_started=0 helper_finished=0 copy_status=0
+    shift 5
     validate_publish_root_on_volume "$root" "$src" "$images" "$images/p2mr-$target.tar" || return 1
     in_shell mkdir -p -- "$images" || return 1
     # Choose the remote name here, so cleanup is armed even if creation
@@ -911,15 +1014,34 @@ with_image_context() (
     private="$images/.context-$target-$nonce"
     remove_image_context() {
         local status=$?
+        trap - EXIT
+        trap '' HUP INT TERM
+        # A cancelled or failed transport does not confirm remote termination.
+        # Until completion is known, the helper owns cleanup under its deadline.
+        if [ "$copy_started" = 1 ] && [ "$helper_finished" = 0 ]; then
+            echo "image copy completion was not confirmed; private context retained: $private" >&2
+            exit "$status"
+        fi
+        # Cancellation can kill the callback before its EXIT trap finishes.
+        # Confirm its pod has stopped before removing any context it could read.
+        if [ "$consumer_started" = 1 ] && ! "$stop_consumer"; then
+            echo "could not stop image build; private context retained: $private" >&2
+            exit 1
+        fi
         in_shell rm -rf -- "$private" || { echo "could not remove private image context: $private" >&2; status=1; }
         exit "$status"
     }
     trap remove_image_context EXIT
+    trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
     in_shell mkdir -- "$private" || return 1
-    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock verify_published_files copy_image_context copy_image_context_locked)
-WORK=\$1; shift
-copy_image_context \"\$@\"" bash "${WORK:-/work}" "$root" "$src" "$private" "$target" || return 1
+    copy_started=1
+    copy_image_context_on_volume "$root" "$src" "$private" "$target" || copy_status=$?
+    case "$copy_status" in
+        0|124|137) helper_finished=1 ;; # Success or the helper's completed group deadline.
+    esac
+    [ "$copy_status" = 0 ] || return 1
+    consumer_started=1
     ( "$@" "$private" )
 )

@@ -14,7 +14,7 @@
 # that machine could review what went into it. They are in the repository now,
 # and this script stages those copies and no others.
 #
-#   KUBECTL="sudo k3s kubectl" ./stage-miner.sh
+#   KUBECTL="sudo -n k3s kubectl" ./stage-miner.sh
 #   ./stage-miner.sh --self-test
 #
 # Then build it with ./build-image.sh miner.

@@ -3,7 +3,7 @@
 # Create the namespace, the work volume and the helper pod, then copy the patch
 # series and the two Dockerfiles onto the volume.
 #
-#   KUBECTL="sudo k3s kubectl" ./seed.sh
+#   KUBECTL="sudo -n k3s kubectl" ./seed.sh
 #
 # Seed before building. Patch directories are always replaced under the build
 # lock, without a flag. Identical Dockerfiles are untouched; replacing one that
@@ -31,7 +31,7 @@ trap '[ -z "$upload" ] || rm -rf -- "$upload"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-upload="$(mktemp -d)"
+seed_from_host() {
 mkdir -p "$upload/patches/master" "$upload/imgctx/builder" "$upload/imgctx/node"
 cp -a "$REPO_ROOT/patches/." "$upload/patches/master/"
 cp "$REPO_ROOT/SHA256SUMS" "$upload/patches/master/"
@@ -55,3 +55,7 @@ ensure_workspace
 log "seeding under the build lock and the exclusive root lock"
 seed_workspace_on_volume "$REPLACE_DOCKERFILES" "$archive_sha256" < "$upload/seed.tar"
 log "seeded"
+}
+
+upload="$(mktemp -d)"
+run_host_command seed_from_host

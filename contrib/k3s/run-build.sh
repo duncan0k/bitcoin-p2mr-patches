@@ -6,12 +6,12 @@
 # build.yaml for this run, applies it, waits for the Job, and prints the tail of
 # the log together with the run's summary file.
 #
-#   KUBECTL="sudo k3s kubectl" ./run-build.sh
+#   KUBECTL="sudo -n k3s kubectl" ./run-build.sh
 #
 # Everything is configured through the environment; the defaults build the ten
 # consensus patches and run the P2MR functional tests. For the full M0.5 run:
 #
-#   KUBECTL="sudo k3s kubectl" \
+#   KUBECTL="sudo -n k3s kubectl" \
 #   PATCH_SETS="master m05" FRESH_CLONE=1 RUN_DEFAULT_FUNCTIONAL=1 \
 #   FUNCTIONAL_TESTS="wallet_p2mr.py wallet_p2mr_signet.py wallet_p2mr_multisig.py \
 #                     wallet_p2mr_timelock.py feature_p2mr.py feature_p2mr_signet.py \
