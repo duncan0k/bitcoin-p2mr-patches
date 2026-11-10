@@ -299,16 +299,25 @@ seconds for cleanup, force termination if necessary, and reap the worker.
 Cleanup closes descriptors and removes temporary files; it never opens a FIFO.
 Host snapshot preparation and cluster waits also run as background children
 with an interruptible parent wait and the same bounded local cancellation.
-The helper has its own 600-second total deadline. The transaction and an
-independent watchdog start in separate sessions using `setsid`. The watchdog
-knows the transaction's process group, sends that group TERM at 595 seconds,
-allows five seconds for cleanup, then sends KILL at 600 seconds. Killing the
-direct transaction shell, or losing the shell that started the watchdog,
-does not disarm it. A normally completed transaction disarms and reaps its
-watchdog only after the whole transaction group has ended. The bound includes
-lock acquisition, copying, input, verification, commit, rollback and cleanup,
-independently of the host connection. Dockerfile seeding, workspace seeding
-and image-context copying use the same watchdog and 600-second bound.
+The helper has its own 600-second total deadline. A supervisor starts in a
+new session using `setsid`, then starts a watchdog inside that same process
+group. Only after the watchdog signals readiness over a private pipe does the
+supervisor start the transaction, before any lock can be acquired. It monitors
+both children; an early watchdog exit ends the group immediately.
+The watchdog sends its own group TERM at 595 seconds, allows five seconds for
+cleanup, then sends KILL at 600 seconds, itself included. Its membership pins
+the group ID through that final signal. On normal transaction completion the
+supervisor records the result and ends its own group, including the watchdog
+and any remaining descendants. An outer waiter collects the group leader
+before reporting completion. Every group signal comes from a living member
+of that group; no timer retains an unpinned numeric group ID.
+The bound includes lock acquisition, copying, input, verification, commit,
+rollback and cleanup, independently of the host connection. Dockerfile
+seeding, workspace seeding and image-context copying use the same watchdog
+and 600-second bound. These guards protect published files during trial
+builds, cancelled or crashed runs and a lost connection. Operators cancel
+the whole invocation; killing individual processes inside a running
+transaction is outside the supported boundary.
 Under the root's exclusive lock, the
 next staging removes earlier staging temporaries older than 600 seconds and
 leaves younger ones alone, restoring a saved previous context first if its
@@ -318,8 +327,10 @@ Image builds copy their selected context to a private directory under their
 image-output directory, check every file against the copy's `PROVENANCE.txt`,
 and use that copy for both provenance reads and kaniko. The private directory
 is removed on success, failure or a handled interruption, after confirming
-Kaniko has stopped. If stopping its pod fails, the copy is retained and its
-path is reported. The helper keeps ownership during copying and verification
+Kaniko has stopped. If stopping its pod fails, the copy gets a `.retained`
+marker and its path is reported for the operator to resolve. If writing that
+marker fails, the error says to protect the path before another image build.
+The helper keeps ownership during copying and verification
 until the host acknowledges the completed copy. The supervisor then sends
 `context complete <status>` only after the transaction group has ended. A
 transport's exit status never proves completion. A missing, invalid or lost
@@ -333,11 +344,16 @@ exclusive lock too. Reclamation allows a 600-second lock wait, then a separate
 Ordinary helpers have 630-second host waits; reclamation's host wait is 690
 seconds, including the same 30-second delivery margin.
 
-The next image build of that root collects private contexts older than 600
-seconds under the same exclusive lock, so an owner that never reclaims its
-directory leaves a recoverable copy. Younger copies and other roots are left
-alone. Copy completion refreshes the directory timestamp after `cp -a`, so an
-old source context does not make a fresh private copy look expired. Forced
+Image builds of one publish root run sequentially, including different
+targets. The next image build of that root collects unmarked private contexts
+older than 3600 seconds under the same exclusive lock. This single threshold,
+`IMAGE_CONTEXT_RECLAIM_AGE` in `build-support.sh`, covers Kaniko's 2400-second
+wait, the helper's 600-second deadline and a margin. Younger copies and other
+roots are left alone. A `.retained` marker always leaves the context to the
+operator, with a message, including during explicit owner reclamation.
+Confirm the consumer has stopped before removing a retained context manually.
+Copy completion refreshes the directory timestamp after `cp -a`, so an old
+source context does not make a fresh private copy look expired. Forced
 termination during a hung removal can leave files behind; the next locked
 collection removes that expired residue. All cluster and containerd operations
 in the build launcher, image builder, miner staging and seeding run in
@@ -382,13 +398,14 @@ Lock files are never removed. Publication and the build lock run in the Ubuntu
 24.04 builder image; context copying, staging and seeding run in the pinned
 Ubuntu 22.04 helper from `shell.yaml`. Both need `flock` from `util-linux`;
 confirm its presence and locking between two pods, one of each image, on the
-same PVC before acceptance. Check GNU `timeout` and `setsid` from `util-linux`
-in that same helper pod; the host transport also needs GNU `timeout`.
+same PVC before acceptance. Check `setsid` from `util-linux` in that same
+helper pod. On the server host, run `timeout --version` and require GNU
+coreutils for the helper transports.
 Kaniko only reads the completed private copy and takes no lock.
 
 The publication helpers can be checked on the test cluster's Linux machine,
-with bash, coreutils, Git, GNU tar and `flock` (util-linux). Accept that test
-result for release acceptance; do not run this script or exercise failure
+with bash, coreutils, Git, GNU tar, `flock` and `setsid` (util-linux). Accept
+that test result for release acceptance; do not run this script or exercise failure
 paths on the build server:
 
 ```bash
@@ -591,15 +608,14 @@ outcome of a refusal, and it is why the refusal names `IMAGE_TAG_SUFFIX` in
 the same breath. A build worth keeping gets published under a name of its own
 and rebuilt, rather than rescued out of a temporary reference.
 
-**Two builds of the same target at the same time are not supported.** Both
-would use the pod name `kaniko-<target>` and write the same
-`/work/img/p2mr-<target>.tar`, so the second deletes and replaces the first's
-pod and either may import the other's tarball. Create-only publication keeps
-the result from being a silently overwritten tag, which is worth having, but it
-does not make the two runs independent, and the reference each one prints may
-not name what it built. Run them one at a time. If something else might start
-one, wrap the whole invocation in a lock, which works because these scripts
-drive containerd on the node they run on:
+**Image builds of one publish root run one at a time, across all targets.**
+Finish the node image before starting the miner image of that root. The
+private-context collector relies on this order and the 3600-second reclaim
+threshold. Two builds of the same target would also use the same pod name
+and image tarball, so the second replaces the first's pod and either may
+import the other's tarball. Create-only tags do not make concurrent image
+builds independent. If something else might start one, wrap every image
+invocation in the same host lock:
 
 ```bash
 flock /tmp/p2mr-build-image.lock contrib/k3s/build-image.sh node

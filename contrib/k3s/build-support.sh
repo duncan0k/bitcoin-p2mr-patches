@@ -10,6 +10,8 @@ MINER_STAGE_TIMEOUT=$HELPER_TIMEOUT
 HELPER_WAIT_MARGIN=30
 # Reclamation may first wait for the copier's full lifetime, then remove files.
 CONTEXT_CLEANUP_MARGIN=60
+# Cover Kaniko's 2400-second wait, the helper deadline and a margin.
+IMAGE_CONTEXT_RECLAIM_AGE=3600
 
 # Refuse aliases even when the last components do not exist yet.
 check_publish_paths() {
@@ -628,63 +630,112 @@ WORK=\$1; shift
 validate_publish_root \"\$@\"" bash "${WORK:-/work}" "$@"
 }
 
-# The watchdog has its own session and never waits on the direct transaction
-# shell. Only a fully ended transaction group disarms it; losing its parent or
-# that shell leaves TERM and KILL armed. Neither process inherits a root lock.
-run_helper_transaction() {
+# The watchdog lives inside the group it guards. Its own membership pins the
+# group ID until its last signal, including after the transaction shell dies.
+helper_watchdog() {
+    local group="$1" seconds="$2"
+    trap '' HUP INT TERM PIPE
+    printf 'watchdog ready\n' || return 1
+    # Readiness uses a private pipe, never the transport carrying build data.
+    exec > /dev/null 2>&1
+    sleep "$((seconds - 5))"
+    kill -TERM -- "-$group"
+    sleep 5
+    kill -KILL -- "-$group"
+}
+
+# This supervisor is the session/group leader, so even a failed watchdog
+# leaves one of our living processes holding the group ID during termination.
+supervise_helper_transaction() {
     set +m
-    local seconds="$1" label="$2" completion="$3" code="$4"
-    local transaction watchdog status=0 started=$SECONDS
+    local seconds="$1" label="$2" result="$3" code="$4" group="$$"
+    local transaction watchdog ready="" ready_fd status=0 started=$SECONDS
     shift 4
-    command -v setsid > /dev/null || { echo "setsid from util-linux is required for helper deadlines" >&2; return 1; }
-    # A transport signal must not end supervision. Children start with default
-    # dispositions; the watchdog explicitly ignores transport-related signals.
     trap ':' HUP INT TERM PIPE
-    setsid bash -c "$code" bash "$@" <&0 &
-    transaction=$!
-    # The watchdog performs no transport IO: a blocked diagnostic must not
-    # delay either signal. The supervisor reports after enforcement finishes.
-    setsid bash -c '
-        trap "" HUP INT TERM PIPE
-        sleep "$(($2 - 5))"
-        kill -TERM -- "-$1" 2>/dev/null || : # The transaction may have just completed.
-        sleep 5
-        kill -KILL -- "-$1" 2>/dev/null || : # Cleanup may already have released the group.
-    ' bash "$transaction" "$seconds" < /dev/null > /dev/null 2>&1 &
+    coproc HELPER_WATCHDOG { helper_watchdog "$group" "$seconds"; }
     watchdog=$!
-    # A handled signal can interrupt wait before its child has ended.
-    while :; do
-        status=0
-        wait "$transaction" || status=$?
-        kill -0 "$transaction" 2>/dev/null || break
-    done
-    while :; do
-        if [ "$((SECONDS - started))" -ge "$((seconds - 5))" ]; then
-            # Once termination starts, let the watchdog finish the whole
-            # sequence, even if only orphaned cleanup children remain.
-            while :; do
-                wait "$watchdog" || : # Reap the watchdog after its enforced deadline.
-                kill -0 "$watchdog" 2>/dev/null || break
-            done
-            echo "$label exceeded its $seconds-second helper deadline" >&2
-            return 137
-        fi
-        if ! kill -0 -- "-$transaction" 2>/dev/null; then
-            # Kill the timer and its sleep together. Killing its PID first
-            # also covers cancellation before setsid has created its group.
-            kill -KILL "$watchdog" 2>/dev/null || : # The timer may have just ended.
-            kill -KILL -- "-$watchdog" 2>/dev/null || : # It may not yet have a group.
-            wait "$watchdog" 2>/dev/null || : # Reap the intentionally disarmed timer.
-            # This receipt follows termination of the entire group, not a
-            # transport status or the transaction's own final assignment.
-            if [ -n "$completion" ]; then
-                printf '%s %s\n' "$completion" "$status" || return 1
-            fi
-            return "$status"
-        fi
+    ready_fd="${HELPER_WATCHDOG[0]:-}"
+    if [ -z "$ready_fd" ] || ! IFS= read -r -t 5 ready <&"$ready_fd" || [ "$ready" != 'watchdog ready' ]; then
+        printf 'watchdog-startup\n' > "$result"
+        kill -KILL -- "-$group"
+    fi
+    exec {ready_fd}<&-
+    # No transaction code, including lock acquisition, runs before readiness.
+    bash -c "$code" bash "$@" <&0 &
+    transaction=$!
+    # Monitor both children. A watchdog exit never leaves a transaction running
+    # until the original deadline; this supervisor ends its own group at once.
+    while kill -0 "$transaction" 2>/dev/null && kill -0 "$watchdog" 2>/dev/null; do
         sleep 0.1
     done
+    if kill -0 "$watchdog" 2>/dev/null; then
+        wait "$transaction" || status=$?
+        if [ "$status" = 137 ] || [ "$((SECONDS - started))" -ge "$((seconds - 5))" ]; then
+            # A killed direct shell can leave nested cleanup holding a lock.
+            # Once TERM starts, keep the watchdog armed through its final KILL.
+            while kill -0 "$watchdog" 2>/dev/null; do sleep 0.1; done
+        else
+            printf '%s\n' "$status" > "$result"
+            # End any remaining descendants and disarm the watchdog together.
+            # We still belong to this group; no saved, unpinned ID is signalled.
+            kill -KILL -- "-$group"
+        fi
+    fi
+    wait "$watchdog" 2>/dev/null || : # Collect an unexpectedly ended watchdog.
+    printf 'watchdog-ended\n' > "$result"
+    kill -KILL -- "-$group"
 }
+
+run_helper_transaction() (
+    set +m
+    local seconds="$1" label="$2" completion="$3" code="$4"
+    local supervisor state="" status=0 result
+    shift 4
+    command -v setsid > /dev/null || { echo "setsid from util-linux is required for helper deadlines" >&2; return 1; }
+    trap '[ -z "$state" ] || rm -rf -- "$state"' EXIT
+    # Losing the transport must not end supervision of the guarded group.
+    trap ':' HUP INT TERM PIPE
+    state="$(mktemp -d)" || return 1
+    setsid bash -c "$(declare -f helper_watchdog supervise_helper_transaction)
+supervise_helper_transaction \"\$@\"" bash "$seconds" "$label" "$state/status" "$code" "$@" <&0 &
+    supervisor=$!
+    while :; do
+        status=0
+        wait "$supervisor" 2>/dev/null || status=$? # Its group ends itself, including on success.
+        kill -0 "$supervisor" 2>/dev/null || break
+    done
+    if [ ! -f "$state/status" ]; then
+        if [ "$status" = 137 ]; then
+            echo "$label exceeded its $seconds-second helper deadline" >&2
+        else
+            echo "$label supervisor ended without a transaction result (status $status)" >&2
+        fi
+        [ "$status" = 137 ] && return 137
+        return 1
+    fi
+    IFS= read -r result < "$state/status" || return 1
+    # Report only after group termination, so a blocked transport diagnostic
+    # cannot delay ending a transaction whose watchdog has failed.
+    case "$result" in
+        watchdog-startup)
+            echo "$label watchdog did not become ready; transaction not started" >&2
+            return 1
+            ;;
+        watchdog-ended)
+            echo "$label watchdog ended before the transaction group; group ended" >&2
+            return 1
+            ;;
+    esac
+    [[ "$result" =~ ^[0-9]+$ ]] && [ "$result" -le 255 ] || {
+        echo "$label supervisor supplied an invalid transaction result" >&2
+        return 1
+    }
+    # The group leader has been reaped after ending its entire group.
+    if [ -n "$completion" ]; then
+        printf '%s %s\n' "$completion" "$result" || return 1
+    fi
+    return "$result"
+)
 
 helper_command_on_volume() {
     local seconds="$1" label="$2" code="$3"
@@ -696,7 +747,7 @@ helper_command_on_volume() {
         return 1
     }
     helper_wait_seconds=$((seconds + HELPER_WAIT_MARGIN))
-    in_shell_stdin bash -c "$(declare -f run_helper_transaction)
+    in_shell_stdin bash -c "$(declare -f helper_watchdog supervise_helper_transaction run_helper_transaction)
 run_helper_transaction \"\$@\"" bash "$seconds" "$label" "${helper_completion_message:-}" "$code" "$@"
 }
 
@@ -997,6 +1048,7 @@ copy_image_context_locked() (
 # only acquiring this same root's exclusive lock permits removal.
 reclaim_image_contexts_locked() (
     local root="$1" images="$2" seconds="$3" private="${4:-}" file now modified name
+    local -a contexts=()
     validate_publish_root "$root" "$images" || return 1
     [ "$(realpath -ms -- "$images")" = "$(realpath -ms -- "$root/img")" ] || {
         echo "private image contexts must be in PUBLISH_ROOT/img" >&2
@@ -1011,15 +1063,19 @@ reclaim_image_contexts_locked() (
             *) echo "not a private image context: $private" >&2; return 1 ;;
         esac
         [[ "$name" != */* ]] || { echo "not a private image context: $private" >&2; return 1; }
-        check_publish_paths "$private" || return 1
-        rm -rf -- "$private"
-        return $?
+        contexts=("$private")
+    else
+        contexts=("$images"/.context-*)
     fi
-    for file in "$images"/.context-*; do
+    for file in "${contexts[@]}"; do
         check_publish_paths "$file" || return 1
         [ -d "$file" ] || continue
+        if [ -e "$file/.retained" ] || [ -L "$file/.retained" ]; then
+            echo "private image context has a .retained marker; left for the operator: $file" >&2
+            continue
+        fi
         modified="$(stat -c %Y -- "$file")" || return 1
-        if [ "$((now - modified))" -gt "$seconds" ]; then
+        if [ -n "$private" ] || [ "$((now - modified))" -gt "$seconds" ]; then
             rm -rf -- "$file" || return 1
         fi
     done
@@ -1032,7 +1088,7 @@ reclaim_image_contexts_on_volume() {
         "$(declare -f check_publish_paths validate_publish_root with_publish_lock reclaim_image_contexts_locked)
 WORK=\$1; publish_lock_wait=\$2; shift 2
 with_publish_lock \"\$1\" -x reclaim_image_contexts_locked \"\$@\"" \
-        "${WORK:-/work}" "$HELPER_TIMEOUT" "$1" "$2" "$HELPER_TIMEOUT" "${3:-}"
+        "${WORK:-/work}" "$HELPER_TIMEOUT" "$1" "$2" "$IMAGE_CONTEXT_RECLAIM_AGE" "${3:-}"
 }
 
 copy_image_context_on_volume() (
@@ -1132,7 +1188,10 @@ with_image_context() (
         # Cancellation can kill the callback before its EXIT trap finishes.
         # Confirm its pod has stopped before removing any context it could read.
         if [ "$consumer_started" = 1 ] && ! "$stop_consumer"; then
-            echo "could not stop image build; private context retained: $private" >&2
+            if ! in_shell touch -- "$private/.retained"; then
+                echo "could not mark retained private context; protect it before another image build: $private" >&2
+            fi
+            echo "could not stop image build; private context retained for the operator: $private" >&2
             exit 1
         fi
         if ! reclaim_image_contexts_on_volume "$root" "$images" "$private"; then

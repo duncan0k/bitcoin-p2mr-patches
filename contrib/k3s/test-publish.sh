@@ -938,6 +938,108 @@ for deadline_cleanup in normal hung killed; do
 ok "the helper watchdog bounds $deadline_cleanup cleanup, releases the lock and permits expired-residue recovery"
 done
 
+# A watchdog that exits without readiness must never start transaction code
+# or create its lock. Exercise the same function transport as every helper.
+(
+    watchdog_dir="$scratch/watchdog-startup"
+    mkdir -p "$watchdog_dir/tmp"
+    export TMPDIR="$watchdog_dir/tmp"
+    helper_watchdog() { return 17; }
+    started=$SECONDS
+    refuses helper_command_on_volume 7 "watchdog startup" '
+        exec {lock}> "$1/lock"
+        flock -x "$lock" || exit 1
+        printf "entered\n" > "$1/entered"
+        sleep 300
+    ' "$watchdog_dir" < /dev/null
+    [ $((SECONDS - started)) -le 2 ] || fail "missing watchdog was not noticed promptly"
+    grep -Fq 'watchdog did not become ready; transaction not started' "$scratch/refusal.log" \
+        || fail "missing watchdog lacked a startup refusal"
+    [ ! -e "$watchdog_dir/lock" ] && [ ! -e "$watchdog_dir/entered" ] \
+        || fail "transaction acquired a lock without watchdog readiness"
+    [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ] || fail "watchdog startup failure left helper state"
+)
+ok "a watchdog that never becomes ready refuses before transaction code or lock acquisition"
+
+# Observe real kernel group membership, then either kill only the watchdog
+# or end the direct transaction shell while the watchdog still pins the ID.
+for watchdog_case in dying pinned; do
+(
+    watchdog_dir="$scratch/watchdog-$watchdog_case"
+    mkdir -p "$watchdog_dir/tmp"
+    mkfifo "$watchdog_dir/ready" "$watchdog_dir/done"
+    exec {watchdog_ready}<> "$watchdog_dir/ready"
+    exec {watchdog_done}<> "$watchdog_dir/done"
+    export TMPDIR="$watchdog_dir/tmp" WATCHDOG_IDS="$watchdog_dir/ids"
+    eval "$(declare -f helper_watchdog | sed '1s/helper_watchdog/fixture_watchdog/')"
+    export -f fixture_watchdog
+    helper_watchdog() {
+        printf '%s %s\n' "$BASHPID" "$1" > "$WATCHDOG_IDS"
+        fixture_watchdog "$@"
+    }
+    helper_command_on_volume 7 "watchdog $watchdog_case" '
+        exec {lock}> "$1/lock"
+        flock -x "$lock" || exit 1
+        printf "%s\n" "$BASHPID" > "$1/transaction"
+        printf "ready\n" > "$1/ready"
+        exec sleep 300
+    ' "$watchdog_dir" < /dev/null > "$watchdog_dir/helper.log" 2>&1 &
+    helper=$!
+    IFS= read -r -t 5 event <&"$watchdog_ready" || fail "watchdog fixture never held its lock"
+    read -r watchdog_pid guarded_group < "$WATCHDOG_IDS"
+    transaction_pid="$(cat "$watchdog_dir/transaction")"
+    [ "$(command awk '{ print $5 }' "/proc/$watchdog_pid/stat")" = "$guarded_group" ] \
+        && [ "$(command awk '{ print $5 }' "/proc/$transaction_pid/stat")" = "$guarded_group" ] \
+        || fail "watchdog is outside the transaction group"
+    command flock -n -x "$watchdog_dir/lock" true && fail "watchdog fixture never acquired its lock"
+    (
+        if ! IFS= read -r -t 9 reply <&"$watchdog_done"; then
+            printf 'timeout\n' > "$watchdog_dir/timeout"
+            if process_running "$watchdog_pid" || process_running "$guarded_group"; then
+                kill -KILL -- "-$guarded_group" 2>/dev/null || : # End this fixture's still-owned group.
+            fi
+            kill -KILL "$helper" 2>/dev/null || : # Reap a broken outer waiter too.
+        fi
+    ) &
+    fixture_timer=$!
+    started=$SECONDS
+    if [ "$watchdog_case" = dying ]; then
+        kill -KILL "$watchdog_pid"
+    else
+        kill -KILL "$transaction_pid"
+        # Membership itself prevents PGID reuse, even once the direct
+        # transaction has died. A fresh session must have a different ID.
+        process_running "$watchdog_pid" || fail "transaction death ended its watchdog"
+        [ "$(command awk '{ print $5 }' "/proc/$watchdog_pid/stat")" = "$guarded_group" ] \
+            || fail "watchdog stopped holding the guarded group ID"
+        setsid "$BASH" -c '[ "$$" != "$1" ]' bash "$guarded_group" \
+            || fail "a new session reused a group ID held by the watchdog"
+    fi
+    rc=0
+    wait "$helper" || rc=$?
+    printf 'done\n' >&"$watchdog_done"
+    wait "$fixture_timer" || fail "watchdog fixture timer failed"
+    [ ! -e "$watchdog_dir/timeout" ] || fail "watchdog fixture outlived its bound"
+    if [ "$watchdog_case" = dying ]; then
+        [ "$rc" = 1 ] && [ $((SECONDS - started)) -le 2 ] \
+            || fail "watchdog death left the transaction until its deadline"
+        grep -Fq 'watchdog ended before the transaction group' "$watchdog_dir/helper.log" \
+            || fail "watchdog death was not reported"
+    else
+        [ "$rc" = 137 ] && grep -Fq 'helper deadline' "$watchdog_dir/helper.log" \
+            || fail "pinned watchdog did not finish its deadline"
+    fi
+    if process_running "$transaction_pid" || process_running "$watchdog_pid"; then
+        fail "watchdog fixture left a guarded process alive"
+    fi
+    command flock -n -x "$watchdog_dir/lock" true || fail "watchdog fixture left the lock held"
+    [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ] || fail "watchdog fixture left helper state"
+    exec {watchdog_ready}>&-
+    exec {watchdog_done}>&-
+)
+ok "the watchdog handles $watchdog_case with group membership, bounded termination and a released lock"
+done
+
 # A broken output connection must enter the helper's cleanup as well.
 (
     pipe_before="$(tree_state "$ctx")"
@@ -1544,7 +1646,7 @@ ok "the image helper cleans an unacknowledged completed copy under its deadline"
     printf 'expired\n' > "$expired/sentinel"
     printf 'young\n' > "$young/sentinel"
     printf 'other root\n' > "$other/sentinel"
-    touch -d "@$(( $(date +%s) - HELPER_TIMEOUT - 1 ))" "$expired" "$other"
+    touch -d "@$(( $(date +%s) - IMAGE_CONTEXT_RECLAIM_AGE - 1 ))" "$expired" "$other"
     rm() {
         if [ "${@: -1}" = "$expired" ]; then
             if command flock -n -s "$root/.publish.lock" true; then return 97; fi
@@ -1561,6 +1663,26 @@ ok "the image helper cleans an unacknowledged completed copy under its deadline"
 )
 assert_no_private_context
 ok "the next image build collects expired copies under an exclusive root lock and preserves young copies and other roots"
+
+# A copy may still be consumed after the helper's lifetime. Collection uses
+# the longer image-consumer threshold, through the real remote argument path.
+(
+    consuming="$images/.context-node-consuming"
+    mkdir -p "$consuming"
+    printf 'consumer input\n' > "$consuming/sentinel"
+    context_age=$((HELPER_TIMEOUT + 60))
+    [ "$context_age" -lt "$IMAGE_CONTEXT_RECLAIM_AGE" ] || fail "reclaim threshold does not cover the helper deadline"
+    [ "$IMAGE_CONTEXT_RECLAIM_AGE" -gt "$((2400 + HELPER_TIMEOUT))" ] \
+        || fail "reclaim threshold does not cover Kaniko plus the helper and a margin"
+    touch -d "@$(( $(date +%s) - context_age ))" "$consuming"
+    consuming_before="$(tree_state "$consuming")"
+    with_image_context "$root" "$source_context" "$images" node true true
+    [ "$consuming_before" = "$(tree_state "$consuming")" ] \
+        || fail "collection removed a context older than the helper but younger than the consumer threshold"
+    command rm -rf -- "$consuming"
+)
+assert_no_private_context
+ok "context reclamation preserves a consumer copy between the helper deadline and the image reclaim threshold"
 
 # Exercise the complete image entry with isolated remote process groups.
 # A lost local transport must not stop the remote watchdog. Failed lock waits
@@ -1795,9 +1917,21 @@ SCRIPT
     [ ! -e "$(cat "$scratch/private-path")" ] || fail "stopped consumer kept its private context"
     refuses with_image_context "$root" "$source_context" "$images" node false consumer_fixture
     retained="$(cat "$scratch/private-path")"
-    [ -d "$retained" ] || fail "a failed consumer stop removed its context"
-    command rm -rf -- "$retained"
+    [ -d "$retained" ] && [ -f "$retained/.retained" ] || fail "a failed consumer stop did not mark its retained context"
+    # Resolve the failed consumer before the next sequential image build.
+    # Its retained context must still require an operator's explicit removal.
     command rm -f -- "$scratch/context-consumer-running"
+    touch -d "@$(( $(date +%s) - IMAGE_CONTEXT_RECLAIM_AGE - 1 ))" "$retained"
+    retained_before="$(tree_state "$retained")"
+    with_image_context "$root" "$source_context" "$images" node true true > "$scratch/retained-collection.log" 2>&1
+    [ "$retained_before" = "$(tree_state "$retained")" ] || fail "next image build removed or changed a retained context"
+    grep -Fq "left for the operator: $retained" "$scratch/retained-collection.log" \
+        || fail "retained-context collection lacked an operator message"
+    reclaim_image_contexts_on_volume "$root" "$images" "$retained" > "$scratch/retained-owner.log" 2>&1
+    [ "$retained_before" = "$(tree_state "$retained")" ] || fail "owner reclamation removed a marked context"
+    grep -Fq "left for the operator: $retained" "$scratch/retained-owner.log" \
+        || fail "marked owner reclamation lacked an operator message"
+    command rm -rf -- "$retained"
 )
 assert_no_private_context
 ok "private-context cleanup confirms consumer stop and retains the copy if stop fails"
