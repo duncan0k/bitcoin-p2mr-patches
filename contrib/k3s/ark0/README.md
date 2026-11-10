@@ -17,6 +17,7 @@ says what each manifest is and what has to be filled in first.
 | `40-statefulset-nodea.yaml` | node A, the block producing node |
 | `41-statefulset-nodeb.yaml` | node B, the verifying node |
 | `50-miner.yaml` | `ark0-miner`, the block producer |
+| `55-trial-signer.yaml` | opt-in `ark0-trial-signer`, with only pending seeds and read-only RPC |
 | `60-observe.yaml` | `ark0-observe`: the ten minute observation probe, its 1Gi volume, its script, `alert.py`, which reports problems in the logs to a webhook and sends a heartbeat out of the cluster, and the ServiceAccount that lets it read the three pod phases |
 | `70-soak.yaml` | `ark0-soak`: the six hourly M0.5 wallet round trip and its script; it writes `soak.log` to the observation volume |
 
@@ -279,8 +280,12 @@ against a local node of the M4-B build and checks that and every gate.
    file, mode 0600, then rename it into place. The producer retries from its
    `nLockTime + 1` while below `E - min_delay - 100`, never below H5 or at
    E minus 1/E. Failed prechecks retain the file and emit `ALERT` on stderr;
-   accepted changes and stale anchor spends are removed. Monitoring routes
-   these log alerts separately.
+   accepted changes and stale anchor spends move into `/producer/state/archive`
+   (0700), with raw transactions in atomic, fsynced 0600 JSON files. Mined
+   entries also record the inclusion block hash and height. On every block,
+   a detached inclusion or a restored spent anchor requeues an entry inside
+   that same retry window; expired entries stay archived. Every move is logged.
+   Keep the archive on the PVC and route log alerts separately.
 5. `/producer/state/landing-allowlist` (`ARK0_LANDING_ALLOWLIST`), mode 0600,
    contains one approved `getblockkeyinfo.pending.record_sha256` per line (the
    SHA256 of the record's 2743-byte payload, so it can be worked out from the signed
@@ -294,12 +299,84 @@ against a local node of the M4-B build and checks that and every gate.
    `/producer/state/manual-lapse` (`ARK0_MANUAL_LAPSE_FILE`, 0600) requests a
    lapse: an empty file or `*` applies to every pending change; otherwise it
    lists record fingerprints. The producer also durably adds a fingerprint
-   there after the node rejects a landing signature or landing bit. This
-   covers refusals that never appear in `getchaintips`. A timeout or RPC
-   error exits for the loop's 15-second retry and never writes this marker.
+   there after `submitblock` rejects its own landing with `bad-signet-pqblk`,
+   `bad-signet-slhblk` or `bad-signet-keyland`. Before submitting an intent or
+   landing it atomically writes and fsyncs a 0600 JSON attempt in
+   `/producer/state/attempts` (0700): block hash, parent hash, height, record
+   fingerprint and step. At startup an invalid landing tip at E on the current
+   parent only lapses the change when all these fields match its own recorded
+   landing attempt. This recovers a crash between refusal and the marker.
+   Other invalid landing tips emit `ALERT` and are ignored. A proposal failure,
+   timeout or RPC error exits for the loop's retry and never writes this marker.
 7. The producer no longer mounts `/signer`. Rebuilding the classical wallet
    uses a separate temporary pod. The current release supports multiple
    ML-DSA seeds and one SLH key file; the rehearsal rotates ML-DSA only.
+8. As soon as `getblockkeyinfo.pending` appears, run `55-trial-signer.yaml`
+   with the same producer image. It is opt-in, outside `kustomization.yaml`;
+   it does not mount `/pq`, `/slh`, `/signer`, producer state or a writable
+   volume, and its root filesystem is read-only. Supply a separate Secret
+   `ark0-trial-signer` containing only pending ML-DSA seeds in hex under names
+   ending in `.seed`; for an SLH change also supply the new 48-byte binary
+   material as `slh-key`. Do not put any in-force seed in that Secret.
+   This manifest names the Secrets; it does not generate keys.
+
+   Give node A a dedicated `ark0trial` RPC user with its own `rpcauth`, and
+   configure `rpcwhitelist=ark0trial:getblockkeyinfo,getblocktemplate,validateaddress`
+   and `rpcwhitelistdefault=0` in node A's live configuration before restarting
+   it. The latter preserves access for the existing RPC users. Supply the
+   matching client configuration in Secret `ark0-trial-rpc`, key `bitcoin.conf`:
+   `signet=1`, a `[signet]` section, `rpcconnect=ark0-nodea`, `rpcport=38432`,
+   and this user's `rpcuser`/`rpcpassword`. Never reuse `ark0-rpc`. Check that
+   this user can read templates/state and cannot call `walletprocesspsbt` or
+   `submitblock` before rolling the trial pod. On a private chain, match the
+   manifest's two signature start heights to the producer's settings.
+
+   Apply or roll it with the running producer's immutable image reference:
+
+   ```sh
+   image=$(kubectl -n ark0 get deployment ark0-miner -o jsonpath='{.spec.template.spec.containers[0].image}')
+   kubectl set image --local -f contrib/k3s/ark0/55-trial-signer.yaml trial="$image" -o yaml | kubectl apply -f -
+   kubectl -n ark0 rollout status deployment/ark0-trial-signer
+   kubectl -n ark0 logs -f deployment/ark0-trial-signer
+   ```
+
+   On the cluster requiring `../overlays/root-sockets/`, that overlay does not
+   select this opt-in Deployment. Apply its same pod security-context
+   replacement before checking RPC connectivity:
+
+   ```sh
+   kubectl -n ark0 patch deployment ark0-trial-signer --type=json -p='[{"op":"replace","path":"/spec/template/spec/securityContext","value":{"runAsUser":0,"runAsGroup":0}}]'
+   ```
+
+   Its container still has a read-only root filesystem and read-only mounts.
+   Every new tip with pending keys gets one result line, including when
+   `next_block.step` is null. Missing keys, signing and verification failures
+   emit `ALERT`. After updating its Secret, restart this Deployment to check
+   the current tip again. The producer still performs its own final trial at
+   E minus 1/E. Near E minus 1,000, install the pending ML-DSA seed in the
+   producer's separate Secret as scheduled. Once the change has landed or
+   lapsed and `pending` is null, delete Deployment `ark0-trial-signer` and its
+   two dedicated Secrets; recreate them for the next pending change.
+
+The trial pod assembles a candidate from the current template and reward
+script, including PQA1, and assumes approval for the intent/landing layout
+reported by RPC. It cannot read the producer's allowlist or queue. It signs
+`signet_pq_message` with context `SIGNET/PQBLOCK/EXP0` under pending ML-DSA,
+and, only if SLH changes, signs `signet_slh_message` with context
+`SIGNET/SLHBLOCK/EXP0` under pending SLH, then verifies each against pending.
+These are the same M2/M4-B message functions used by the producer. Each covers
+the challenge hash, version, parent, its canonical coinbase Merkle root and
+time. Without the in-force SLH secret, the unchanged SLH output holds a full
+zero-signature placeholder, which M2 covers. Without the challenge key it
+uses a conservative 79-byte classical solution placeholder for weight only;
+both PQ messages strip that solution. It trims overweight candidates with
+fee subtraction and signs again. It does not precheck, grind, submit or write
+state. Its M2 message therefore differs from the live producer's whenever
+the in-force SLH signature, queue, approval or template differs; it proves
+pending-key readiness, not the validity of a complete live block. No current
+SLH verification is possible in this pod. A rotation retaining the in-force
+ML-DSA key cannot trial-sign M2 without that prohibited key; this release's
+rehearsal rotates ML-DSA.
 
 Before the roll, run `producer/test_m5k_producer.py --builddir <M5-build>
 --srcdir <M5-source>` on Linux. Its `--unit --srcdir <M5-source>` checks need
