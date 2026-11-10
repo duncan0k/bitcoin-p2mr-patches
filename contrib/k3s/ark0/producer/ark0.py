@@ -209,7 +209,8 @@ def record(step, **fields):
 # --------------------------------------------------------------- mining ----
 
 def reward_spk():
-    addr = open(os.path.join(ARK0, "reward_address.txt")).read().strip()
+    with open(os.path.join(ARK0, "reward_address.txt")) as f:
+        addr = f.read().strip()
     # validateaddress rather than getaddressinfo: it needs no wallet, and a
     # -signetpqchallenge network's producer has none.
     return bytes.fromhex(cli_json("validateaddress", addr, wallet=False)["scriptPubKey"])
@@ -225,7 +226,8 @@ def require(condition, message):
 def pq_key(path):
     """The ML-DSA-44 key pair derived from the seed in a file. Never printed."""
     from test_framework.signet_pq import signet_pq_keygen
-    seed = bytes.fromhex(open(path).read().strip())
+    with open(path) as f:
+        seed = bytes.fromhex(f.read().strip())
     require(len(seed) == 32, f"{path} does not hold a 32-byte seed")
     return signet_pq_keygen(seed)
 
@@ -513,8 +515,6 @@ def recover_attempts(info):
     step = info["next_block"]["step"]
     if step not in ("intent", "land") or not os.path.isdir(BLOCK_ATTEMPTS):
         return None
-    if lapse_requested(info["pending"]["record_sha256"].lower()):
-        return None
     for name in sorted(os.listdir(BLOCK_ATTEMPTS)):
         if not name.endswith(".json") or name.startswith("."):
             continue
@@ -527,6 +527,9 @@ def recover_attempts(info):
                 remember_refused_landing(attempt["record_sha256"])
                 return None
             continue
+        _, following_secret = approved_change(info)
+        if following_secret is None:
+            return None
         if "block_hex" not in attempt:
             # Older attempts can still be recovered from an attributed invalid tip.
             if step == "land" and invalid_landing(info):
@@ -579,6 +582,22 @@ def invalid_landing(info):
                 return True
             alert(f"invalid landing {tip['hash']} does not match this change's attempt; ignoring it")
     return False
+
+
+def approved_change(info):
+    """Use current approval and following keys for both replay and new blocks."""
+    next_block = info["next_block"]
+    step = next_block["step"]
+    if step not in ("intent", "land"):
+        return None, None
+    record_hash = info["pending"]["record_sha256"].lower()
+    if record_hash not in read_hashes(LANDING_ALLOWLIST) or lapse_requested(record_hash):
+        return None, None
+    following = rpc_key_set(next_block["announce" if step == "intent" else "landing"])
+    secret = signing_keys(following)
+    if secret is None or (step == "land" and invalid_landing(info)):
+        return None, None
+    return following, secret
 
 
 def archive_key_change(path, raw, *, block_hash=None, height=None):
@@ -750,20 +769,11 @@ def mine_key_block(tmpl, info, extra_raw_txs):
                 "bootstrap key hashes disagree with getblockkeyinfo")
     current_secret = signing_keys(current)
     require(current_secret is not None, "key directory has no match for next_block")
-    pending = info["pending"]
     step = next_block["step"] if tmpl["height"] >= info["height"] else None
-    approved = False
-    following = following_secret = None
-    if step in ("intent", "land"):
-        record_hash = pending["record_sha256"].lower()
-        refused = step == "land" and invalid_landing(info)
-        approved = record_hash in read_hashes(LANDING_ALLOWLIST) and not lapse_requested(record_hash) and not refused
-        if approved:
-            following = rpc_key_set(next_block["announce" if step == "intent" else "landing"])
-            following_secret = signing_keys(following)
-            approved = following_secret is not None
-        if not approved:
-            alert(f"{step} not authorized or new keys unavailable; letting this change lapse")
+    following, following_secret = approved_change(info)
+    approved = following_secret is not None
+    if step in ("intent", "land") and not approved:
+        alert(f"{step} not authorized or new keys unavailable; letting this change lapse")
     intent = step == "intent" and approved
     land = step == "land" and approved
     keys, secret = (following, following_secret) if land else (current, current_secret)
@@ -979,7 +989,8 @@ def cmd_trial(args):
 
 def demo_tree(key_file="demo_key.hex"):
     """Two-leaf P2MR tree: leaf 'csig' is spendable, leaf 'ret' never is."""
-    priv = bytes.fromhex(open(os.path.join(ARK0, key_file)).read().strip())
+    with open(os.path.join(ARK0, key_file)) as f:
+        priv = bytes.fromhex(f.read().strip())
     xonly, _ = compute_xonly_pubkey(priv)
     leaf_csig = CScript([xonly, OP_CHECKSIG])
     leaf_ret = CScript([OP_RETURN])
@@ -1067,7 +1078,8 @@ def cmd_fund(args):
 # -------------------------------------------------------------- spending ----
 
 def load_utxo(name):
-    return json.load(open(os.path.join(ARK0, name)))
+    with open(os.path.join(ARK0, name)) as f:
+        return json.load(f)
 
 
 def build_spend(utxo, stack, dest_spk):
@@ -1101,7 +1113,8 @@ def dest_script(cache=None):
     """
     path = os.path.join(ARK0, cache) if cache else None
     if path and os.path.exists(path):
-        addr = open(path).read().strip()
+        with open(path) as f:
+            addr = f.read().strip()
     else:
         addr = cli("getnewaddress", "ark0-p2mr-demo-destination", "bech32m")
         if path:
@@ -1177,8 +1190,8 @@ def make_bad_tx(mode, utxo, info, priv, dest_spk):
     stack = [b"", bytes(leaf.script), control]
     tx = build_spend(utxo, stack, dest_spk)
     if mode == "wrongkey":
-        wrong = bytes.fromhex(
-            open(os.path.join(ARK0, "demo_wrong_key.hex")).read().strip())
+        with open(os.path.join(ARK0, "demo_wrong_key.hex")) as f:
+            wrong = bytes.fromhex(f.read().strip())
         stack[0] = sign_csig_leaf(tx, utxo, info, wrong)
     else:
         # The spend fails before the signature is looked at; 64 zero bytes are
@@ -1289,7 +1302,8 @@ def cmd_nonstandard(args):
     only a block can carry it: the mempool and the block layer deliberately
     disagree here, which is the opposite of the malformed cases above.
     """
-    priv = bytes.fromhex(open(os.path.join(ARK0, "demo_key.hex")).read().strip())
+    with open(os.path.join(ARK0, "demo_key.hex")) as f:
+        priv = bytes.fromhex(f.read().strip())
     xonly, _ = compute_xonly_pubkey(priv)
     info = p2mr_construct([("future", CScript([OP_RETURN]), LEAF_VERSION_FUTURE),
                            ("csig", CScript([xonly, OP_CHECKSIG]))])
