@@ -117,9 +117,16 @@ Two different ones mean this checkout's `Dockerfile.builder` has been built
 twice into different images, and the reference belongs to whichever was
 published first; build a new one rather than taking the name away from it.
 
-`seed.sh` is also how an updated patch series is published: it replaces the
-patch directories and leaves the source tree, the compiler cache and the logs
-alone.
+`seed.sh` also updates the patch directories, which are build inputs. It
+replaces them whenever supplied, without a flag or a same-content skip.
+`--replace-node-dockerfile` applies only to the two Dockerfiles: identical
+files are left alone, and differing files are refused without it. A node
+Dockerfile that differs from the one the default root published invalidates
+that root's publication. Never use the flag on the server before the M5
+release. The patch directory needs no flag. Seed first, then build: seed
+holds the build lock and the default root's exclusive publish lock while
+writing, so a build or publisher in progress makes it wait or fail at the
+lock's bound.
 
 ## Running the patch sets
 
@@ -173,7 +180,7 @@ contrib/k3s/run-build.sh
 ```
 
 The patch set names are directories under `/work/patches`, applied in the order
-given. `seed.sh` publishes `patches/` as `master`, `patches-m05/` as `m05`,
+given. `seed.sh` copies `patches/` as `master`, `patches-m05/` as `m05`,
 `patches-spacing/` as `spacing`, `patches-m1/` as `m1`, `patches-m2/` as `m2`,
 `patches-m3/` as `m3`, `patches-m4/` as `m4`, `patches-m4r/` as `m4r`, `patches-m4t/` as `m4t` and
 `patches-m4b/` as `m4b`. M4-B is numbered on from M4-T and applies only after it, so `build.sh` refuses
@@ -190,7 +197,7 @@ tests.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PUBLISH_ROOT` | `$WORK` | `$WORK` itself or `$WORK/pub/<name>`, with the name matching `[a-z0-9][a-z0-9-]*` |
-| `RUN_ID` | UTC timestamp | names the Job and the log directory |
+| `RUN_ID` | UTC timestamp | names the Job, run and log directories; an existing run or log directory is refused under the build lock |
 | `PATCH_SETS` | `master` | directories under `/work/patches`, applied in order |
 | `FRESH_CLONE` | `0` | `1` deletes the source tree and clones again |
 | `APPLY_PATCHES` | `1` | `0` exports the existing recorded commit, without applying patches |
@@ -215,7 +222,11 @@ The source HEAD is recorded once after the tree is ready, before compilation
 starts. `git archive` exports that commit into `$WORK/build-src`, emptied on
 every run. Configure, compilation, unit tests, functional tests and the
 published miner files all use that export. Its absolute path stays fixed for
-ccache; configure starts from scratch, with the same flags as before.
+ccache; configure starts from scratch, with the same flags as before. The
+first compile from this export path is cold and takes the time of a cold
+build. Under the build lock, an existing run or log directory is refused by
+`RUN_ID` before run outputs are written. Use a new ID even when retrying a
+failed run; no earlier staged binary can enter the new provenance.
 Publication still refuses a different shared-tree HEAD or changes to its
 `contrib/signet/miner` and `test/functional/test_framework/` paths. The
 exported miner files are checked against their committed blobs too. The
@@ -258,10 +269,29 @@ source snapshots refuses miner staging. A saved publication must include its
 `BUILT_TREE` to a tree for which the operator takes responsibility. That
 explicit override is not checked and prints one loud warning. One helper
 process holds the root's exclusive lock for the entire staging transaction.
-It checks and copies the publication, sends the copied signer to the host's
-release-signer check, receives the producer files as a tar stream on standard
-input, checks the copied inputs again, and writes the final context hashes.
-A rejected signer or incomplete upload leaves no final miner context provenance.
+The host first makes the complete producer archive, checks tar's status and
+computes its sha256. The helper checks and copies the publication into a
+private staging directory, sends that copied signer to the host's
+release-signer check, then reads standard input into a temporary archive.
+Only an archive matching the host's sha256 is extracted. The host confirms
+the send separately after it succeeds; EOF without confirmation refuses even
+a complete archive. The helper rechecks
+the attested inputs, writes the final context hashes and replaces the context
+while still holding the lock. A rejected signer, hash mismatch or short
+upload preserves the previous context; its private staging directory is
+removed. A failed transport before commit also preserves that context.
+The miner context's provenance records `producer archive sha256`. Archive
+timestamps and ownership are fixed, so unchanged producer inputs make the
+same archive on a retry. If staging committed but its receipt was lost, run
+staging again: the same archive and publication report `miner staging already
+done`, verify the existing context and leave it untouched. A different archive
+replaces the context. A new publication also stages its new binaries and
+source files, even when the producer archive is unchanged.
+The host opens each FIFO with a temporary read/write anchor, so it never
+waits in a FIFO open. The transport handshake has a 60-second bound. Handled
+HUP, INT and TERM terminate the exchange's process group, allow up to five
+seconds for cleanup, force termination if necessary, and reap the worker.
+Cleanup closes descriptors and removes temporary files; it never opens a FIFO.
 
 Image builds copy their selected context to a private directory under their
 image-output directory, check every file against the copy's `PROVENANCE.txt`,
@@ -272,16 +302,24 @@ Runtime contexts need a complete `context/` checksum list, including the
 Dockerfile. Contexts published before this format are refused: their provenance
 listed only bare binary names and cannot attest to every image input. There is
 no migration or compatibility mode. Rebuild an M4 image with the scripts kept
-as part of the M4 release. For a new build, publish and stage again.
+as part of the M4 release. After an M5 acceptance run, `/work/src` holds the
+M5 tree. An M4 image rebuild must use the M4 release's own scripts with
+`BUILT_TREE` pointing to an M4 release checkout in a separate directory.
+For a new build, publish and stage again.
 
 One persistent `$PUBLISH_ROOT/.publish.lock` coordinates publication and its
 readers. The publisher holds it exclusively from before removing provenance
 until after writing the last new marker. Miner staging holds it exclusively
 through the final hash record; image context copies hold it shared.
-`seed.sh` writes the default node Dockerfile under that root's exclusive lock.
-An identical file is untouched. A differing file requires
-`seed.sh --replace-node-dockerfile`, which invalidates all three publication
-markers before replacement; publish again afterwards. A named publisher first
+Every `seed.sh` write on the volume is under the build lock followed by the
+default root's exclusive publish lock, including patch directories, both
+Dockerfiles and context/output directories. Patch directories are always
+replaced without a flag, even when their content matches. Only Dockerfiles
+have the same-content skip and require `seed.sh --replace-node-dockerfile`
+when they differ. A node Dockerfile change invalidates all three default-root
+publication markers before replacement; publish again afterwards. Never use
+that flag on the server before the M5 release; the patch directory needs no
+flag. A named publisher first
 copies the default Dockerfile under its source root's shared lock, releases
 that lock, then locks the named root. A default publisher uses its one existing
 exclusive lock without reacquiring it.
@@ -296,11 +334,14 @@ acquisition uses `flock -w 60` and fails with a clear message at the bound.
 Lock files are never removed. Publication and the build lock run in the Ubuntu
 24.04 builder image; context copying, staging and seeding run in the pinned
 Ubuntu 22.04 helper from `shell.yaml`. Both need `flock` from `util-linux`;
-confirm its presence and cross-image/host locking on the deployed PVC before
-acceptance. Kaniko only reads the completed private copy and takes no lock.
+confirm its presence and locking between two pods, one of each image, on the
+same PVC before acceptance. Kaniko only reads the completed private copy and
+takes no lock.
 
-The publication helpers can be checked without a cluster, with bash,
-coreutils, Git, tar and `flock` (util-linux):
+The publication helpers can be checked on the test cluster's Linux machine,
+with bash, coreutils, Git, GNU tar and `flock` (util-linux). Accept that test
+result for release acceptance; do not run this script or exercise failure
+paths on the build server:
 
 ```bash
 bash contrib/k3s/test-publish.sh

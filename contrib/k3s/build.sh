@@ -82,6 +82,7 @@ M4S_BITCOIND="${M4S_BITCOIND:-}"
 M4TB_BITCOIND="${M4TB_BITCOIND:-}"
 
 acquire_build_lock || exit 1
+prepare_build_run "$RUN_ID" || exit 1
 
 SRC="$WORK/src"
 BUILD_SRC="$(realpath -ms -- "$WORK/build-src")"

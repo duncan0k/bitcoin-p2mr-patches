@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Publication checks using bash, coreutils, git, tar and flock (util-linux). No cluster, build,
+# Publication checks using bash, coreutils, git, GNU tar and flock (util-linux). No cluster, build,
 # container runtime or Python is used. Run with: bash contrib/k3s/test-publish.sh
 set -euo pipefail
 WORK="${WORK:-/work}"
@@ -203,7 +203,7 @@ for b in bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet signet-slh-
     printf 'new %s\n' "$b" > "$stage/$b"
     chmod 755 "$stage/$b"
 done
-# Reusing a run id must never copy its previous marker before the new files.
+# A stale marker in a helper fixture must never be copied before new files.
 printf 'old staged provenance\n' > "$stage/PROVENANCE.txt"
 {
     printf 'result              : pass\nseries verified     : yes\n'
@@ -222,10 +222,33 @@ for file in Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py de
 done
 # Direct helper tests send the same payload as the host transport. The signer
 # bytes on stdout are fixture text; stage-miner.sh --self-test covers real signer checks.
-stage_fixture() {
-    tar -C "$producer" -cf - Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh \
-        | stage_miner_files "$@" > /dev/null
-}
+stage_fixture() (
+    local archive="" expected
+    trap '[ -z "$archive" ] || rm -f -- "$archive"' EXIT
+    archive="$(mktemp "$scratch/stage-archive.XXXXXX")" || return 1
+    tar -C "$producer" -cf "$archive" Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh || return 1
+    expected="$(sha256sum < "$archive")" || return 1
+    stage_miner_files "$@" "${expected%% *}" < "$archive" > /dev/null
+)
+
+# Include marker bytes, modes and all names when checking that a context did
+# not change. Empty and absent directories have distinct inventories.
+tree_state() (
+    local dir="$1" file
+    if [ ! -e "$dir" ]; then printf 'absent\n'; return; fi
+    cd "$dir" || return 1
+    find . -printf '%y %m %P\n' | LC_ALL=C sort || return 1
+    while IFS= read -r -d '' file; do
+        sha256sum -b -- "$file" || return 1
+    done < <(find . -type f -print0 | LC_ALL=C sort -z)
+)
+
+assert_no_miner_transaction() (
+    local file
+    shopt -s nullglob dotglob
+    for file in "$root/imgctx"/.miner-stage.*; do fail "miner transaction survived: $file"; done
+    command flock -n -x "$root/.publish.lock" true || fail "miner staging left the root locked"
+)
 
 seed_target() {
     local target="$1"
@@ -429,6 +452,54 @@ refuses publish_binaries "$root" "$stage" "$recorded_prov" "$default/imgctx/node
 git -C "$src" checkout -q --detach "$head"
 ok "a clean HEAD move after recording refuses before invalidating the publication"
 
+# Exercise the driver's real setup under its build lock. The second attempt
+# omits the first wallet and signer outputs and must stop before installing
+# or recording anything, leaving the first run and its logs byte-for-byte intact.
+run_setup=""
+in_setup=0
+while IFS= read -r line; do
+    if [ "$line" = 'acquire_build_lock || exit 1' ]; then in_setup=1; fi
+    [ "$in_setup" = 1 ] || continue
+    run_setup+="$line"$'\n'
+    if [ "$line" = 'mkdir -p "$LOGDIR" "$STAGE" "$WORK/test-cache"' ]; then break; fi
+done < "$HERE/build.sh"
+[[ "$run_setup" = *'prepare_build_run "$RUN_ID" || exit 1'* ]] || fail "driver does not reserve its run before outputs"
+(
+    WORK="$scratch/reused-run-work" PUBLISH_ROOT="$scratch/reused-run-work" RUN_ID=reused
+    eval "$run_setup"
+    printf 'first wallet\n' > "$STAGE/bitcoin-wallet"
+    printf 'first signer\n' > "$STAGE/signet-slh-sign"
+    printf 'first daemon\n' > "$STAGE/bitcoind"
+    printf 'first run                 ok\n' > "$SUMMARY"
+    SRC="$src"
+    write_provenance > /dev/null
+)
+run_before="$(tree_state "$scratch/reused-run-work/out/runs/reused")"
+logs_before="$(tree_state "$scratch/reused-run-work/logs/reused")"
+rc=0
+(
+    WORK="$scratch/reused-run-work" PUBLISH_ROOT="$scratch/reused-run-work" RUN_ID=reused
+    eval "$run_setup"
+    printf 'second daemon\n' > "$STAGE/bitcoind"
+    write_provenance > /dev/null
+    printf 'unexpected second run\n' > "$scratch/reused-run-provenance"
+) > "$scratch/reused-run.log" 2>&1 || rc=$?
+[ "$rc" != 0 ] && grep -q 'RUN_ID=reused' "$scratch/reused-run.log" || fail "used RUN_ID was not refused by name"
+[ ! -e "$scratch/reused-run-provenance" ] || fail "a second run recorded earlier files"
+[ "$run_before" = "$(tree_state "$scratch/reused-run-work/out/runs/reused")" ] \
+    && [ "$logs_before" = "$(tree_state "$scratch/reused-run-work/logs/reused")" ] || fail "reused RUN_ID changed the earlier run"
+(
+    WORK="$scratch/reused-run-work" PUBLISH_ROOT="$scratch/reused-run-work" RUN_ID=fresh
+    eval "$run_setup"
+    printf 'fresh daemon\n' > "$STAGE/bitcoind"
+    printf 'fresh run                 ok\n' > "$SUMMARY"
+    SRC="$src"
+    fresh_prov="$(write_provenance)"
+    if grep -Eq '\*(bitcoin-wallet|signet-slh-sign)$' "$fresh_prov"; then fail "fresh provenance includes an earlier optional target"; fi
+    [ ! -e "$STAGE/bitcoin-wallet" ] && [ ! -e "$STAGE/signet-slh-sign" ] || fail "fresh run inherited optional binaries"
+)
+ok "a used RUN_ID refuses before writes; a fresh run records only its own produced targets"
+
 # A second fixture has the same source commit but different binary bytes and
 # run identity, so a mixed publication cannot pass merely by hashing itself.
 second_stage="$WORK/out/runs/second/bin"
@@ -560,8 +631,9 @@ verify_published_files "$during_image" "$during_image/PROVENANCE.txt" context/ |
 ok "publishers serialize or fail at the bound; image and miner readers wait and take one complete build"
 publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 
-# Pause staging at the upload, after its checks and context replacement. A
+# Pause staging at extraction, after its checks and private context copy. A
 # second staging, publication and image copy must all wait for the same lock.
+staging_before="$(tree_state "$ctx")"
 second_producer="$scratch/second-producer"
 mkdir -p "$second_producer/demo"
 for file in Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh; do
@@ -583,7 +655,7 @@ exec {stage_attempts}<> "$scratch/stage-attempts"
 ) > "$scratch/first-staging.log" 2>&1 &
 staging_a=$!
 IFS= read -r -t 10 event <&"$stage_ready" || fail "first staging did not reach the locked upload"
-[ ! -e "$ctx/PROVENANCE.txt" ] || fail "staging exposed a marker before upload"
+[ "$staging_before" = "$(tree_state "$ctx")" ] || fail "staging changed the public context before upload"
 (
     flock() {
         [ "$1" = -x ] && [ "$2" = -w ] && [ "$3" = 60 ] || fail "staging lock is not exclusive and bounded"
@@ -701,6 +773,24 @@ ok "complete miner staging uses the publication without git and hashes every ima
 
 # Exercise the real bidirectional helper transport with fixture signer bytes.
 # Only the host signer checker is substituted; the remote transaction is real.
+# Fix tar metadata just as the host does, so every retry sends the same bytes.
+payload="$scratch/producer.tar"
+tar -C "$producer" -cf "$payload" --mtime=@0 --owner=0 --group=0 --numeric-owner \
+    Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh
+payload_hash="$(sha256sum < "$payload")"
+payload_hash="${payload_hash%% *}"
+(
+    check_streamed() { "$@" > /dev/null; }
+    # The helper commits, but the exec connection loses its completion receipt.
+    in_shell_stdin() { "$@" || return $?; return 7; }
+    refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
+)
+grep -Fxq "producer archive sha256: $payload_hash" "$ctx/PROVENANCE.txt" || fail "committed staging omitted the archive hash"
+verify_published_files "$ctx" "$ctx/PROVENANCE.txt" context/ || fail "lost receipt left an incomplete context"
+retry_before="$(tree_state "$ctx")"
+retry_metadata="$(find "$ctx" -printf '%y %m %i %T@ %P\n' | LC_ALL=C sort)"
+# A fresh host snapshot has new timestamps, which must not change its archive.
+touch -m -d @2 "$producer/Dockerfile.miner"
 (
     check_streamed() {
         "$@" > "$scratch/streamed-signer"
@@ -711,33 +801,245 @@ ok "complete miner staging uses the publication without git and hashes every ima
     collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
 ) > "$scratch/streamed-staging.log" 2>&1
 verify_published_files "$ctx" "$ctx/PROVENANCE.txt" context/ || fail "streamed staging hashes"
+grep -Fq 'miner staging already done' "$scratch/streamed-staging.log" || fail "same-archive retry did not report staging already done"
+[ "$retry_before" = "$(tree_state "$ctx")" ] \
+    && [ "$retry_metadata" = "$(find "$ctx" -printf '%y %m %i %T@ %P\n' | LC_ALL=C sort)" ] \
+    || fail "same-archive retry changed context names, modes, bytes, inodes or modification times"
+# The helper also accepts the exact archive twice without the host transport.
+stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$payload_hash" \
+    < "$payload" > "$scratch/repeated-staging.log"
+grep -Fq 'miner staging already done' "$scratch/repeated-staging.log" || fail "direct same-archive retry was not idempotent"
+[ "$retry_before" = "$(tree_state "$ctx")" ] \
+    && [ "$retry_metadata" = "$(find "$ctx" -printf '%y %m %i %T@ %P\n' | LC_ALL=C sort)" ] \
+    || fail "direct same-archive retry rewrote the context"
+assert_no_miner_transaction
+ok "a lost completion receipt is resolved by retrying the same archive without rewriting the context"
+
+# A matching receipt cannot make corrupted context bytes acceptable.
+printf 'corrupt staged input\n' >> "$ctx/demo/ark0.py"
+corrupt_retry_before="$(tree_state "$ctx")"
+refuses stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$payload_hash" < "$payload"
+[[ "$(cat "$scratch/refusal.log")" = *"sha256 differs"* ]] || fail "matching archive bypassed context verification"
+[ "$corrupt_retry_before" = "$(tree_state "$ctx")" ] || fail "corrupt retry rewrote the existing context"
+cp -p "$producer/demo/ark0.py" "$ctx/demo/ark0.py"
+assert_no_miner_transaction
+ok "an idempotent retry still refuses a context whose files differ from provenance"
+
+# A changed archive after that retry must still install a complete replacement.
+replacement_payload="$scratch/replacement-producer.tar"
+tar -C "$second_producer" -cf "$replacement_payload" --mtime=@0 --owner=0 --group=0 --numeric-owner \
+    Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh
+replacement_hash="$(sha256sum < "$replacement_payload")"
+replacement_hash="${replacement_hash%% *}"
+[ "$replacement_hash" != "$payload_hash" ] || fail "replacement archive did not differ"
+stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$replacement_hash" \
+    < "$replacement_payload" > "$scratch/replacement-staging.log"
+if grep -Fq 'miner staging already done' "$scratch/replacement-staging.log"; then fail "different archive was skipped"; fi
+grep -Fxq "producer archive sha256: $replacement_hash" "$ctx/PROVENANCE.txt" || fail "replacement archive hash was not recorded"
+for file in Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh; do
+    same_file "$second_producer/$file" "$ctx/$file" || fail "replacement archive did not install $file"
+done
+verify_published_files "$ctx" "$ctx/PROVENANCE.txt" context/ || fail "replacement archive context hashes"
+assert_no_miner_transaction
+ok "a different archive after an idempotent retry replaces the context and its archive hash"
+
+# The same producer archive must still stage a later passing publication.
+publish_binaries "$root" "$second_stage" "$second_prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
+stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$replacement_hash" \
+    < "$replacement_payload" > "$scratch/new-publication-staging.log"
+if grep -Fq 'miner staging already done' "$scratch/new-publication-staging.log"; then fail "a new publication was skipped"; fi
+check_fixture_identity "$ctx/bin" "$ctx/PROVENANCE.txt" bitcoin-cli bitcoin-util signet-slh-sign
+verify_published_files "$ctx" "$ctx/PROVENANCE.txt" context/ || fail "new publication staging hashes"
+publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
+stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$payload_hash" < "$payload" > /dev/null
+ok "unchanged producer inputs still stage the binaries of a new publication"
+transfer_before="$(tree_state "$ctx")"
 (
     check_streamed() { "$@" > /dev/null; return 17; }
     refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
 )
-[ ! -e "$ctx/PROVENANCE.txt" ] || fail "failed signer check exposed a miner context"
+[ "$transfer_before" = "$(tree_state "$ctx")" ] || fail "failed signer check changed the context"
+assert_no_miner_transaction
 (
     check_streamed() { "$@" > /dev/null; }
-    tar() { printf 'incomplete archive'; return 7; }
+    # A completely valid archive followed by producer failure must never
+    # start the helper, even though tar extraction would have succeeded.
+    tar() { command tar "$@" || return 1; return 7; }
+    in_shell_stdin() { printf 'started\n' > "$scratch/failed-producer-started"; "$@"; }
     refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
 )
-[ ! -e "$ctx/PROVENANCE.txt" ] || fail "failed upload exposed a miner context"
+[ ! -e "$scratch/failed-producer-started" ] || fail "a failed tar producer started the helper"
+[ "$transfer_before" = "$(tree_state "$ctx")" ] || fail "failed producer changed the context"
+assert_no_miner_transaction
+ok "a failed signer or a valid archive from a failing producer preserves the previous context"
+
+wrong_hash="$(printf 'wrong archive\n' | sha256sum)"
+wrong_hash="${wrong_hash%% *}"
+refuses stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$wrong_hash" < "$payload"
+[[ "$(cat "$scratch/refusal.log")" = *"producer archive sha256 mismatch"* ]] || fail "archive hash mismatch was not identified"
+[ "$transfer_before" = "$(tree_state "$ctx")" ] || fail "hash mismatch changed the context"
+head -c 512 "$payload" > "$scratch/short-producer.tar"
+refuses stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$payload_hash" < "$scratch/short-producer.tar"
+[ "$transfer_before" = "$(tree_state "$ctx")" ] || fail "short archive changed the context"
+(
+    check_streamed() { "$@" > /dev/null; }
+    # Model an exec connection that delivers a prefix, then fails. The
+    # receiver still runs and must reject the incomplete archive itself.
+    in_shell_stdin() { head -c 512 | "$@"; return 7; }
+    refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
+)
+[ "$transfer_before" = "$(tree_state "$ctx")" ] || fail "transport failure changed the context"
+assert_no_miner_transaction
+ok "archive hash mismatch, short input and failed transport preserve names, modes and context bytes"
+(
+    check_streamed() { "$@" > /dev/null; }
+    cat() {
+        command cat "$@" || return 1
+        if [ "$#" = 1 ] && [[ "$1" = */producer.tar ]]; then return 7; fi
+    }
+    refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
+)
+[ "$transfer_before" = "$(tree_state "$ctx")" ] || fail "a complete archive from a failed send changed the context"
+assert_no_miner_transaction
+ok "a complete archive from a failed send lacks commit confirmation and cannot replace the context"
+
+# A transport that fails before its connected line must hit the handshake
+# bound. Shorten only that test wait, as with the contended flock fixtures.
+(
+    printf() {
+        if [ "$1" = 'connected\n' ]; then return 7; fi
+        command printf "$@"
+    }
+    read() {
+        if [ "${1:-}" = -r ] && [ "${2:-}" = -t ] && [ "${3:-}" = 60 ]; then
+            builtin read -r -t 0.1 "$4"
+        else
+            builtin read "$@"
+        fi
+    }
+    check_streamed() { "$@" > /dev/null; }
+    refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
+    [[ "$(cat "$scratch/refusal.log")" = *"did not open its FIFOs within 60 seconds"* ]] || fail "FIFO handshake lacked its bound"
+)
+[ "$transfer_before" = "$(tree_state "$ctx")" ] || fail "failed FIFO handshake changed the context"
+assert_no_miner_transaction
+ok "a transport that never opens the exchange fails at the FIFO handshake bound"
 # A payload that replaces an attested binary cannot simply hash itself as valid.
 bad_producer="$scratch/bad-producer"
 mkdir -p "$bad_producer"
 cp -r "$producer/." "$bad_producer/"
 mkdir -p "$bad_producer/bin"
 printf 'replaced signer\n' > "$bad_producer/bin/signet-slh-sign"
-(
-    rc=0
-    tar -C "$bad_producer" -cf - . \
-        | stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published \
-            > "$scratch/replaced-staging.log" 2>&1 || rc=$?
-    [ "$rc" != 0 ] || fail "upload changed an attested binary"
-)
-[ ! -e "$ctx/PROVENANCE.txt" ] || fail "replaced staged binary exposed a marker"
+tar -C "$bad_producer" -cf "$scratch/bad-producer.tar" .
+bad_hash="$(sha256sum < "$scratch/bad-producer.tar")"
+refuses stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "${bad_hash%% *}" \
+    < "$scratch/bad-producer.tar"
+[ "$transfer_before" = "$(tree_state "$ctx")" ] || fail "replaced staged binary changed the context"
+assert_no_miner_transaction
 stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
-ok "one locked helper checks the signer, receives the tar, rechecks inputs and refuses failed exchanges"
+ok "one locked helper checks the signer, verifies the complete archive and rechecks attested inputs before commit"
+
+# A failed directory installation must restore the previous context while
+# the same root lock is still held, including its marker and modes.
+install_before="$(tree_state "$ctx")"
+(
+    mv() {
+        if [ "${1:-}" = -T ] && [ "${2:-}" = -- ] && [ "${3:-}" = "$transaction/context" ] && [ "${4:-}" = "$target" ]; then
+            printf 'attempted\n' > "$scratch/miner-install-attempted"
+            return 7
+        fi
+        command mv "$@"
+    }
+    # Force a replacement so the idempotent path cannot bypass this mv fake.
+    producer="$second_producer"
+    refuses stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+)
+[ -f "$scratch/miner-install-attempted" ] || fail "final directory rename fake was not exercised"
+[ "$install_before" = "$(tree_state "$ctx")" ] || fail "failed context install did not restore the previous context"
+assert_no_miner_transaction
+ok "a failed final directory rename restores the complete previous context under its lock"
+# Signal the collector itself, rather than its whole process group. A separate
+# watchdog makes a hung FIFO or unreaped transfer a test failure within seven
+# seconds; the production cleanup allows five seconds for its owned group.
+for signal_phase in before during after; do
+    (
+        signal_tmp="$scratch/signal-$signal_phase"
+        mkdir -p "$signal_tmp"
+        export TMPDIR="$signal_tmp"
+        mkfifo "$scratch/signal-ready-$signal_phase" "$scratch/signal-release-$signal_phase" "$scratch/signal-done-$signal_phase"
+        exec {signal_ready}<> "$scratch/signal-ready-$signal_phase"
+        exec {signal_release}<> "$scratch/signal-release-$signal_phase"
+        exec {signal_done}<> "$scratch/signal-done-$signal_phase"
+        signal_before="$(tree_state "$ctx")"
+        check_streamed() { "$@" > /dev/null; }
+        if [ "$signal_phase" = before ]; then
+            mkfifo() {
+                command mkfifo "$@" || return 1
+                printf 'ready\n' >&"$signal_ready"
+                IFS= read -r -t 10 reply <&"$signal_release" || return 1
+            }
+        fi
+        if [ "$signal_phase" = during ]; then
+            cat() {
+                if [ "$#" = 1 ] && [[ "$1" = "$signal_tmp/"*/producer.tar ]]; then
+                    command head -c 512 "$1" || return 1
+                    printf 'ready\n' >&"$signal_ready"
+                    IFS= read -r -t 10 reply <&"$signal_release" || return 1
+                else
+                    command cat "$@"
+                fi
+            }
+        fi
+        in_shell_stdin() {
+            printf '%s\n' "$BASHPID" > "$scratch/signal-transport-$signal_phase"
+            "$@" || return $?
+            if [ "$signal_phase" = after ]; then
+                printf 'ready\n' >&"$signal_ready"
+                IFS= read -r -t 10 reply <&"$signal_release" || return 1
+            fi
+        }
+        signal_upload="$scratch/signal-upload-$signal_phase"
+        mkdir -p "$signal_upload"
+        (
+            trap 'rm -rf -- "$signal_upload"' EXIT
+            collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
+        ) > "$scratch/signal-$signal_phase.log" 2>&1 &
+        collector=$!
+        IFS= read -r -t 10 event <&"$signal_ready" || fail "signal fixture did not reach $signal_phase"
+        (
+            if ! IFS= read -r -t 7 reply <&"$signal_done"; then
+                printf 'timeout\n' > "$scratch/signal-timeout-$signal_phase"
+                kill -KILL "$collector" 2>/dev/null || : # Ensure the failed fixture can be reaped.
+            fi
+        ) &
+        watchdog=$!
+        started=$SECONDS
+        kill -TERM "$collector"
+        rc=0
+        wait "$collector" || rc=$?
+        printf 'done\n' >&"$signal_done"
+        wait "$watchdog" || fail "signal watchdog failed"
+        [ ! -e "$scratch/signal-timeout-$signal_phase" ] && [ $((SECONDS - started)) -lt 7 ] \
+            || fail "signal $signal_phase exceeded its cancellation bound"
+        [ "$rc" = 143 ] || fail "signal $signal_phase lost its status: $rc"
+        if [ "$signal_phase" != after ]; then
+            [ "$signal_before" = "$(tree_state "$ctx")" ] || fail "signal $signal_phase changed the context"
+        else
+            verify_published_files "$ctx" "$ctx/PROVENANCE.txt" context/ || fail "signal after transfer left an incomplete context"
+        fi
+        [ -z "$(find "$signal_tmp" -mindepth 1 -print -quit)" ] || fail "signal $signal_phase left local transfer files"
+        if [ -f "$scratch/signal-transport-$signal_phase" ]; then
+            transport_pid="$(command cat "$scratch/signal-transport-$signal_phase")"
+            if kill -0 "$transport_pid" 2>/dev/null; then fail "signal $signal_phase left the transport alive"; fi
+        fi
+        [ ! -e "$signal_upload" ] || fail "signal $signal_phase bypassed the caller upload cleanup"
+        assert_no_miner_transaction
+        exec {signal_ready}>&-
+        exec {signal_release}>&-
+        exec {signal_done}>&-
+    )
+    ok "signal $signal_phase the transfer exits within the bound, reaps transport and leaves no temporary files or lock"
+done
 
 printf 'context sentinel\n' > "$ctx/sentinel"
 printf 'changed published framework\n' >> "$root/out/miner/test/functional/test_framework/__init__.py"
@@ -767,7 +1069,8 @@ same_file "$named/contrib/signet/miner" "$ctx/bitcoin/contrib/signet/miner" || f
 ok "an explicit unchecked tree stages with one loud warning"
 
 # Change a source after its first check but before cp: only a matching staged
-# copy may proceed. A failure leaves no passing miner-context marker.
+# copy may proceed. A failure preserves the previous complete context.
+copied_before="$(tree_state "$ctx")"
 (
     cp() {
         if [ "${2:-}" = "$root/out/miner/contrib/signet/miner" ]; then
@@ -777,7 +1080,7 @@ ok "an explicit unchecked tree stages with one loud warning"
     }
     refuses stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
 )
-[ ! -e "$ctx/PROVENANCE.txt" ] || fail "changed staged copy has a final marker"
+[ "$copied_before" = "$(tree_state "$ctx")" ] || fail "changed staged copy replaced the previous context"
 cp "$src/contrib/signet/miner" "$root/out/miner/contrib/signet/miner"
 ok "miner staging rechecks the copied files"
 
@@ -914,6 +1217,134 @@ done
 seed_node_dockerfile "$default" 1 < "$seed_same"
 publish_binaries "$default" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 ok "seed skips identical files, refuses a differing file without the flag and invalidates before explicit replacement"
+
+# The seed helper used by seed.sh owns both locks, not a host-side flock whose
+# inode might differ from the PVC. Patches always replace without a flag;
+# only Dockerfiles skip identical content or require the flag. Contend both locks.
+(
+    seed_work="$scratch/seed-work"
+    WORK="$seed_work"
+    seed_source="$scratch/seed-source"
+    mkdir -p "$seed_source/patches/master" "$seed_source/imgctx/builder" "$seed_source/imgctx/node"
+    printf 'patch fixture\n' > "$seed_source/patches/master/0001.patch"
+    ( cd "$seed_source/patches/master" && sha256sum -b 0001.patch > SHA256SUMS )
+    printf 'FROM builder-fixture\n' > "$seed_source/imgctx/builder/Dockerfile.builder"
+    cp "$seed_same" "$seed_source/imgctx/node/Dockerfile.node"
+    seed_archive="$scratch/seed.tar"
+    tar -C "$seed_source" -cf "$seed_archive" patches imgctx
+    seed_hash="$(sha256sum < "$seed_archive")"
+    seed_hash="${seed_hash%% *}"
+    seed_workspace_on_volume 0 "$seed_hash" < "$seed_archive"
+    seed_before="$(tree_state "$seed_work")"
+    builder_stat="$(stat -c '%i %a %s %y' "$seed_work/imgctx/builder/Dockerfile.builder")"
+    patch_inode="$(stat -c '%i' "$seed_work/patches/master/0001.patch")"
+    # Keep the old inode alive so deletion cannot recycle it for the new copy.
+    exec {old_patch}< "$seed_work/patches/master/0001.patch"
+    seed_workspace_on_volume 0 "$seed_hash" < "$seed_archive"
+    [ "$seed_before" = "$(tree_state "$seed_work")" ] || fail "identical workspace seed changed content or modes"
+    [ "$builder_stat" = "$(stat -c '%i %a %s %y' "$seed_work/imgctx/builder/Dockerfile.builder")" ] \
+        || fail "identical builder Dockerfile was rewritten"
+    [ "$patch_inode" != "$(stat -c '%i' "$seed_work/patches/master/0001.patch")" ] \
+        || fail "identical patch directory was skipped"
+    exec {old_patch}<&-
+    printf 'changed builder\n' > "$seed_source/imgctx/builder/Dockerfile.builder"
+    tar -C "$seed_source" -cf "$seed_archive" patches imgctx
+    seed_hash="$(sha256sum < "$seed_archive")"; seed_hash="${seed_hash%% *}"
+    refuses seed_workspace 0 "$seed_hash" < "$seed_archive"
+    [[ "$(cat "$scratch/refusal.log")" = *"Dockerfile.builder differs"* ]] || fail "builder replacement omitted its refusal"
+    [ "$seed_before" = "$(tree_state "$seed_work")" ] || fail "refused builder seed changed the root"
+    seed_workspace 1 "$seed_hash" < "$seed_archive"
+    same_file "$seed_source/imgctx/builder/Dockerfile.builder" "$seed_work/imgctx/builder/Dockerfile.builder" || fail "explicit builder replacement failed"
+    printf 'changed patch\n' > "$seed_source/patches/master/0001.patch"
+    ( cd "$seed_source/patches/master" && sha256sum -b 0001.patch > SHA256SUMS )
+    tar -C "$seed_source" -cf "$seed_archive" patches imgctx
+    seed_hash="$(sha256sum < "$seed_archive")"; seed_hash="${seed_hash%% *}"
+    printf 'obsolete patch\n' > "$seed_work/patches/master/obsolete.patch"
+    mkdir -p "$seed_work/patches/m2a"
+    printf 'obsolete series\n' > "$seed_work/patches/m2a/obsolete.patch"
+    builder_before="$(stat -c '%i %a %s %y' "$seed_work/imgctx/builder/Dockerfile.builder")"
+    seed_workspace_on_volume 0 "$seed_hash" < "$seed_archive"
+    same_file "$seed_source/patches/master/0001.patch" "$seed_work/patches/master/0001.patch" || fail "patch replacement without the flag failed"
+    [ ! -e "$seed_work/patches/master/obsolete.patch" ] && [ ! -e "$seed_work/patches/m2a" ] \
+        || fail "patch replacement kept obsolete inputs"
+    [ "$builder_before" = "$(stat -c '%i %a %s %y' "$seed_work/imgctx/builder/Dockerfile.builder")" ] \
+        || fail "patch replacement rewrote the identical builder Dockerfile"
+
+    for held in build root; do
+        mkfifo "$scratch/seed-$held-ready" "$scratch/seed-$held-release" "$scratch/seed-$held-attempt"
+        exec {seed_ready}<> "$scratch/seed-$held-ready"
+        exec {seed_release}<> "$scratch/seed-$held-release"
+        exec {seed_attempt}<> "$scratch/seed-$held-attempt"
+        hold_seed_lock() {
+            printf 'ready\n' >&"$seed_ready"
+            IFS= read -r -t 10 reply <&"$seed_release" || fail "seed lock holder was not released"
+        }
+        (
+            if [ "$held" = build ]; then
+                acquire_build_lock
+                hold_seed_lock
+            else
+                with_publish_lock "$seed_work" -x hold_seed_lock
+            fi
+        ) > "$scratch/seed-$held-holder.log" 2>&1 &
+        holder=$!
+        IFS= read -r -t 10 event <&"$seed_ready" || fail "seed $held holder did not acquire its lock"
+        printf 'changed while %s is locked\n' "$held" > "$seed_source/patches/master/0001.patch"
+        ( cd "$seed_source/patches/master" && sha256sum -b 0001.patch > SHA256SUMS )
+        seed_replace=0
+        if [ "$held" = root ]; then
+            seed_replace=1
+            printf 'changed builder while %s is locked\n' "$held" > "$seed_source/imgctx/builder/Dockerfile.builder"
+            cp "$seed_changed" "$seed_source/imgctx/node/Dockerfile.node"
+        fi
+        tar -C "$seed_source" -cf "$seed_archive" patches imgctx
+        seed_hash="$(sha256sum < "$seed_archive")"; seed_hash="${seed_hash%% *}"
+        held_before="$(tree_state "$seed_work")"
+        (
+            flock() {
+                [ "$1" = -x ] && [ "$2" = -w ] && [ "$3" = 60 ] || fail "seed lock was not exclusive and bounded"
+                command flock "$1" -w 0.1 "$4"
+            }
+            export -f flock
+            refuses seed_workspace_on_volume "$seed_replace" "$seed_hash" < "$seed_archive"
+            [[ "$(cat "$scratch/refusal.log")" = *"within 60 seconds"* ]] || fail "seed $held timeout was not reported"
+            if [ "$held" = build ]; then
+                [[ "$(cat "$scratch/refusal.log")" = *"could not acquire build lock"* ]] || fail "patch seed did not stop at the build lock"
+            fi
+        )
+        [ "$held_before" = "$(tree_state "$seed_work")" ] || fail "seed wrote through a held $held lock"
+        (
+            flock() {
+                if { [ "$held" = build ] && [ "$4" = "${BUILD_LOCK_FD:-}" ]; } \
+                    || { [ "$held" = root ] && [ "$4" = "${lock:-}" ]; }; then
+                    printf 'attempt\n' >&"$seed_attempt"
+                fi
+                command flock "$@"
+            }
+            export held seed_attempt
+            export -f flock
+            seed_workspace_on_volume "$seed_replace" "$seed_hash" < "$seed_archive"
+            printf 'seeded\n' > "$scratch/seed-$held-finished"
+        ) > "$scratch/seed-$held-waiter.log" 2>&1 &
+        waiter=$!
+        IFS= read -r -t 10 event <&"$seed_attempt" || fail "seed did not attempt the held $held lock"
+        [ ! -e "$scratch/seed-$held-finished" ] || fail "seed completed through a held $held lock"
+        [ "$held_before" = "$(tree_state "$seed_work")" ] || fail "waiting seed changed inputs"
+        printf 'continue\n' >&"$seed_release"
+        wait "$holder" || fail "seed $held holder failed"
+        wait "$waiter" || fail "waiting seed failed for $held"
+        [ -f "$scratch/seed-$held-finished" ] || fail "seed did not finish after $held release"
+        for relative in patches/master/0001.patch imgctx/builder/Dockerfile.builder imgctx/node/Dockerfile.node; do
+            same_file "$seed_source/$relative" "$seed_work/$relative" || fail "seed missed $relative after $held release"
+        done
+        exec {seed_ready}>&-
+        exec {seed_release}>&-
+        exec {seed_attempt}>&-
+    done
+    command flock -n -x "$seed_work/.build.lock" true || fail "seed left the build lock held"
+    command flock -n -x "$seed_work/.publish.lock" true || fail "seed left the root lock held"
+)
+ok "seed replaces patches without a flag, guards Dockerfiles, waits for both locks and fails at the bound without writing"
 
 # A default-root publisher takes only its existing exclusive lock. While it
 # is paused, both seed and a compatibility-binary reader wait on that root.

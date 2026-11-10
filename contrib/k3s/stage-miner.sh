@@ -467,8 +467,11 @@ ensure_workspace
 
 log "staging the published files and producer scripts"
 # One helper holds the exclusive root lock while it checks and copies inputs,
-# streams the staged signer to the host check, receives the producer tar, and
-# writes the final hashes. No second helper call can interleave these steps.
+# streams the copied signer to the host check, verifies the complete producer
+# archive against the host's sha256, and commits the checked private context.
+# Provenance records the archive hash. Retrying the same publication and archive
+# reports staging already done and leaves the context untouched.
+# No second helper call can interleave these steps.
 collect_miner_files "$MINER_SOURCE" "$BUILT_BIN" "$MINER_CTX" "$PUBLISH_ROOT" "$MINER_SOURCE_MODE" "$upload"
 
 log "staged"

@@ -71,6 +71,45 @@ acquire_build_lock() {
     }
 }
 
+# Called under the build lock, before logs, staging or compatibility copies.
+# A run directory is a reservation, including when its first build failed.
+prepare_build_run() {
+    local run_id="$1" work="${WORK:-/work}" dir
+    dir="$work/out/runs/$run_id"
+    if [ -e "$dir" ] || [ -L "$dir" ] || [ -e "$work/logs/$run_id" ] || [ -L "$work/logs/$run_id" ]; then
+        echo "RUN_ID=$run_id already has a run directory; choose a new RUN_ID" >&2
+        return 1
+    fi
+    check_publish_paths "$dir" "$work/logs/$run_id" || return 1
+    mkdir -p -- "$work/out/runs" || return 1
+    mkdir -- "$dir" || { echo "could not reserve RUN_ID=$run_id at $dir" >&2; return 1; }
+}
+
+# Receive all bytes before extracting anything or changing a public context.
+receive_archive() {
+    local expected="$1" archive="$2" size="${3:-}" actual confirmation
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid producer archive sha256" >&2; return 1; }
+    if [ -n "$size" ]; then
+        [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -gt 0 ] || { echo "invalid producer archive size" >&2; return 1; }
+        head -c "$size" > "$archive" || return 1
+    else
+        cat > "$archive" || return 1
+    fi
+    actual="$(sha256sum < "$archive")" || return 1
+    [ "${actual%% *}" = "$expected" ] || {
+        echo "producer archive sha256 mismatch; not installing the context" >&2
+        return 1
+    }
+    if [ -n "$size" ]; then
+        # Full bytes alone do not prove that the host's send succeeded.
+        # Only a successful send is followed by this separate confirmation.
+        IFS= read -r confirmation && [ "$confirmation" = "commit $expected" ] || {
+            echo "producer transfer was not confirmed; not installing the context" >&2
+            return 1
+        }
+    fi
+}
+
 # Use a fixed absolute path for ccache, but never reuse configured build files.
 export_build_source() (
     set -o pipefail
@@ -417,13 +456,42 @@ stage_miner_files() {
 }
 
 stage_miner_files_locked() (
-    local src="$1" bin="$2" ctx="$3" root="$4" mode="$5" b file left right
-    validate_publish_root "$root" "$src" "$bin" "$bin/PROVENANCE.txt" "$ctx" || return 1
-    ctx="$(realpath -ms -- "$ctx")" || return 1
+    local src="$1" bin="$2" target="$3" root="$4" mode="$5" expected="$6" archive_size="${7:-}"
+    local ctx="" transaction="" committed=0 installing=0 b file left right
+    cleanup_miner_context() {
+        local status=$? remove_transaction=1
+        trap - EXIT
+        trap '' HUP INT TERM
+        if [ -n "$transaction" ]; then
+            if [ "$committed" = 0 ]; then
+                # The absence of context means its rename finished, even if
+                # a signal arrived before the following shell assignment.
+                if [ "$installing" = 1 ] && [ ! -d "$transaction/context" ]; then
+                    rm -rf -- "$target" || { status=1; remove_transaction=0; }
+                fi
+                if [ -d "$transaction/previous" ]; then
+                    mv -T -- "$transaction/previous" "$target" || { status=1; remove_transaction=0; }
+                fi
+            fi
+            if [ "$remove_transaction" = 1 ]; then
+                rm -rf -- "$transaction" || status=1
+            else
+                echo "could not restore miner context; previous files retained at $transaction/previous" >&2
+            fi
+        fi
+        exit "$status"
+    }
+    trap cleanup_miner_context EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    validate_publish_root "$root" "$src" "$bin" "$bin/PROVENANCE.txt" "$target" || return 1
+    target="$(realpath -ms -- "$target")" || return 1
+    [ ! -e "$target" ] || [ -d "$target" ] || { echo "miner context is not a directory: $target" >&2; return 1; }
     for file in "$src" "$bin"; do
         file="$(realpath -ms -- "$file")" || return 1
         case "$file/" in
-            "$ctx/"*) echo "miner context would replace its own input: $file" >&2; return 1 ;;
+            "$target/"*) echo "miner context would replace its own input: $file" >&2; return 1 ;;
         esac
     done
     [ -f "$bin/PROVENANCE.txt" ] || { echo "no PROVENANCE.txt at $bin; publish again" >&2; return 1; }
@@ -449,7 +517,9 @@ stage_miner_files_locked() (
         [ -x "$bin/$b" ] || { echo "no executable $b at $bin; publish a build with the M4-T and M4-B series" >&2; return 1; }
         verify_file_hash "$bin/PROVENANCE.txt" "$b" "$bin/$b" || return 1
     done
-    rm -rf -- "$ctx" || return 1
+    mkdir -p -- "$root/imgctx" || return 1
+    transaction="$(mktemp -d "$root/imgctx/.miner-stage.XXXXXX")" || return 1
+    ctx="$transaction/context"
     mkdir -p "$ctx/bin" "$ctx/bitcoin/contrib/signet" "$ctx/bitcoin/test/functional" "$ctx/demo" || return 1
     cp "$bin/PROVENANCE.txt" "$ctx/.PROVENANCE.txt.tmp" || return 1
     cp -p "$src/contrib/signet/miner" "$ctx/bitcoin/contrib/signet/miner" || return 1
@@ -465,12 +535,13 @@ stage_miner_files_locked() (
     if [ "$mode" = published ]; then
         verify_published_files "$ctx/bitcoin" "$ctx/.PROVENANCE.txt.tmp" miner/ || return 1
     fi
-    # The host checks exactly these signer bytes before sending its tar stream.
-    # A rejected signer closes stdin; a tar error leaves no final marker.
+    # Check exactly these copied signer bytes before accepting the archive.
+    # The public context stays intact until the complete payload is verified.
     b="$(wc -c < "$ctx/bin/signet-slh-sign")" || return 1
     printf '%s\n' "$b" || return 1
     cat "$ctx/bin/signet-slh-sign" || return 1
-    tar -C "$ctx" -xf - || return 1
+    receive_archive "$expected" "$transaction/producer.tar" "$archive_size" || return 1
+    tar -C "$ctx" -xf "$transaction/producer.tar" || return 1
     for file in Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh; do
         [ -f "$ctx/$file" ] || { echo "missing miner image input: $file" >&2; return 1; }
     done
@@ -481,20 +552,41 @@ stage_miner_files_locked() (
     if [ "$mode" = published ]; then
         verify_published_files "$ctx/bitcoin" "$ctx/.PROVENANCE.txt.tmp" miner/ || return 1
     fi
-    finalize_miner_context "$root" "$ctx" || return 1
-    find "$ctx" -maxdepth 3 -not -path "*/test_framework/*" | sort
-    du -sh "$ctx"
+    finalize_miner_context "$root" "$ctx" "$expected" || return 1
+    # The receipt can be lost after commit. Matching provenance includes the
+    # archive hash and all publication inputs, so a retry needs no replacement.
+    # A new publication still stages even when its producer archive is unchanged.
+    if [ -f "$target/PROVENANCE.txt" ]; then
+        left="$(sha256sum < "$target/PROVENANCE.txt")" || return 1
+        right="$(sha256sum < "$ctx/PROVENANCE.txt")" || return 1
+        if [ "$left" = "$right" ]; then
+            verify_published_files "$target" "$target/PROVENANCE.txt" context/ || return 1
+            printf 'miner staging already done: producer archive sha256 %s\n' "$expected" || return 1
+            return 0
+        fi
+    fi
+    # Finish output while the old context is still recoverable. A broken
+    # output stream must not turn diagnostics after commit into a failed run.
+    find "$ctx" -maxdepth 3 -not -path "*/test_framework/*" | sort || return 1
+    du -sh "$ctx" || return 1
+    installing=1
+    if [ -e "$target" ]; then
+        mv -T -- "$target" "$transaction/previous" || return 1
+    fi
+    mv -T -- "$ctx" "$target" || return 1
+    committed=1
 )
 
 # Called only by the process that holds the exclusive staging lock.
 # Replace node-context records with hashes of every file the miner image takes.
 finalize_miner_context() {
-    local root="$1" ctx="$2" line
+    local root="$1" ctx="$2" archive_sha256="$3" line
     validate_publish_root "$root" "$ctx" "$ctx/.PROVENANCE.txt.tmp" "$ctx/.PROVENANCE.txt.final" || return 1
     while IFS= read -r line; do
         if [[ "$line" =~ ^\ \ [0-9a-f]{64}\ \*context/ ]]; then continue; fi
         printf '%s\n' "$line"
     done < "$ctx/.PROVENANCE.txt.tmp" > "$ctx/.PROVENANCE.txt.final" || return 1
+    printf 'producer archive sha256: %s\n' "$archive_sha256" >> "$ctx/.PROVENANCE.txt.final" || return 1
     write_file_hashes "$ctx" context/ .PROVENANCE.txt.tmp .PROVENANCE.txt.final \
         >> "$ctx/.PROVENANCE.txt.final" || return 1
     rm -f -- "$ctx/.PROVENANCE.txt.tmp" || return 1
@@ -509,85 +601,252 @@ WORK=\$1; shift
 validate_publish_root \"\$@\"" bash "${WORK:-/work}" "$@"
 }
 
-# One helper process owns the exclusive lock for the entire exchange. It sends
-# the copied signer first; only a successful host check releases the producer tar.
-collect_miner_files() (
+# Own the exchange in a separate process group. wait is interruptible even
+# when that group is in a FIFO open, a signer check or a transport read.
+collect_miner_files() {
     local src="$1" bin="$2" ctx="$3" root="$4" mode="$5" producer="$6"
-    local exchange="" transfer="" input="" output="" size status
+    local exchange="" worker="" status=0 launching=0 cancelled=0 attempt previous_signals monitor=0
+    previous_signals="$(trap -p HUP INT TERM)"
+    case "$-" in *m*) monitor=1 ;; esac
     cleanup_miner_transfer() {
-        local status=$?
-        [ -z "$input" ] || exec {input}>&-
-        [ -z "$output" ] || exec {output}<&-
-        if [ -n "$transfer" ]; then
-            wait "$transfer" || status=1
+        local status="$1"
+        trap '' HUP INT TERM
+        if [ -n "$worker" ]; then
+            # The group owns the transport and every local IO child. Allow
+            # handled TERM cleanup, then enforce a five-second cancellation bound.
+            if kill -0 -- "-$worker" 2>/dev/null; then
+                kill -TERM -- "-$worker" 2>/dev/null || : # The group may have just exited.
+            elif kill -0 "$worker" 2>/dev/null; then
+                kill -TERM "$worker" 2>/dev/null || : # It may not have created its group yet.
+            fi
+            for ((attempt = 0; attempt < 50; attempt++)); do
+                kill -0 -- "-$worker" 2>/dev/null || break
+                sleep 0.1
+            done
+            if kill -0 -- "-$worker" 2>/dev/null; then
+                kill -KILL -- "-$worker" 2>/dev/null || : # Exit can race the final kill.
+            fi
+            if kill -0 "$worker" 2>/dev/null; then
+                kill -KILL "$worker" 2>/dev/null || : # Also cover cancellation before group creation.
+            fi
+            wait "$worker" 2>/dev/null || : # Its status was collected above, or cancellation is intended.
         fi
         [ -z "$exchange" ] || rm -rf -- "$exchange" || status=1
+        return "$status"
+    }
+    # Stay in the invoking shell so a signal to stage-miner.sh interrupts wait
+    # immediately. Keep its EXIT trap, which owns the producer upload snapshot.
+    trap 'if [ "$launching" = 1 ]; then cancelled=129; else cleanup_miner_transfer 129 || :; exit 129; fi' HUP
+    trap 'if [ "$launching" = 1 ]; then cancelled=130; else cleanup_miner_transfer 130 || :; exit 130; fi' INT
+    trap 'if [ "$launching" = 1 ]; then cancelled=143; else cleanup_miner_transfer 143 || :; exit 143; fi' TERM
+    exchange="$(mktemp -d)" || status=1
+    if [ "$status" = 0 ]; then
+        launching=1
+        set -m
+        exchange_miner_files "$src" "$bin" "$ctx" "$root" "$mode" "$exchange" "$producer" &
+        worker=$!
+        set +m
+        launching=0
+        if [ "$cancelled" != 0 ]; then
+            cleanup_miner_transfer "$cancelled" || :
+            exit "$cancelled"
+        fi
+        wait "$worker" || status=$?
+    fi
+    cleanup_miner_transfer "$status" || status=$?
+    trap - HUP INT TERM
+    eval "$previous_signals"
+    if [ "$monitor" = 1 ]; then set -m; fi
+    return "$status"
+}
+
+exchange_miner_files() (
+    # Descendants stay in the worker's process group for bounded cancellation.
+    set +m
+    local src="$1" bin="$2" ctx="$3" root="$4" mode="$5" exchange="$6" producer="$7"
+    local transfer="" input="" output="" input_anchor="" output_anchor="" expected archive_size size status=0
+    cleanup_miner_exchange() {
+        local status=$?
+        trap - EXIT
+        trap '' HUP INT TERM
+        [ -z "$input" ] || exec {input}>&-
+        [ -z "$output" ] || exec {output}<&-
+        [ -z "$input_anchor" ] || exec {input_anchor}>&-
+        [ -z "$output_anchor" ] || exec {output_anchor}>&-
+        if [ -n "$transfer" ]; then
+            if kill -0 "$transfer" 2>/dev/null; then
+                kill -KILL "$transfer" 2>/dev/null || : # It may finish between the check and kill.
+            fi
+            wait "$transfer" 2>/dev/null || : # Reap the stopped transport; never open a FIFO here.
+        fi
         exit "$status"
     }
-    trap cleanup_miner_transfer EXIT
+    trap cleanup_miner_exchange EXIT
+    trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    exchange="$(mktemp -d)" || return 1
+    # Archive creation belongs to this cancellable group as well. Do not
+    # start a receiver when tar emitted a valid archive but failed.
+    # Snapshot timestamps and ownership vary between invocations. Keep those
+    # tar headers fixed so retrying unchanged inputs sends the same archive.
+    tar -C "$producer" -cf "$exchange/producer.tar" \
+        --mtime=@0 --owner=0 --group=0 --numeric-owner \
+        Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh || return 1
+    expected="$(sha256sum < "$exchange/producer.tar")" || return 1
+    expected="${expected%% *}"
+    archive_size="$(wc -c < "$exchange/producer.tar")" || return 1
     mkfifo "$exchange/input" "$exchange/output" || return 1
-    in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock provenance_sha256 verify_file_hash verify_published_files write_file_hashes stage_miner_files stage_miner_files_locked finalize_miner_context)
-WORK=\$1; shift
-stage_miner_files \"\$@\"" bash "${WORK:-/work}" "$src" "$bin" "$ctx" "$root" "$mode" \
-        < "$exchange/input" > "$exchange/output" &
-    transfer=$!
+    # O_RDWR anchors do not wait for a peer. Open the host's two ends before
+    # launching transport, then close anchors in both processes so EOF works.
+    exec {input_anchor}<> "$exchange/input"
+    exec {output_anchor}<> "$exchange/output"
     exec {input}> "$exchange/input"
     exec {output}< "$exchange/output"
+    (
+        exec {input}>&-
+        exec {output}<&-
+        exec {input_anchor}>&-
+        exec {output_anchor}>&-
+        printf 'connected\n' || exit 1
+        in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock receive_archive provenance_sha256 verify_file_hash verify_published_files write_file_hashes stage_miner_files stage_miner_files_locked finalize_miner_context)
+WORK=\$1; shift
+stage_miner_files \"\$@\"" bash "${WORK:-/work}" "$src" "$bin" "$ctx" "$root" "$mode" "$expected" "$archive_size"
+    ) < "$exchange/input" > "$exchange/output" &
+    transfer=$!
+    IFS= read -r -t 60 size <&"$output" && [ "$size" = connected ] || {
+        echo "miner transfer did not open its FIFOs within 60 seconds" >&2
+        return 1
+    }
+    exec {input_anchor}>&-
+    input_anchor=""
+    exec {output_anchor}>&-
+    output_anchor=""
     IFS= read -r size <&"$output" || { echo "miner staging did not supply the signer" >&2; return 1; }
     [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -gt 0 ] || { echo "invalid staged signer size" >&2; return 1; }
     check_streamed head -c "$size" <&"$output" || {
         echo "the staged signet-slh-sign is not a release signer; not staging it" >&2
         return 1
     }
-    tar -C "$producer" -cf - Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh >&"$input" || return 1
+    cat "$exchange/producer.tar" >&"$input" || return 1
+    printf 'commit %s\n' "$expected" >&"$input" || return 1
     exec {input}>&-
     input=""
     cat <&"$output" || return 1
-    status=0
     wait "$transfer" || status=$?
     transfer=""
     return "$status"
 )
 
-# An identical seeded Dockerfile is untouched. A deliberate replacement
-# invalidates the publication before changing any attested input.
+# An identical seeded file is untouched. The existing explicit flag governs
+# replacements in both image contexts; only node changes invalidate runtime markers.
+seed_context_file_locked() (
+    local root="$1" replace="$2" relative="$3" dest="$1/$3" incoming="" rc
+    case "$relative" in
+        imgctx/node/Dockerfile.node|imgctx/builder/Dockerfile.builder) ;;
+        *) echo "unknown seeded context file: $relative" >&2; return 1 ;;
+    esac
+    trap '[ -z "$incoming" ] || rm -f -- "$incoming"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    validate_publish_root "$root" "$dest" || return 1
+    mkdir -p -- "${dest%/*}" || return 1
+    incoming="$(mktemp "${dest%/*}/.${dest##*/}.XXXXXX")" || return 1
+    cat > "$incoming" || return 1
+    if [ -f "$dest" ]; then
+        rc=0
+        cmp -s -- "$incoming" "$dest" || rc=$?
+        case "$rc" in
+            0) return 0 ;;
+            1) ;;
+            *) echo "could not compare the seeded ${dest##*/}" >&2; return 1 ;;
+        esac
+        [ "$replace" = 1 ] || {
+            echo "${dest##*/} differs at ${dest%/*}; use seed.sh --replace-node-dockerfile to replace Dockerfiles, then publish again" >&2
+            return 1
+        }
+    fi
+    if [ "$relative" = imgctx/node/Dockerfile.node ]; then
+        rm -f -- "$root/out/bin/PROVENANCE.txt" "$root/out/miner/PROVENANCE.txt" "$root/imgctx/node/PROVENANCE.txt" || return 1
+    fi
+    chmod 0644 "$incoming" || return 1
+    mv -f -- "$incoming" "$dest"
+)
+
 seed_node_dockerfile() {
     with_publish_lock "$1" -x seed_node_dockerfile_locked "$@"
 }
 
-seed_node_dockerfile_locked() (
-    local root="$1" replace="$2" ctx="$1/imgctx/node" incoming="" rc
-    trap '[ -z "$incoming" ] || rm -f -- "$incoming"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    mkdir -p -- "$ctx" || return 1
-    incoming="$(mktemp "$ctx/.Dockerfile.node.XXXXXX")" || return 1
-    cat > "$incoming" || return 1
-    if [ -f "$ctx/Dockerfile.node" ]; then
-        rc=0
-        cmp -s -- "$incoming" "$ctx/Dockerfile.node" || rc=$?
-        case "$rc" in
-            0) return 0 ;;
-            1) ;;
-            *) echo "could not compare the seeded Dockerfile.node" >&2; return 1 ;;
-        esac
-        [ "$replace" = 1 ] || {
-            echo "Dockerfile.node differs at $ctx; use seed.sh --replace-node-dockerfile to replace it, then publish again" >&2
-            return 1
-        }
-    fi
-    rm -f -- "$root/out/bin/PROVENANCE.txt" "$root/out/miner/PROVENANCE.txt" "$ctx/PROVENANCE.txt" || return 1
-    chmod 0644 "$incoming" || return 1
-    mv -f -- "$incoming" "$ctx/Dockerfile.node"
-)
+seed_node_dockerfile_locked() {
+    seed_context_file_locked "$1" "$2" imgctx/node/Dockerfile.node
+}
 
 seed_node_dockerfile_on_volume() {
-    in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock seed_node_dockerfile seed_node_dockerfile_locked)
-WORK=/work
-seed_node_dockerfile /work \"\$@\"" bash "$@"
+    in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock seed_context_file_locked seed_node_dockerfile seed_node_dockerfile_locked)
+WORK=\$1; shift
+seed_node_dockerfile \"\$WORK\" \"\$@\"" bash "${WORK:-/work}" "$@"
+}
+
+# Patch inputs may contain regular files and directories, never links.
+check_seed_inputs() (
+    local dir="$1" file
+    shopt -s globstar dotglob nullglob
+    for file in "$dir"/**; do
+        [ "$file" != "$dir" ] && [ "$file" != "$dir/" ] || continue
+        [ ! -L "$file" ] || { echo "symbolic link in seeded inputs: $file" >&2; return 1; }
+        [ -d "$file" ] || [ -f "$file" ] || {
+            echo "not a regular seeded input: $file" >&2
+            return 1
+        }
+    done
+)
+# The caller holds WORK's build lock and the root's exclusive publish lock.
+# Patch directories are build inputs: always replace them, with no flag or
+# same-content skip, including removal of a series absent from this checkout.
+seed_workspace_locked() {
+    local root="$1" replace="$2" incoming="$3" set_name dest wanted
+    for set_name in master m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b m5w m5k; do
+        dest="$root/patches/$set_name"
+        wanted="$incoming/patches/$set_name"
+        check_publish_paths "$dest" "$wanted" || return 1
+        if [ -d "$dest" ]; then check_seed_inputs "$dest" || return 1; fi
+        if [ -d "$wanted" ]; then check_seed_inputs "$wanted" || return 1; fi
+        rm -rf -- "$dest" || return 1
+        if [ -d "$wanted" ]; then
+            mkdir -p -- "$root/patches" || return 1
+            cp -a -- "$wanted" "$dest" || return 1
+        fi
+    done
+    seed_context_file_locked "$root" "$replace" imgctx/builder/Dockerfile.builder \
+        < "$incoming/imgctx/builder/Dockerfile.builder" || return 1
+    seed_node_dockerfile_locked "$root" "$replace" \
+        < "$incoming/imgctx/node/Dockerfile.node" || return 1
+    mkdir -p -- "$root/imgctx/node/bin" "$root/img" || return 1
+    for set_name in master m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b m5w m5k; do
+        if [ -d "$root/patches/$set_name" ]; then
+            ( cd "$root/patches/$set_name" && sha256sum -c --quiet SHA256SUMS* ) || return 1
+            printf 'seeded patch set: %s, checksums verified\n' "$set_name"
+        fi
+    done
+}
+
+seed_workspace() (
+    local replace="$1" expected="$2" incoming=""
+    trap '[ -z "$incoming" ] || rm -rf -- "$incoming"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    incoming="$(mktemp -d)" || return 1
+    receive_archive "$expected" "$incoming/seed.tar" || return 1
+    tar -C "$incoming" -xf "$incoming/seed.tar" || return 1
+    acquire_build_lock || return 1
+    with_publish_lock "${WORK:-/work}" -x seed_workspace_locked "${WORK:-/work}" "$replace" "$incoming"
+)
+
+seed_workspace_on_volume() {
+    in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root acquire_build_lock with_publish_lock receive_archive check_seed_inputs seed_context_file_locked seed_node_dockerfile_locked seed_workspace_locked seed_workspace)
+WORK=\$1; shift
+seed_workspace \"\$@\"" bash "${WORK:-/work}" "$@"
 }
 
 copy_image_context() {
