@@ -106,6 +106,7 @@ LANDING_ALLOWLIST = os.environ.get("ARK0_LANDING_ALLOWLIST") or os.path.join(PRO
 PRODUCER_LOCK = os.environ.get("ARK0_PRODUCER_LOCK") or os.path.join(PRODUCER_STATE, "producer.lock")
 MANUAL_LAPSE = os.environ.get("ARK0_MANUAL_LAPSE_FILE") or os.path.join(PRODUCER_STATE, "manual-lapse")
 MAX_BLOCK_WEIGHT = 4_000_000
+LANDING_REJECTIONS = ("bad-signet-pqblk", "bad-signet-slhblk", "bad-signet-keyland", "duplicate-invalid")
 # The Ark-0 signet, which requires the ML-DSA-44 block signature from height
 # 20000 on, by the key with this SHA256 (ARK0_PQ_BLOCK_HEIGHT and
 # ARK0_PQ_BLOCK_PUBKEY in the Core series).
@@ -478,8 +479,69 @@ def write_state(path, content):
 def remember_attempt(block, tmpl, info, step):
     attempt = {"block_hash": block.hash_hex, "parent_hash": tmpl["previousblockhash"],
                "height": tmpl["height"], "record_sha256": info["pending"]["record_sha256"].lower(),
-               "step": step}
+               "step": step, "block_hex": block.serialize().hex()}
     write_state(os.path.join(BLOCK_ATTEMPTS, block.hash_hex + ".json"), json.dumps(attempt) + "\n")
+    return attempt
+
+
+def attempt_matches(attempt, block_hash, info, step):
+    expected = {"block_hash": block_hash, "parent_hash": info["tip_hash"],
+                "height": info["pending"]["effective_height"] - (step == "intent"),
+                "record_sha256": info["pending"]["record_sha256"].lower(), "step": step}
+    return (info["next_block"]["step"] == step and expected["height"] == info["next_block"]["height"]
+            and all(attempt.get(key) == value for key, value in expected.items()))
+
+
+def record_attempt_result(attempt, result):
+    attempt["result"] = result
+    write_state(os.path.join(BLOCK_ATTEMPTS, attempt["block_hash"] + ".json"), json.dumps(attempt) + "\n")
+    if attempt["step"] == "land" and result in LANDING_REJECTIONS:
+        remember_refused_landing(attempt["record_sha256"])
+        alert(f"node refused landing: {result}; next process will let it lapse")
+
+
+def submit_attempt(attempt):
+    result = cli_stdin("submitblock", attempt["block_hex"], wallet=False)
+    record_attempt_result(attempt, result)
+    accepted = result in ("", "duplicate")
+    return attempt["block_hex"], (attempt["block_hash"] if accepted else None), (None if accepted else result)
+
+
+def recover_attempts(info):
+    """Resolve this tip's unfinished boundary attempt before making another block."""
+    from test_framework.messages import CBlock, from_hex
+    step = info["next_block"]["step"]
+    if step not in ("intent", "land") or not os.path.isdir(BLOCK_ATTEMPTS):
+        return None
+    if lapse_requested(info["pending"]["record_sha256"].lower()):
+        return None
+    for name in sorted(os.listdir(BLOCK_ATTEMPTS)):
+        if not name.endswith(".json") or name.startswith("."):
+            continue
+        with open(os.path.join(BLOCK_ATTEMPTS, name), encoding="utf-8") as f:
+            attempt = json.load(f)
+        if not attempt_matches(attempt, name[:-5], info, step):
+            continue
+        if "result" in attempt:
+            if step == "land" and attempt["result"] in LANDING_REJECTIONS:
+                remember_refused_landing(attempt["record_sha256"])
+                return None
+            continue
+        if "block_hex" not in attempt:
+            # Older attempts can still be recovered from an attributed invalid tip.
+            if step == "land" and invalid_landing(info):
+                return None
+            raise RuntimeError("unfinished block attempt has no stored block; cannot replay it")
+        block = from_hex(CBlock(), attempt["block_hex"])
+        require(block.serialize().hex() == attempt["block_hex"] and block.hash_hex == attempt["block_hash"]
+                and f"{block.hashPrevBlock:064x}" == attempt["parent_hash"]
+                and block.nVersion & (1 << info["land_bit" if step == "land" else "intent_bit"]),
+                "stored block does not match its boundary attempt")
+        outcome = submit_attempt(attempt)
+        if step == "land" and outcome[2] in LANDING_REJECTIONS:
+            return None
+        return outcome
+    return None
 
 
 def remember_refused_landing(record_hash):
@@ -508,10 +570,11 @@ def invalid_landing(info):
             except FileNotFoundError:
                 alert(f"unattributed invalid landing {tip['hash']} at E; ignoring it")
                 continue
-            if attempt == {"block_hash": tip["hash"], "parent_hash": info["tip_hash"],
-                           "height": pending["effective_height"],
-                           "record_sha256": pending["record_sha256"].lower(), "step": "land"}:
-                remember_refused_landing(pending["record_sha256"].lower())
+            if attempt_matches(attempt, tip["hash"], info, "land"):
+                if "result" not in attempt:
+                    record_attempt_result(attempt, "duplicate-invalid")
+                else:
+                    remember_refused_landing(pending["record_sha256"].lower())
                 alert("node has this producer's invalid landing at E; letting this change lapse")
                 return True
             alert(f"invalid landing {tip['hash']} does not match this change's attempt; ignoring it")
@@ -675,6 +738,9 @@ def mine_key_block(tmpl, info, extra_raw_txs):
             "RPC block keys need ARK0_PQ_BLOCK_FROM, ARK0_SLH_BLOCK_FROM and no PQ challenge seed")
     require(int(PQ_BLOCK_FROM) <= info["height"] and int(SLH_BLOCK_FROM) <= info["height"],
             "block signatures must start no later than the block key rules")
+    recovered = recover_attempts(info)
+    if recovered is not None:
+        return recovered
     current = rpc_key_set(next_block)
     if tmpl["height"] < info["height"]:
         # Bootstrap expectations only cross-check the RPC before activation.
@@ -743,11 +809,10 @@ def mine_key_block(tmpl, info, extra_raw_txs):
         block = miner.finish_block(block, None, GRIND)
         blockhex = block.serialize().hex()
         if intent or land:
-            remember_attempt(block, tmpl, info, "land" if land else "intent")
-        result = cli_stdin("submitblock", blockhex, wallet=False)
-        if land and result in ("bad-signet-pqblk", "bad-signet-slhblk", "bad-signet-keyland"):
-            remember_refused_landing(pending["record_sha256"].lower())
-            alert(f"node refused landing: {result}; next process will let it lapse")
+            submitted = remember_attempt(block, tmpl, info, "land" if land else "intent")
+            blockhex, _, result = submit_attempt(submitted)
+        else:
+            result = cli_stdin("submitblock", blockhex, wallet=False)
         if not result:
             for path, raw in queued:
                 archive_key_change(path, raw, block_hash=block.hash_hex, height=tmpl["height"])
