@@ -159,12 +159,14 @@ data:
     WATCH = ("nodea-0", "nodeb-0", "ark0-miner")
     base = "/var/run/secrets/kubernetes.io/serviceaccount"
     try:
-        token = open(base + "/token").read().strip()
+        with open(base + "/token") as handle:
+            token = handle.read().strip()
         ctx = ssl.create_default_context(cafile=base + "/ca.crt")
         req = urllib.request.Request(
             "https://kubernetes.default.svc/api/v1/namespaces/ark0/pods",
             headers={"Authorization": "Bearer " + token})
-        pods = json.load(urllib.request.urlopen(req, context=ctx, timeout=10))["items"]
+        with urllib.request.urlopen(req, context=ctx, timeout=10) as response:
+            pods = json.load(response)["items"]
     except Exception:
         print(" | ".join("ERR" for _ in WATCH))
         print(" | ".join("ready:ERR restarts:ERR" for _ in WATCH))
