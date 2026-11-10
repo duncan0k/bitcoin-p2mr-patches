@@ -2,8 +2,8 @@
 #
 # In-pod driver for the P2MR build Job. Clones Bitcoin Core v31.1 onto the work
 # PVC, applies the patch series, builds it, and runs the unit and functional
-# tests. Everything it writes stays under $WORK, so a run can be inspected, and
-# the build tree reused, long after the Job is gone.
+# tests. Everything it writes stays under $WORK, so a run can be inspected
+# long after the Job is gone. A locked, fixed-path export supplies build inputs.
 #
 # It is mounted into the Job from the ConfigMap p2mr-build-scripts and is never
 # executed on a host. Every knob is an environment variable set by build.yaml.
@@ -37,7 +37,7 @@
 #                          right after m5w
 #   FRESH_CLONE            1 = delete and re-clone the source tree first
 #   APPLY_PATCHES          1 = reset to the tag and git am the series
-#                          0 = build whatever is already in the tree
+#                          0 = build the recorded commit already in the tree
 #   BUILD_JOBS             parallelism of cmake --build
 #   USE_CCACHE             1 = add the ccache compiler launchers
 #   EXTRA_CMAKE_ARGS       appended to the configure step (e.g. fuzz binary)
@@ -81,29 +81,30 @@ FUNCTIONAL_EXTRA_ARGS="${FUNCTIONAL_EXTRA_ARGS:-}"
 M4S_BITCOIND="${M4S_BITCOIND:-}"
 M4TB_BITCOIND="${M4TB_BITCOIND:-}"
 
-# A late node that cannot start would only fail its test, after the whole build.
-if [ -n "$M4S_BITCOIND" ]; then
-    [ "${M4S_BITCOIND#/}" != "$M4S_BITCOIND" ] && [ -f "$M4S_BITCOIND" ] && [ -x "$M4S_BITCOIND" ] \
-        || { echo "M4S_BITCOIND=$M4S_BITCOIND is not the absolute path of an executable file" >&2; exit 1; }
-    # On its own, so that set -e stops the run when the file cannot be read.
-    M4S_SHA256="$(sha256sum < "$M4S_BITCOIND" | cut -d' ' -f1)"
-fi
-if [ -n "$M4TB_BITCOIND" ]; then
-    [ "${M4TB_BITCOIND#/}" != "$M4TB_BITCOIND" ] && [ -f "$M4TB_BITCOIND" ] && [ -x "$M4TB_BITCOIND" ] \
-        || { echo "M4TB_BITCOIND=$M4TB_BITCOIND is not the absolute path of an executable file" >&2; exit 1; }
-    M4TB_SHA256="$(sha256sum < "$M4TB_BITCOIND" | cut -d' ' -f1)"
-fi
+acquire_build_lock || exit 1
 
 SRC="$WORK/src"
+BUILD_SRC="$(realpath -ms -- "$WORK/build-src")"
 LOGDIR="$WORK/logs/$RUN_ID"
 SUMMARY="$LOGDIR/summary.txt"
-# Where this run's binaries live until they have earned publication. The two
-# shared directories below are written only at the very end, and only if every
-# check that was asked for passed.
+# Where this run's binaries live until they have earned publication.
 STAGE="$WORK/out/runs/$RUN_ID/bin"
 PUBLISHED="$PUBLISH_ROOT/out/bin"
 IMGCTX="$PUBLISH_ROOT/imgctx/node"
 mkdir -p "$LOGDIR" "$STAGE" "$WORK/test-cache"
+
+# Tests and their hash record use private copies, never mutable release paths.
+if [ -n "$M4S_BITCOIND" ]; then
+    snapshot_compat_binary "$M4S_BITCOIND" "$WORK/out/runs/$RUN_ID/compat/m4s-bitcoind" || exit 1
+    M4S_BITCOIND="$WORK/out/runs/$RUN_ID/compat/m4s-bitcoind"
+    M4S_SHA256="$(sha256sum < "$M4S_BITCOIND" | cut -d' ' -f1)"
+fi
+if [ -n "$M4TB_BITCOIND" ]; then
+    snapshot_compat_binary "$M4TB_BITCOIND" "$WORK/out/runs/$RUN_ID/compat/m4tb-bitcoind" || exit 1
+    M4TB_BITCOIND="$WORK/out/runs/$RUN_ID/compat/m4tb-bitcoind"
+    M4TB_SHA256="$(sha256sum < "$M4TB_BITCOIND" | cut -d' ' -f1)"
+fi
+export M4S_BITCOIND M4TB_BITCOIND
 
 # Phase bookkeeping: every phase appends one line to the summary, so the last
 # few lines of one file answer "what ran, how long, and did it pass".
@@ -297,20 +298,9 @@ patch_ids_of_sets() {
     [ "$found" = "1" ]
 }
 
-# patch-id compares committed history, and cmake compiles the working tree.
-# Those are the same thing only while the working tree is clean. An uncommitted
-# edit to a tracked file, or a new untracked .cpp, changes what gets compiled
-# and changes nothing patch-id looks at, so a modified tree would pass
-# verification and receive the tag of the series it no longer is.
-#
-# With APPLY_PATCHES=1 the tree is reset to the tag and the series replayed, so
-# it is clean by construction. With APPLY_PATCHES=0 it is whatever the previous
-# run left behind plus anything done to it since, which is exactly the case
-# this check exists for.
-#
-# Untracked files are only disqualifying where they would become build inputs.
-# build/, the ccache directory and the functional tests' output are untracked
-# by design and say nothing about what the compiler saw.
+# Keep the existing cleanliness requirement for series classification. The
+# compiler uses a commit export, so later edits to this checkout are not inputs.
+# Untracked build outputs outside the input paths remain harmless.
 BUILD_INPUT_PATHS="src test cmake CMakeLists.txt depends"
 DIRTY_REASON=""
 CLEAN_QUERY_FAILED=0
@@ -401,8 +391,8 @@ else
     # Do not fall through to the patch-id comparison. It would succeed, and
     # succeeding is the bug.
     SERIES_NOTE="working tree is not clean: $DIRTY_REASON"
-    echo "the working tree has uncommitted changes, so what gets compiled is not" >&2
-    echo "what the commits describe; the series cannot be verified from history" >&2
+    echo "the working tree has uncommitted changes outside the committed export;" >&2
+    echo "the series cannot be verified from this checkout" >&2
     echo "re-run with FRESH_CLONE=1, or commit the changes and regenerate the patches" >&2
 fi
 
@@ -421,11 +411,16 @@ else
     record series UNVERIFIED "$SERIES_NOTE"
 fi
 
+say "exporting the recorded commit to $BUILD_SRC"
+export_build_source "$SRC" "$BUILD_HEAD" "$BUILD_SRC"
+cd "$BUILD_SRC"
+
 # --- configure and build -----------------------------------------------------
 # These flags are the ones apply.sh uses. USE_CCACHE only adds the two compiler
 # launchers; EXTRA_CMAKE_ARGS is empty unless a caller asks for more.
 CMAKE_ARGS=(
-    -B build
+    -S "$BUILD_SRC"
+    -B "$BUILD_SRC/build"
     -DCMAKE_BUILD_TYPE=Release
     -DBUILD_TESTS=ON
     -DENABLE_WALLET=ON
@@ -451,7 +446,7 @@ record configure ok "$(hms "$(secs_since "$t0")")"
 
 say "cmake build -j$BUILD_JOBS"
 t0=$(date +%s)
-cmake --build build -j"$BUILD_JOBS" 2>&1 | tee "$LOGDIR/build.log"
+cmake --build "$BUILD_SRC/build" -j"$BUILD_JOBS" 2>&1 | tee "$LOGDIR/build.log"
 record build ok "$(hms "$(secs_since "$t0")")"
 if [ "$USE_CCACHE" = "1" ]; then
     ccache --show-stats 2>&1 | tee "$LOGDIR/ccache.log" | head -20
@@ -463,8 +458,8 @@ say "staging binaries for this run only ($STAGE)"
 # It is published with the others for the producer image (stage-miner.sh) and
 # kept out of the node image's context below: no node runs it.
 for b in bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet signet-slh-sign; do
-    if [ -x "build/bin/$b" ]; then
-        install -m 0755 "build/bin/$b" "$STAGE/$b"
+    if [ -x "$BUILD_SRC/build/bin/$b" ]; then
+        install -m 0755 "$BUILD_SRC/build/bin/$b" "$STAGE/$b"
     fi
 done
 "$STAGE/bitcoind" -version | head -2 | tee "$LOGDIR/bitcoind-version.txt"
@@ -472,11 +467,11 @@ du -sh "$STAGE"
 
 # --- unit tests --------------------------------------------------------------
 if [ "$RUN_UNIT_TESTS" = "1" ]; then
-    say "unit tests: build/bin/test_bitcoin $UNIT_TEST_ARGS"
+    say "unit tests: $BUILD_SRC/build/bin/test_bitcoin $UNIT_TEST_ARGS"
     t0=$(date +%s)
     unit_rc=0
     # shellcheck disable=SC2086  # UNIT_TEST_ARGS is a flag list
-    ./build/bin/test_bitcoin $UNIT_TEST_ARGS > "$LOGDIR/test_bitcoin.log" 2>&1 || unit_rc=$?
+    "$BUILD_SRC/build/bin/test_bitcoin" $UNIT_TEST_ARGS > "$LOGDIR/test_bitcoin.log" 2>&1 || unit_rc=$?
     tail -20 "$LOGDIR/test_bitcoin.log"
     # Boost prints its own module summary at the top of a detailed report, and
     # that is the authoritative count. Callers who override UNIT_TEST_ARGS may
@@ -511,7 +506,7 @@ run_functional() {
     t0=$(date +%s)
     rc=0
     # shellcheck disable=SC2086  # FUNCTIONAL_EXTRA_ARGS is a flag list
-    ./build/test/functional/test_runner.py \
+    "$BUILD_SRC/build/test/functional/test_runner.py" \
         --jobs="$FUNCTIONAL_JOBS" \
         --cachedir="$WORK/test-cache" \
         --tmpdir="$tmpdir" \
@@ -612,7 +607,7 @@ if [ "$fn_rc" = "0" ]; then
     record TOTAL ok "$(hms "$(secs_since "$RUN_START")")"
     say "publishing $STAGE to $PUBLISHED and $IMGCTX/bin"
     prov="$(write_provenance)"
-    publish_binaries "$PUBLISH_ROOT" "$STAGE" "$prov" "$WORK/imgctx/node/Dockerfile.node" "$SRC"
+    publish_binaries "$PUBLISH_ROOT" "$STAGE" "$prov" "$WORK/imgctx/node/Dockerfile.node" "$SRC" "$BUILD_SRC"
     record published ok "$PUBLISHED, $IMGCTX/bin"
 else
     record TOTAL FAILED "$(hms "$(secs_since "$RUN_START")")"

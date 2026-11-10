@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Publication checks using bash, coreutils, git and flock (util-linux). No cluster, build,
+# Publication checks using bash, coreutils, git, tar and flock (util-linux). No cluster, build,
 # container runtime or Python is used. Run with: bash contrib/k3s/test-publish.sh
 set -euo pipefail
 WORK="${WORK:-/work}"
@@ -28,6 +28,7 @@ refuses() {
 }
 # Replace transport only: the commands sent to the helper pod run unchanged.
 in_shell() { "$@"; }
+in_shell_stdin() { "$@"; }
 command -v flock > /dev/null || fail "flock from util-linux is required"
 
 WORK=/work
@@ -135,15 +136,23 @@ printf 'head                : recorded-head  \n' > "$quoted_context/PROVENANCE.t
 [ "$(provenance_field "$quoted_context" head)" = recorded-head ] || fail "provenance path was interpreted as shell text"
 ok "image provenance reads preserve quoted paths as arguments"
 
-# Evaluate only the real entry defaults, stopping before a run id is chosen.
-# Neither driver is executed; these are the assignments each one will use.
-# Only build.sh takes WORK. The launcher always uses the /work mount.
+# Host scripts all call the same guard, before choosing their root.
+for script in run-build.sh build-image.sh stage-miner.sh; do
+    grep -Fxq 'require_host_work || die "invalid WORK"' "$HERE/$script" || fail "no WORK guard in $script"
+done
+for work in /work/trial /work/ /tmp/work relative ""; do
+    (
+        WORK="$work"
+        refuses require_host_work
+        [[ "$(cat "$scratch/refusal.log")" = *"use PUBLISH_ROOT to choose a publish root"* ]] \
+            || fail "WORK refusal did not name PUBLISH_ROOT"
+    )
+done
 for script in build.sh run-build.sh; do
     entry=""
     in_entry=0
     start='WORK="${WORK:-/work}"'
-    expected=/work/trial
-    if [ "$script" = run-build.sh ]; then start='WORK=/work'; expected=/work; fi
+    if [ "$script" = run-build.sh ]; then start='require_host_work || die "invalid WORK"'; fi
     while IFS= read -r line; do
         [[ "$line" != "$start" ]] || in_entry=1
         [ "$in_entry" = 1 ] || continue
@@ -152,8 +161,9 @@ for script in build.sh run-build.sh; do
     done < "$HERE/$script"
     [ -n "$entry" ] || fail "no root defaults in $script"
     (
-        WORK=/work/trial
-        unset PUBLISH_ROOT
+        unset WORK PUBLISH_ROOT
+        expected=/work
+        if [ "$script" = build.sh ]; then WORK=/work/trial; expected="$WORK"; fi
         die() { fail "$*"; }
         eval "$entry" > "$scratch/entry.log"
         [ "$PUBLISH_ROOT" = "$expected" ] || fail "$script used the wrong default root"
@@ -161,8 +171,11 @@ for script in build.sh run-build.sh; do
         [ "$first_line" = "publish root: $expected" ] || fail "$script did not print its root first"
     )
 done
-ok "build defaults follow WORK; the launcher ignores inherited WORK; both print the root first"
-
+(
+    WORK=/work
+    require_host_work
+)
+ok "host scripts refuse differing WORK values; direct builds keep their WORK default"
 export WORK="$scratch/work"
 default="$WORK"
 root="$WORK/pub/m5pre"
@@ -171,7 +184,8 @@ prov="$scratch/provenance.txt"
 src="$WORK/src"
 ctx="$root/imgctx/miner"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-mkdir -p "$src/contrib/signet" "$src/test/functional/test_framework/sub" "$stage"
+mkdir -p "$src/contrib/signet" "$src/test/functional/test_framework/sub" "$src/src" "$stage"
+printf 'committed compile input\n' > "$src/src/input.cpp"
 printf 'miner fixture\n' > "$src/contrib/signet/miner"
 printf 'framework fixture\n' > "$src/test/functional/test_framework/__init__.py"
 printf 'nested fixture\n' > "$src/test/functional/test_framework/sub/support.py"
@@ -181,6 +195,8 @@ git -C "$src" add .
 git -C "$src" -c user.name='Build test' -c user.email='build-test@example.invalid' commit -qm first
 git -C "$src" checkout -qb p2mr+trial
 head="$(git -C "$src" rev-parse HEAD)"
+build_src="$WORK/build-src"
+export_build_source "$src" "$head" "$build_src"
 mkdir -p "$src/test/functional/test_framework/__pycache__"
 printf 'ignored bytecode\n' > "$src/test/functional/test_framework/__pycache__/fixture.pyc"
 for b in bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet signet-slh-sign; do
@@ -199,6 +215,18 @@ printf 'old staged provenance\n' > "$stage/PROVENANCE.txt"
     done
 } > "$prov"
 
+producer="$scratch/producer"
+mkdir -p "$producer/demo"
+for file in Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh; do
+    printf 'fixture %s\n' "$file" > "$producer/$file"
+done
+# Direct helper tests send the same payload as the host transport. The signer
+# bytes on stdout are fixture text; stage-miner.sh --self-test covers real signer checks.
+stage_fixture() {
+    tar -C "$producer" -cf - Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh \
+        | stage_miner_files "$@" > /dev/null
+}
+
 seed_target() {
     local target="$1"
     mkdir -p "$target/out/bin" "$target/out/miner" "$target/imgctx/node/bin" "$target/imgctx/miner"
@@ -214,7 +242,7 @@ seed_target() {
 }
 default_hashes() {
     sha256sum "$default/out/bin/"* "$default/imgctx/node/bin/"* \
-        "$default/imgctx/node/PROVENANCE.txt" "$default/out/miner/"* "$default/imgctx/miner/"*
+        "$default/imgctx/node/PROVENANCE.txt" "$default/imgctx/node/Dockerfile.node" "$default/out/miner/"* "$default/imgctx/miner/"*
 }
 seed_target "$default"
 seed_target "$root"
@@ -242,7 +270,7 @@ before="$(default_hashes)"
         same_file "$default/imgctx/node/Dockerfile.node" "$root/imgctx/node/Dockerfile.node" || fail "Dockerfile differs"
         command mv "$@"
     }
-    publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+    publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 )
 for file in "$stage/PROVENANCE.txt" "$root/out/miner/PROVENANCE.txt" "$root/imgctx/node/PROVENANCE.txt"; do
     same_file "$root/out/bin/PROVENANCE.txt" "$file" || fail "published provenance differs"
@@ -266,8 +294,8 @@ rc=0
         command cp "$@" || return 1
         kill -TERM "$BASHPID"
     }
-    publish_binaries "$root" "$3" "$4" "$5" "$6"
-' bash "$HERE/build-support.sh" "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" \
+    publish_binaries "$root" "$3" "$4" "$5" "$6" "$7"
+' bash "$HERE/build-support.sh" "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src" \
     > "$scratch/interruption.log" 2>&1 || rc=$?
 [ "$rc" = 143 ] || fail "publication was not interrupted (exit $rc)"
 [ ! -e "$root/out/bin/PROVENANCE.txt" ] && [ ! -e "$root/imgctx/node/PROVENANCE.txt" ] \
@@ -278,7 +306,7 @@ ok "interruption invalidates all publication markers"
 seed_target "$root"
 (
     cp() { return 7; }
-    refuses publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+    refuses publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 )
 [ ! -e "$root/imgctx/node/PROVENANCE.txt" ] || fail "failed copy left context provenance"
 seed_target "$root"
@@ -292,19 +320,19 @@ seed_target "$root"
         fi
         command install "$@"
     }
-    refuses publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+    refuses publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 )
 [ ! -e "$root/imgctx/node/PROVENANCE.txt" ] || fail "partial marker was accepted"
 ok "failed copies and partial markers cannot expose a passing context"
 
 printf 'dirty miner\n' >> "$src/contrib/signet/miner"
-refuses publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+refuses publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 [[ "$(cat "$scratch/refusal.log")" = *"have changes against HEAD"* ]] || fail "wrong dirty source reason"
 git -C "$src" checkout -- contrib/signet/miner
 printf 'untracked framework\n' > "$src/test/functional/test_framework/extra.py"
-refuses publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+refuses publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 rm "$src/test/functional/test_framework/extra.py"
-publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 ok "dirty and untracked miner inputs refuse publication"
 
 # Use the driver's actual recording assignment and provenance writer. No
@@ -323,6 +351,61 @@ done < "$HERE/build.sh"
 SRC="$src"
 eval "$record_head"
 [ "$BUILD_HEAD" = "$head" ] || fail "driver did not record the ready tree"
+# A compiler input changed after the record must not enter the export, and
+# old configure results and unrelated files must not survive the next export.
+mkdir -p "$build_src/build"
+printf 'stale configure\n' > "$build_src/build/CMakeCache.txt"
+printf 'untracked export file\n' > "$build_src/leftover"
+printf 'uncommitted compile input\n' > "$src/src/input.cpp"
+export_build_source "$src" "$BUILD_HEAD" "$build_src"
+[ "$(cat "$build_src/src/input.cpp")" = "committed compile input" ] || fail "export used a changed working file"
+[ "$(cat "$src/src/input.cpp")" = "uncommitted compile input" ] || fail "export rewrote the shared checkout"
+[ ! -e "$build_src/build" ] && [ ! -e "$build_src/leftover" ] && [ ! -e "$build_src/.git" ] \
+    || fail "export retained previous build state"
+git -C "$src" checkout -- src/input.cpp
+ok "a recorded commit export ignores later tracked edits and starts without configure state"
+
+# The build lock lives in the build shell, before any checkout, export or cache
+# access, and remains held until that shell exits.
+mkfifo "$scratch/build-ready" "$scratch/build-release" "$scratch/build-attempt"
+exec {build_ready}<> "$scratch/build-ready"
+exec {build_release}<> "$scratch/build-release"
+exec {build_attempt}<> "$scratch/build-attempt"
+(
+    acquire_build_lock
+    printf 'ready\n' >&"$build_ready"
+    IFS= read -r -t 10 reply <&"$build_release" || fail "build lock owner was not released"
+) > "$scratch/first-build.log" 2>&1 &
+build_a=$!
+IFS= read -r -t 10 event <&"$build_ready" || fail "first build did not hold WORK"
+(
+    flock() {
+        [ "$1" = -x ] && [ "$2" = -w ] && [ "$3" = 60 ] || fail "build lock is not exclusive and bounded"
+        command flock "$1" -w 0.1 "$4"
+    }
+    refuses acquire_build_lock
+    [[ "$(cat "$scratch/refusal.log")" = *"could not acquire build lock within 60 seconds for WORK=$WORK"* ]] \
+        || fail "build lock timeout was not clear"
+)
+(
+    flock() {
+        printf 'attempt\n' >&"$build_attempt"
+        command flock "$@"
+    }
+    acquire_build_lock
+    printf 'acquired\n' > "$scratch/second-build-acquired"
+) > "$scratch/second-build.log" 2>&1 &
+build_b=$!
+IFS= read -r -t 10 event <&"$build_attempt" || fail "second build did not attempt WORK"
+[ ! -e "$scratch/second-build-acquired" ] || fail "two builds shared WORK"
+printf 'continue\n' >&"$build_release"
+wait "$build_a" || fail "first build lock owner failed"
+wait "$build_b" || fail "second build lock owner failed"
+[ -f "$scratch/second-build-acquired" ] || fail "second build never acquired WORK"
+exec {build_ready}>&-
+exec {build_release}>&-
+exec {build_attempt}>&-
+ok "a second build waits for the whole WORK lock or fails at its bound"
 eval "$provenance_writer"
 LOGDIR="$scratch/recorded-head"
 mkdir -p "$LOGDIR"
@@ -338,7 +421,7 @@ git -C "$src" -c user.name='Build test' -c user.email='build-test@example.invali
     commit --allow-empty -qm 'another head'
 recorded_prov="$(write_provenance)"
 grep -q "^head *: $head\$" "$recorded_prov" || fail "provenance reread the later HEAD"
-refuses publish_binaries "$root" "$stage" "$recorded_prov" "$default/imgctx/node/Dockerfile.node" "$src"
+refuses publish_binaries "$root" "$stage" "$recorded_prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 [[ "$(cat "$scratch/refusal.log")" = *"source HEAD differs from the recorded build head"* ]] \
     || fail "moved HEAD was not identified"
 [ "$marker_before" = "$(sha256sum < "$root/imgctx/node/PROVENANCE.txt")" ] \
@@ -393,7 +476,7 @@ exec {lock_attempts}<> "$scratch/lock-attempts"
         fi
         command cp "$@"
     }
-    publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+    publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 ) > "$scratch/first-publisher.log" 2>&1 &
 publisher_a=$!
 IFS= read -r -t 10 event <&"$publish_ready" || fail "first publisher did not hold the lock"
@@ -403,20 +486,22 @@ IFS= read -r -t 10 event <&"$publish_ready" || fail "first publisher did not hol
 # production timeout argument as well as the clear failure it produces.
 (
     flock() {
+        if [ "$root" = "$WORK" ]; then command flock "$@"; return; fi
         [ "$1" = -x ] && [ "$2" = -w ] && [ "$3" = 60 ] || fail "publisher lock is not bounded and exclusive"
         command flock "$1" -w 0.1 "$4"
     }
-    refuses publish_binaries "$root" "$second_stage" "$second_prov" "$default/imgctx/node/Dockerfile.node" "$src"
+    refuses publish_binaries "$root" "$second_stage" "$second_prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
     [[ "$(cat "$scratch/refusal.log")" = *"within 60 seconds for PUBLISH_ROOT=$root"* ]] \
         || fail "lock timeout was not clear"
 )
 (
     flock() {
+        if [ "$root" = "$WORK" ]; then command flock "$@"; return; fi
         [ "$1" = -x ] || fail "second publisher did not request an exclusive lock"
         printf 'publisher\n' >&"$lock_attempts"
         command flock "$@"
     }
-    publish_binaries "$root" "$second_stage" "$second_prov" "$default/imgctx/node/Dockerfile.node" "$src"
+    publish_binaries "$root" "$second_stage" "$second_prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 ) > "$scratch/second-publisher.log" 2>&1 &
 publisher_b=$!
 during_image="$scratch/during-publish-image"
@@ -432,11 +517,11 @@ mkdir -p "$during_image"
 image_reader=$!
 (
     flock() {
-        [ "$1" = -s ] || fail "miner reader did not request a shared lock"
+        [ "$1" = -x ] || fail "miner staging did not request an exclusive lock"
         printf 'miner\n' >&"$lock_attempts"
         command flock "$@"
     }
-    stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+    stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
 ) > "$scratch/during-miner.log" 2>&1 &
 miner_reader=$!
 attempts=""
@@ -467,19 +552,113 @@ check_fixture_identity "$root/imgctx/node/bin" "$root/imgctx/node/PROVENANCE.txt
     bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet
 check_fixture_identity "$during_image/bin" "$during_image/PROVENANCE.txt" \
     bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet
-check_fixture_identity "$ctx/bin" "$ctx/.PROVENANCE.txt.tmp" bitcoin-cli bitcoin-util signet-slh-sign
+check_fixture_identity "$ctx/bin" "$ctx/PROVENANCE.txt" bitcoin-cli bitcoin-util signet-slh-sign
 verify_published_files "$root/out/miner" "$root/out/miner/PROVENANCE.txt" miner/ || fail "concurrent miner snapshot"
 verify_published_files "$root/imgctx/node" "$root/imgctx/node/PROVENANCE.txt" context/ || fail "concurrent node context"
 verify_published_files "$during_image" "$during_image/PROVENANCE.txt" context/ || fail "reader copied mixed files"
 [ "$before" = "$(default_hashes)" ] || fail "concurrent publication changed the default"
 ok "publishers serialize or fail at the bound; image and miner readers wait and take one complete build"
-publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
+
+# Pause staging at the upload, after its checks and context replacement. A
+# second staging, publication and image copy must all wait for the same lock.
+second_producer="$scratch/second-producer"
+mkdir -p "$second_producer/demo"
+for file in Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh; do
+    printf 'second producer %s\n' "$file" > "$second_producer/$file"
+done
+mkfifo "$scratch/stage-ready" "$scratch/stage-release" "$scratch/stage-attempts"
+exec {stage_ready}<> "$scratch/stage-ready"
+exec {stage_release}<> "$scratch/stage-release"
+exec {stage_attempts}<> "$scratch/stage-attempts"
+(
+    tar() {
+        if [ "${1:-}" = -C ] && [ "${2:-}" = "$ctx" ] && [ "${3:-}" = -xf ]; then
+            printf 'ready\n' >&"$stage_ready"
+            IFS= read -r -t 10 reply <&"$stage_release" || fail "staging was not released"
+        fi
+        command tar "$@"
+    }
+    stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+) > "$scratch/first-staging.log" 2>&1 &
+staging_a=$!
+IFS= read -r -t 10 event <&"$stage_ready" || fail "first staging did not reach the locked upload"
+[ ! -e "$ctx/PROVENANCE.txt" ] || fail "staging exposed a marker before upload"
+(
+    flock() {
+        [ "$1" = -x ] && [ "$2" = -w ] && [ "$3" = 60 ] || fail "staging lock is not exclusive and bounded"
+        command flock "$1" -w 0.1 "$4"
+    }
+    refuses stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+    [[ "$(cat "$scratch/refusal.log")" = *"within 60 seconds for PUBLISH_ROOT=$root"* ]] \
+        || fail "staging timeout was not clear"
+)
+(
+    flock() {
+        [ "$1" = -x ] || fail "second staging did not request an exclusive lock"
+        printf 'staging\n' >&"$stage_attempts"
+        command flock "$@"
+    }
+    producer="$second_producer"
+    stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+) > "$scratch/second-staging.log" 2>&1 &
+staging_b=$!
+(
+    flock() {
+        # A named publisher first snapshots the default Dockerfile.
+        if [ "$root" = "$WORK/pub/m5pre" ]; then
+            [ "$1" = -x ] || fail "publisher during staging did not request an exclusive lock"
+            printf 'publisher\n' >&"$stage_attempts"
+        fi
+        command flock "$@"
+    }
+    publish_binaries "$root" "$second_stage" "$second_prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
+) > "$scratch/publish-during-staging.log" 2>&1 &
+staging_publisher=$!
+staged_image="$scratch/image-during-staging"
+mkdir -p "$staged_image"
+(
+    flock() {
+        [ "$1" = -s ] || fail "miner image copy did not request a shared lock"
+        printf 'image\n' >&"$stage_attempts"
+        command flock "$@"
+    }
+    copy_image_context "$root" "$ctx" "$staged_image" miner
+) > "$scratch/image-during-staging.log" 2>&1 &
+staging_image=$!
+attempts=""
+for attempt in 1 2 3; do
+    IFS= read -r -t 10 event <&"$stage_attempts" || fail "staging contender did not attempt its lock"
+    attempts+=" $event"
+done
+for event in staging publisher image; do
+    [[ "$attempts " = *" $event "* ]] || fail "missing staging lock attempt: $event"
+done
+[ ! -e "$staged_image/PROVENANCE.txt" ] || fail "image copy saw incomplete staging"
+same_file "$stage/bitcoind" "$root/out/bin/bitcoind" || fail "publish ran during staging"
+printf 'continue\n' >&"$stage_release"
+wait "$staging_a" || fail "first staging failed"
+wait "$staging_b" || fail "second staging failed"
+wait "$staging_publisher" || fail "publisher during staging failed"
+wait "$staging_image" || fail "image copy during staging failed"
+exec {stage_ready}>&-
+exec {stage_release}>&-
+exec {stage_attempts}>&-
+check_fixture_identity "$ctx/bin" "$ctx/PROVENANCE.txt" bitcoin-cli bitcoin-util signet-slh-sign
+check_fixture_identity "$staged_image/bin" "$staged_image/PROVENANCE.txt" bitcoin-cli bitcoin-util signet-slh-sign
+verify_published_files "$ctx" "$ctx/PROVENANCE.txt" context/ || fail "mixed final staging"
+verify_published_files "$staged_image" "$staged_image/PROVENANCE.txt" context/ || fail "mixed staged image copy"
+for file in Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh; do
+    same_file "$second_producer/$file" "$ctx/$file" || fail "mixed producer upload: $file"
+done
+ok "staging serializes with staging, publication and image copying through the final hash record"
+publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 
 # Every consumer checks the root and all selected paths on the volume.
 ln -s "$default" "$WORK/pub/alias"
 refuses validate_publish_root "$WORK/pub/alias"
 refuses validate_publish_root_on_volume "$WORK/pub/alias"
-refuses publish_binaries "$WORK/pub/alias" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+refuses publish_binaries "$WORK/pub/alias" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 (
     WORK="$WORK/pub/alias/.."
     refuses validate_publish_root "$WORK"
@@ -487,12 +666,12 @@ refuses publish_binaries "$WORK/pub/alias" "$stage" "$prov" "$default/imgctx/nod
 lock_linked="$WORK/pub/lock-linked"
 mkdir -p "$lock_linked"
 ln -s "$root/.publish.lock" "$lock_linked/.publish.lock"
-refuses publish_binaries "$lock_linked" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+refuses publish_binaries "$lock_linked" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 linked="$WORK/pub/linked"
 mkdir -p "$linked/imgctx/node"
 ln -s "$default/imgctx/node/bin" "$linked/imgctx/node/bin"
 refuses validate_publish_root "$linked"
-refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$linked" published
+refuses stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$linked" published
 refuses with_image_context "$linked" "$root/imgctx/node" "$linked/img" node true
 ln -s "$root/imgctx/node" "$scratch/context-alias"
 ln -s "$root/img" "$scratch/image-alias"
@@ -507,37 +686,72 @@ rm "$root/img/p2mr-node.tar"
 ok "all consumers reject root, context and output aliases"
 
 # The staging helper also refuses a context that would replace its source.
-refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$root/out/miner" "$root" published
-refuses collect_miner_files "$root/out/miner/." "$root/out/bin" "$root/out/miner" "$root" published
+refuses stage_fixture "$root/out/miner" "$root/out/bin" "$root/out/miner" "$root" published
+refuses stage_fixture "$root/out/miner/." "$root/out/bin" "$root/out/miner" "$root" published
 [ -f "$root/out/miner/contrib/signet/miner" ] || fail "overlapping context destroyed the source"
 ok "an overlapping miner context refuses before deleting its inputs"
 
 # Default miner staging succeeds without a repository or a readable shared tree.
 mv "$src/.git" "$scratch/saved-git"
-collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
 mv "$scratch/saved-git" "$src/.git"
-[ ! -e "$ctx/PROVENANCE.txt" ] || fail "incomplete miner context has a final marker"
 same_file "$root/out/miner/contrib/signet/miner" "$ctx/bitcoin/contrib/signet/miner" || fail "staged miner differs"
-for file in Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh; do
-    printf 'fixture %s\n' "$file" > "$ctx/$file"
-done
-finish_miner_context "$root" "$ctx"
 verify_published_files "$ctx" "$ctx/PROVENANCE.txt" context/ || fail "complete miner context hashes"
 ok "complete miner staging uses the publication without git and hashes every image input"
 
+# Exercise the real bidirectional helper transport with fixture signer bytes.
+# Only the host signer checker is substituted; the remote transaction is real.
+(
+    check_streamed() {
+        "$@" > "$scratch/streamed-signer"
+        same_file "$stage/signet-slh-sign" "$scratch/streamed-signer" || fail "host checked another signer"
+        command flock -n -x "$root/.publish.lock" true && fail "host check ran without the staging lock"
+        return 0
+    }
+    collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
+) > "$scratch/streamed-staging.log" 2>&1
+verify_published_files "$ctx" "$ctx/PROVENANCE.txt" context/ || fail "streamed staging hashes"
+(
+    check_streamed() { "$@" > /dev/null; return 17; }
+    refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
+)
+[ ! -e "$ctx/PROVENANCE.txt" ] || fail "failed signer check exposed a miner context"
+(
+    check_streamed() { "$@" > /dev/null; }
+    tar() { printf 'incomplete archive'; return 7; }
+    refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published "$producer"
+)
+[ ! -e "$ctx/PROVENANCE.txt" ] || fail "failed upload exposed a miner context"
+# A payload that replaces an attested binary cannot simply hash itself as valid.
+bad_producer="$scratch/bad-producer"
+mkdir -p "$bad_producer"
+cp -r "$producer/." "$bad_producer/"
+mkdir -p "$bad_producer/bin"
+printf 'replaced signer\n' > "$bad_producer/bin/signet-slh-sign"
+(
+    rc=0
+    tar -C "$bad_producer" -cf - . \
+        | stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published \
+            > "$scratch/replaced-staging.log" 2>&1 || rc=$?
+    [ "$rc" != 0 ] || fail "upload changed an attested binary"
+)
+[ ! -e "$ctx/PROVENANCE.txt" ] || fail "replaced staged binary exposed a marker"
+stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+ok "one locked helper checks the signer, receives the tar, rechecks inputs and refuses failed exchanges"
+
 printf 'context sentinel\n' > "$ctx/sentinel"
 printf 'changed published framework\n' >> "$root/out/miner/test/functional/test_framework/__init__.py"
-refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+refuses stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
 [[ "$(cat "$scratch/refusal.log")" = *"sha256 differs"* ]] || fail "wrong changed source reason"
 [ -f "$ctx/sentinel" ] || fail "source refusal removed the context"
 cp "$src/test/functional/test_framework/__init__.py" "$root/out/miner/test/functional/test_framework/__init__.py"
 printf 'unlisted\n' > "$root/out/miner/test/functional/test_framework/extra.py"
-refuses collect_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+refuses stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
 rm "$root/out/miner/test/functional/test_framework/extra.py"
 older="$WORK/pub/older"
 mkdir -p "$older/out/bin"
 cp "$stage/"* "$older/out/bin/"
-refuses collect_miner_files "$older/out/miner" "$older/out/bin" "$ctx" "$older" published
+refuses stage_fixture "$older/out/miner" "$older/out/bin" "$ctx" "$older" published
 [[ "$(cat "$scratch/refusal.log")" = *"publish again, or set BUILT_TREE explicitly"* ]] || fail "missing migration advice"
 [ -f "$ctx/sentinel" ] || fail "old publication refusal removed the context"
 ok "changed or unlisted published miner files and older roots are refused before deletion"
@@ -547,7 +761,7 @@ named="$WORK/named-tree"
 mkdir -p "$named"
 cp -r "$root/out/miner/contrib" "$root/out/miner/test" "$named/"
 printf 'operator edit\n' >> "$named/contrib/signet/miner"
-collect_miner_files "$named" "$root/out/bin" "$ctx" "$root" tree > "$scratch/tree.log" 2>&1
+stage_fixture "$named" "$root/out/bin" "$ctx" "$root" tree > "$scratch/tree.log" 2>&1
 [[ "$(cat "$scratch/tree.log")" = *"WARNING: BUILT_TREE=$named is not checked"* ]] || fail "unchecked tree warning missing"
 same_file "$named/contrib/signet/miner" "$ctx/bitcoin/contrib/signet/miner" || fail "explicit tree ignored"
 ok "an explicit unchecked tree stages with one loud warning"
@@ -561,7 +775,7 @@ ok "an explicit unchecked tree stages with one loud warning"
         fi
         command cp "$@"
     }
-    refuses stage_miner_files "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
+    refuses stage_fixture "$root/out/miner" "$root/out/bin" "$ctx" "$root" published
 )
 [ ! -e "$ctx/PROVENANCE.txt" ] || fail "changed staged copy has a final marker"
 cp "$src/contrib/signet/miner" "$root/out/miner/contrib/signet/miner"
@@ -653,7 +867,7 @@ ok "failed builds, their own EXIT traps and failed copies still remove the priva
 assert_no_private_context
 ok "an error immediately after remote private-directory creation leaves no copy"
 
-publish_binaries "$default" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+publish_binaries "$default" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
 verify_published_files "$default/imgctx/node" "$default/imgctx/node/PROVENANCE.txt" context/ || fail "default publication"
 ok "default publication reuses its seeded Dockerfile"
 
@@ -663,13 +877,175 @@ for spelling in "$scratch/work+1" "$scratch/work with space" "$scratch/__work__"
         WORK="$spelling"
         unset PUBLISH_ROOT
         PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
-        publish_binaries "$PUBLISH_ROOT" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src"
+        mkdir -p "$WORK/imgctx/node"
+        cp "$default/imgctx/node/Dockerfile.node" "$WORK/imgctx/node/Dockerfile.node"
+        publish_binaries "$PUBLISH_ROOT" "$stage" "$prov" "$WORK/imgctx/node/Dockerfile.node" "$src" "$build_src"
         same_file "$stage/bitcoind" "$WORK/out/bin/bitcoind" || fail "publication did not follow WORK=$WORK"
         verify_published_files "$WORK/imgctx/node" "$WORK/imgctx/node/PROVENANCE.txt" context/ \
             || fail "publication failed with WORK=$WORK"
     )
 done
 ok "default publication follows WORK with punctuation, spaces, template tokens and trailing slash"
+
+# Seeding must leave an identical file (including its inode and mode) alone,
+# refuse implicit replacement, and invalidate markers on an explicit change.
+seed_same="$scratch/seed-same"
+seed_changed="$scratch/seed-changed"
+cp "$default/imgctx/node/Dockerfile.node" "$seed_same"
+printf 'FROM changed-fixture\nCOPY bin/ /usr/local/bin/\n' > "$seed_changed"
+dockerfile_state="$(stat -c '%i %a %s %y' "$default/imgctx/node/Dockerfile.node")"
+default_marker="$(sha256sum < "$default/imgctx/node/PROVENANCE.txt")"
+seed_node_dockerfile "$default" 0 < "$seed_same"
+[ "$dockerfile_state" = "$(stat -c '%i %a %s %y' "$default/imgctx/node/Dockerfile.node")" ] \
+    || fail "identical seed rewrote the Dockerfile"
+refuses seed_node_dockerfile "$default" 0 < "$seed_changed"
+[[ "$(cat "$scratch/refusal.log")" = *"seed.sh --replace-node-dockerfile"* ]] || fail "seed refusal omitted the flag"
+same_file "$seed_same" "$default/imgctx/node/Dockerfile.node" || fail "implicit seed changed the Dockerfile"
+[ "$default_marker" = "$(sha256sum < "$default/imgctx/node/PROVENANCE.txt")" ] || fail "refused seed removed provenance"
+seed_node_dockerfile "$default" 1 < "$seed_changed"
+same_file "$seed_changed" "$default/imgctx/node/Dockerfile.node" || fail "explicit seed did not replace the Dockerfile"
+for marker in "$default/out/bin/PROVENANCE.txt" "$default/out/miner/PROVENANCE.txt" "$default/imgctx/node/PROVENANCE.txt"; do
+    [ ! -e "$marker" ] || fail "changed Dockerfile kept an affected publication marker"
+done
+(
+    shopt -s nullglob
+    for file in "$default/imgctx/node"/.Dockerfile.node.*; do fail "seed left a temporary file"; done
+)
+seed_node_dockerfile "$default" 1 < "$seed_same"
+publish_binaries "$default" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
+ok "seed skips identical files, refuses a differing file without the flag and invalidates before explicit replacement"
+
+# A default-root publisher takes only its existing exclusive lock. While it
+# is paused, both seed and a compatibility-binary reader wait on that root.
+mkfifo "$scratch/default-ready" "$scratch/default-release" "$scratch/default-attempts"
+exec {default_ready}<> "$scratch/default-ready"
+exec {default_release}<> "$scratch/default-release"
+exec {default_attempts}<> "$scratch/default-attempts"
+(
+    paused=0
+    flock() {
+        [ "$1" = -x ] || fail "same-root publisher tried to reacquire a shared default lock"
+        command flock "$@"
+    }
+    cp() {
+        if [ "$paused" = 0 ]; then
+            paused=1
+            printf 'ready\n' >&"$default_ready"
+            IFS= read -r -t 10 reply <&"$default_release" || fail "default publisher was not released"
+        fi
+        command cp "$@"
+    }
+    publish_binaries "$default" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
+) > "$scratch/default-publisher.log" 2>&1 &
+default_publisher=$!
+IFS= read -r -t 10 event <&"$default_ready" || fail "default publisher did not pause under its lock"
+(
+    flock() {
+        [ "$1" = -x ] || fail "seed did not request an exclusive lock"
+        printf 'seed\n' >&"$default_attempts"
+        command flock "$@"
+    }
+    seed_node_dockerfile "$default" 0 < "$seed_same"
+) > "$scratch/seed-during-publish.log" 2>&1 &
+seed_reader=$!
+compat_default="$WORK/out/runs/compat-fixture/compat/default-bitcoind"
+(
+    flock() {
+        [ "$1" = -s ] || fail "compatibility snapshot did not request a shared source lock"
+        printf 'compat\n' >&"$default_attempts"
+        command flock "$@"
+    }
+    snapshot_compat_binary "$default/out/bin/bitcoind" "$compat_default"
+) > "$scratch/compat-during-publish.log" 2>&1 &
+compat_reader=$!
+attempts=""
+for attempt in 1 2; do
+    IFS= read -r -t 10 event <&"$default_attempts" || fail "default-root contender did not attempt its lock"
+    attempts+=" $event"
+done
+for event in seed compat; do
+    [[ "$attempts " = *" $event "* ]] || fail "missing default-root lock attempt: $event"
+done
+[ ! -e "$compat_default" ] || fail "compatibility copy read during publication"
+printf 'continue\n' >&"$default_release"
+wait "$default_publisher" || fail "default publisher failed"
+wait "$seed_reader" || fail "seed during publication failed"
+wait "$compat_reader" || fail "compatibility reader during publication failed"
+exec {default_ready}>&-
+exec {default_release}>&-
+exec {default_attempts}>&-
+same_file "$stage/bitcoind" "$compat_default" || fail "compatibility snapshot mixed a publication"
+same_file "$seed_same" "$default/imgctx/node/Dockerfile.node" || fail "identical seed changed the published Dockerfile"
+verify_published_files "$default/imgctx/node" "$default/imgctx/node/PROVENANCE.txt" context/ || fail "seed invalidated an identical publication"
+ok "seed and compatibility readers wait for a default publication; the publisher never reacquires its root"
+
+# A named root takes the default Dockerfile under a shared source lock, then
+# releases it before locking its own root. A waiting seed cannot change that copy.
+mkfifo "$scratch/dockerfile-ready" "$scratch/dockerfile-release" "$scratch/dockerfile-attempt"
+exec {dockerfile_ready}<> "$scratch/dockerfile-ready"
+exec {dockerfile_release}<> "$scratch/dockerfile-release"
+exec {dockerfile_attempt}<> "$scratch/dockerfile-attempt"
+(
+    flock() {
+        printf '%s %s\n' "$root" "$1" >> "$scratch/dockerfile-lock-order"
+        command flock "$@"
+    }
+    copy_node_dockerfile() {
+        command install -m 0644 -- "$1" "$2" || return 1
+        printf 'ready\n' >&"$dockerfile_ready"
+        IFS= read -r -t 10 reply <&"$dockerfile_release" || fail "Dockerfile snapshot was not released"
+    }
+    publish_binaries "$root" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
+) > "$scratch/named-dockerfile.log" 2>&1 &
+named_publisher=$!
+IFS= read -r -t 10 event <&"$dockerfile_ready" || fail "named publisher did not hold the source lock"
+(
+    flock() {
+        [ "$1" = -x ] || fail "replacement seed did not request an exclusive lock"
+        printf 'attempt\n' >&"$dockerfile_attempt"
+        command flock "$@"
+    }
+    seed_node_dockerfile "$default" 1 < "$seed_changed"
+) > "$scratch/seed-during-snapshot.log" 2>&1 &
+replacement_seed=$!
+IFS= read -r -t 10 event <&"$dockerfile_attempt" || fail "replacement seed did not attempt its lock"
+same_file "$seed_same" "$default/imgctx/node/Dockerfile.node" || fail "seed bypassed the shared source lock"
+printf 'continue\n' >&"$dockerfile_release"
+wait "$named_publisher" || fail "named publisher failed"
+wait "$replacement_seed" || fail "replacement seed failed"
+exec {dockerfile_ready}>&-
+exec {dockerfile_release}>&-
+exec {dockerfile_attempt}>&-
+mapfile -t dockerfile_locks < "$scratch/dockerfile-lock-order"
+[ "${#dockerfile_locks[@]}" = 2 ] && [ "${dockerfile_locks[0]}" = "$default -s" ] \
+    && [ "${dockerfile_locks[1]}" = "$root -x" ] || fail "Dockerfile source and target locks were not ordered"
+same_file "$seed_same" "$root/imgctx/node/Dockerfile.node" || fail "named root did not use its Dockerfile snapshot"
+same_file "$seed_changed" "$default/imgctx/node/Dockerfile.node" || fail "waiting seed did not replace the default"
+verify_published_files "$root/imgctx/node" "$root/imgctx/node/PROVENANCE.txt" context/ || fail "named Dockerfile snapshot hashes"
+seed_node_dockerfile "$default" 1 < "$seed_same"
+publish_binaries "$default" "$stage" "$prov" "$default/imgctx/node/Dockerfile.node" "$src" "$build_src"
+ok "named publication snapshots the default Dockerfile under its shared lock before taking the target lock"
+
+# Named-root and non-publication binaries also get private executable copies.
+# The hash record and every compatibility test continue using those copies.
+compat_named="$WORK/out/runs/compat-fixture/compat/named-bitcoind"
+(
+    flock() {
+        [ "$root" = "$WORK/pub/m5pre" ] && [ "$1" = -s ] || fail "named compatibility source used the wrong lock"
+        command flock "$@"
+    }
+    snapshot_compat_binary "$root/out/bin/bitcoind" "$compat_named"
+)
+compat_hash="$(sha256sum < "$compat_named")"
+printf 'later source binary\n' > "$root/out/bin/bitcoind"
+[ "$compat_hash" = "$(sha256sum < "$compat_named")" ] && [ -x "$compat_named" ] \
+    || fail "private compatibility input followed a later publication"
+cp -p "$stage/bitcoind" "$root/out/bin/bitcoind"
+outside="$scratch/external-bitcoind"
+cp -p "$stage/bitcoind" "$outside"
+snapshot_compat_binary "$outside" "$WORK/out/runs/compat-fixture/compat/external-bitcoind"
+same_file "$outside" "$WORK/out/runs/compat-fixture/compat/external-bitcoind" || fail "external compatibility snapshot differs"
+ok "compatibility inputs from named roots and external paths are copied privately before hashing and use"
 
 export PUBLISH_ROOT="$root"
 

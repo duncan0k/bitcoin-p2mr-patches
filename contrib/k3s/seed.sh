@@ -14,6 +14,17 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+printf 'publish root: /work\n'
+REPLACE_NODE_DOCKERFILE=0
+case "$#" in
+    0) ;;
+    1)
+        [ "$1" = --replace-node-dockerfile ] || die "usage: $0 [--replace-node-dockerfile]"
+        REPLACE_NODE_DOCKERFILE=1
+        ;;
+    *) die "usage: $0 [--replace-node-dockerfile]" ;;
+esac
+
 ensure_workspace
 
 log "clearing the patch directories"
@@ -131,7 +142,7 @@ fi
 
 log "copying the image build contexts"
 push_file "$HERE/Dockerfile.builder" /work/imgctx/builder
-push_file "$HERE/Dockerfile.node" /work/imgctx/node
+seed_node_dockerfile_on_volume "$REPLACE_NODE_DOCKERFILE" < "$HERE/Dockerfile.node"
 in_shell mkdir -p /work/imgctx/node/bin /work/img
 
 log "verifying the checksums on the volume"

@@ -26,7 +26,7 @@ set -euo pipefail
 
 # The launcher always uses the mount from build.yaml. WORK is only a
 # build.sh setting for direct in-pod use, not a launcher parameter.
-WORK=/work
+require_host_work || die "invalid WORK"
 PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
 printf 'publish root: %s\n' "$PUBLISH_ROOT"
 validate_publish_root "$PUBLISH_ROOT" || die "invalid PUBLISH_ROOT"

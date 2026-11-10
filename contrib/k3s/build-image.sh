@@ -14,7 +14,7 @@
 # successful build: build.sh stages them at /work/imgctx/node/bin, so run it
 # after a build Job has finished.
 #
-# PUBLISH_ROOT defaults to WORK (/work) and supplies imgctx/ and img/ below it.
+# PUBLISH_ROOT defaults to the fixed host mount /work and supplies imgctx/ and img/ below it.
 # CONTEXT_ROOT and BUILT_BIN are no longer inputs. Conflicting environment
 # values are refused; contexts and tarballs always belong to PUBLISH_ROOT.
 # The context copy holds the root's shared publish lock in the helper pod.
@@ -26,7 +26,7 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-WORK="${WORK:-/work}"
+require_host_work || die "invalid WORK"
 PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
 printf 'publish root: %s\n' "$PUBLISH_ROOT"
 TARGET="${1:-}"

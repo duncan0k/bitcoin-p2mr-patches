@@ -47,6 +47,79 @@ validate_publish_root() {
         "$root/imgctx/node/PROVENANCE.txt" "$root/imgctx/miner" "$root/img" "$@"
 }
 
+# Host entry points all use the one mount in the manifests.
+require_host_work() {
+    [ "${WORK-/work}" = /work ] || {
+        echo "WORK is fixed at /work for host scripts; use PUBLISH_ROOT to choose a publish root" >&2
+        return 1
+    }
+    WORK=/work
+}
+
+# Keep this descriptor in the build shell until it exits, including failures.
+# The export, shared checkout and caches belong to only one build at a time.
+acquire_build_lock() {
+    local work="${WORK:-/work}"
+    check_publish_paths "$work" "$work/.build.lock" || return 1
+    command -v flock > /dev/null || { echo "flock from util-linux is required for WORK=$work" >&2; return 1; }
+    mkdir -p -- "$work" || return 1
+    exec {BUILD_LOCK_FD}> "$work/.build.lock" || return 1
+    flock -x -w 60 "$BUILD_LOCK_FD" || {
+        exec {BUILD_LOCK_FD}>&-
+        echo "could not acquire build lock within 60 seconds for WORK=$work: $work/.build.lock" >&2
+        return 1
+    }
+}
+
+# Use a fixed absolute path for ccache, but never reuse configured build files.
+export_build_source() (
+    set -o pipefail
+    local src="$1" head="$2" dest="$3"
+    dest="$(realpath -ms -- "$dest")" || return 1
+    [ "$dest" = "$(realpath -ms -- "${WORK:-/work}/build-src")" ] || {
+        echo "build export must be at WORK/build-src" >&2
+        return 1
+    }
+    check_publish_paths "$src" "$dest" || return 1
+    rm -rf -- "$dest" || return 1
+    mkdir -p -- "$dest" || return 1
+    git -C "$src" archive --format=tar "$head" | tar -C "$dest" -xf -
+)
+
+copy_compat_binary() {
+    local src="$1" dest="$2"
+    [ -f "$src" ] && [ -x "$src" ] || { echo "not an executable compatibility binary: $src" >&2; return 1; }
+    check_publish_paths "$src" "$dest" || return 1
+    mkdir -p -- "${dest%/*}" || return 1
+    install -m 0755 -- "$src" "$dest"
+}
+
+# Resolve the actual file, then take a private copy under its publication lock.
+# Other files under WORK conservatively use the default root's lock.
+snapshot_compat_binary() {
+    local src="$1" dest="$2" work root="" relative name
+    [ "${src#/}" != "$src" ] || { echo "compatibility binary must have an absolute path: $src" >&2; return 1; }
+    src="$(realpath -m -- "$src")" || return 1
+    work="$(realpath -m -- "${WORK:-/work}")" || return 1
+    case "$src" in
+        "$work"/pub/*)
+            relative="${src#"$work/pub/"}"
+            name="${relative%%/*}"
+            if [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] && [ "$name" != "$relative" ]; then
+                root="${WORK%/}/pub/$name"
+            else
+                root="$WORK"
+            fi
+            ;;
+        "$work"/*) root="$WORK" ;;
+    esac
+    if [ -n "$root" ]; then
+        with_publish_lock "$root" -s copy_compat_binary "$src" "$dest"
+    else
+        copy_compat_binary "$src" "$dest"
+    fi
+}
+
 # All consumers derive their paths from PUBLISH_ROOT. Matching old environment
 # values are harmless; conflicting values must never select another root.
 resolve_publish_context() {
@@ -231,9 +304,9 @@ check_build_source() {
         || { echo "miner source paths differ from the recorded head; not publishing" >&2; return 1; }
 }
 
-# Copy the committed blobs, so a later checkout cannot change the snapshot.
+# Take only tracked miner inputs from the same export used by the compiler.
 snapshot_miner_files() {
-    local src="$1" dest="$2" head="$3" entries mode kind object path
+    local src="$1" dest="$2" head="$3" build_src="$4" entries mode kind object path actual
     check_build_source "$src" "$head" || return 1
     entries="$(git -C "$src" ls-tree -r "$head" -- contrib/signet/miner test/functional/test_framework)" || return 1
     [ -n "$entries" ] || { echo "no miner files at $src" >&2; return 1; }
@@ -245,22 +318,38 @@ snapshot_miner_files() {
         case "$path" in
             *[!a-zA-Z0-9_./-]*|*/__pycache__/*) echo "invalid miner source path" >&2; return 1 ;;
         esac
+        check_publish_paths "$build_src/$path" || return 1
+        actual="$(git -C "$src" hash-object --no-filters -- "$build_src/$path")" || return 1
+        [ "$actual" = "$object" ] || { echo "exported miner file differs from the recorded head: $path" >&2; return 1; }
         mkdir -p -- "$dest/${path%/*}" || return 1
-        git -C "$src" cat-file blob "$object" > "$dest/$path" || return 1
-        chmod "${mode#100}" "$dest/$path" || return 1
+        install -m "${mode#100}" -- "$build_src/$path" "$dest/$path" || return 1
     done <<< "$entries"
     [ -f "$dest/contrib/signet/miner" ] && [ -d "$dest/test/functional/test_framework" ] \
-        || { echo "incomplete miner source paths at $src" >&2; return 1; }
+        || { echo "incomplete miner source paths at $build_src" >&2; return 1; }
 }
 
-# publish_binaries <root> <staged bin> <provenance> <default Dockerfile.node> <tree>
-# Explicit returns keep failures fatal when called in a test condition too.
-publish_binaries() {
-    with_publish_lock "$1" -x publish_binaries_locked "$@"
+copy_node_dockerfile() {
+    check_publish_paths "$1" "$2" || return 1
+    install -m 0644 -- "$1" "$2"
 }
+
+# publish_binaries <root> <staged bin> <provenance> <default Dockerfile.node> <tree> <export>
+# Snapshot the default Dockerfile before locking a named root. Never nest roots.
+publish_binaries() (
+    local root="$1" stage="$2" prov="$3" dockerfile="$4" src="$5" build_src="$6" private=""
+    trap '[ -z "$private" ] || rm -rf -- "$private"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ "$(realpath -ms -- "$root")" != "$(realpath -ms -- "$WORK")" ]; then
+        private="$(mktemp -d)" || return 1
+        with_publish_lock "$WORK" -s copy_node_dockerfile "$dockerfile" "$private/Dockerfile.node" || return 1
+        dockerfile="$private/Dockerfile.node"
+    fi
+    with_publish_lock "$root" -x publish_binaries_locked "$root" "$stage" "$prov" "$dockerfile" "$src" "$build_src"
+)
 
 publish_binaries_locked() {
-    local root="$1" stage="$2" prov="$3" dockerfile="$4" src="$5" file b head="" line
+    local root="$1" stage="$2" prov="$3" dockerfile="$4" src="$5" build_src="$6" file b head="" line
     local published="$1/out/bin" ctx="$1/imgctx/node" miner="$1/out/miner"
     validate_publish_root "$root" "$stage" "$prov" "$dockerfile" \
         "$published/.PROVENANCE.txt.tmp" "$ctx/.PROVENANCE.txt.tmp" "$miner/.PROVENANCE.txt.tmp" || return 1
@@ -293,7 +382,7 @@ publish_binaries_locked() {
     if [ "$ctx/Dockerfile.node" != "$dockerfile" ]; then
         cp -p -- "$dockerfile" "$ctx/Dockerfile.node" || return 1
     fi
-    snapshot_miner_files "$src" "$miner" "$head" || return 1
+    snapshot_miner_files "$src" "$miner" "$head" "$build_src" || return 1
     cat "$prov" > "$published/.PROVENANCE.txt.tmp" || return 1
     {
         echo "miner files         :"
@@ -324,7 +413,7 @@ publish_binaries_locked() {
 # Default staging needs neither the shared source tree nor git. BUILT_TREE is
 # the deliberate escape hatch for older publications and operator-owned trees.
 stage_miner_files() {
-    with_publish_lock "$4" -s stage_miner_files_locked "$@"
+    with_publish_lock "$4" -x stage_miner_files_locked "$@"
 }
 
 stage_miner_files_locked() (
@@ -376,9 +465,28 @@ stage_miner_files_locked() (
     if [ "$mode" = published ]; then
         verify_published_files "$ctx/bitcoin" "$ctx/.PROVENANCE.txt.tmp" miner/ || return 1
     fi
+    # The host checks exactly these signer bytes before sending its tar stream.
+    # A rejected signer closes stdin; a tar error leaves no final marker.
+    b="$(wc -c < "$ctx/bin/signet-slh-sign")" || return 1
+    printf '%s\n' "$b" || return 1
+    cat "$ctx/bin/signet-slh-sign" || return 1
+    tar -C "$ctx" -xf - || return 1
+    for file in Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh; do
+        [ -f "$ctx/$file" ] || { echo "missing miner image input: $file" >&2; return 1; }
+    done
+    # Uploaded files must not change the already attested inputs.
+    for b in bitcoin-cli bitcoin-util signet-slh-sign; do
+        verify_file_hash "$ctx/.PROVENANCE.txt.tmp" "$b" "$ctx/bin/$b" || return 1
+    done
+    if [ "$mode" = published ]; then
+        verify_published_files "$ctx/bitcoin" "$ctx/.PROVENANCE.txt.tmp" miner/ || return 1
+    fi
+    finalize_miner_context "$root" "$ctx" || return 1
+    find "$ctx" -maxdepth 3 -not -path "*/test_framework/*" | sort
+    du -sh "$ctx"
 )
 
-# The host has now added the Dockerfile, entry point, check and producer files.
+# Called only by the process that holds the exclusive staging lock.
 # Replace node-context records with hashes of every file the miner image takes.
 finalize_miner_context() {
     local root="$1" ctx="$2" line
@@ -401,16 +509,85 @@ WORK=\$1; shift
 validate_publish_root \"\$@\"" bash "${WORK:-/work}" "$@"
 }
 
-collect_miner_files() {
-    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock provenance_sha256 verify_file_hash verify_published_files stage_miner_files stage_miner_files_locked)
+# One helper process owns the exclusive lock for the entire exchange. It sends
+# the copied signer first; only a successful host check releases the producer tar.
+collect_miner_files() (
+    local src="$1" bin="$2" ctx="$3" root="$4" mode="$5" producer="$6"
+    local exchange="" transfer="" input="" output="" size status
+    cleanup_miner_transfer() {
+        local status=$?
+        [ -z "$input" ] || exec {input}>&-
+        [ -z "$output" ] || exec {output}<&-
+        if [ -n "$transfer" ]; then
+            wait "$transfer" || status=1
+        fi
+        [ -z "$exchange" ] || rm -rf -- "$exchange" || status=1
+        exit "$status"
+    }
+    trap cleanup_miner_transfer EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    exchange="$(mktemp -d)" || return 1
+    mkfifo "$exchange/input" "$exchange/output" || return 1
+    in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock provenance_sha256 verify_file_hash verify_published_files write_file_hashes stage_miner_files stage_miner_files_locked finalize_miner_context)
 WORK=\$1; shift
-stage_miner_files \"\$@\"" bash "${WORK:-/work}" "$@"
+stage_miner_files \"\$@\"" bash "${WORK:-/work}" "$src" "$bin" "$ctx" "$root" "$mode" \
+        < "$exchange/input" > "$exchange/output" &
+    transfer=$!
+    exec {input}> "$exchange/input"
+    exec {output}< "$exchange/output"
+    IFS= read -r size <&"$output" || { echo "miner staging did not supply the signer" >&2; return 1; }
+    [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -gt 0 ] || { echo "invalid staged signer size" >&2; return 1; }
+    check_streamed head -c "$size" <&"$output" || {
+        echo "the staged signet-slh-sign is not a release signer; not staging it" >&2
+        return 1
+    }
+    tar -C "$producer" -cf - Dockerfile.miner miner-entrypoint.sh check-signer.sh demo/ark0.py demo/miner_loop.sh >&"$input" || return 1
+    exec {input}>&-
+    input=""
+    cat <&"$output" || return 1
+    status=0
+    wait "$transfer" || status=$?
+    transfer=""
+    return "$status"
+)
+
+# An identical seeded Dockerfile is untouched. A deliberate replacement
+# invalidates the publication before changing any attested input.
+seed_node_dockerfile() {
+    with_publish_lock "$1" -x seed_node_dockerfile_locked "$@"
 }
 
-finish_miner_context() {
-    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root write_file_hashes finalize_miner_context)
-WORK=\$1; shift
-finalize_miner_context \"\$@\"" bash "${WORK:-/work}" "$@"
+seed_node_dockerfile_locked() (
+    local root="$1" replace="$2" ctx="$1/imgctx/node" incoming="" rc
+    trap '[ -z "$incoming" ] || rm -f -- "$incoming"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkdir -p -- "$ctx" || return 1
+    incoming="$(mktemp "$ctx/.Dockerfile.node.XXXXXX")" || return 1
+    cat > "$incoming" || return 1
+    if [ -f "$ctx/Dockerfile.node" ]; then
+        rc=0
+        cmp -s -- "$incoming" "$ctx/Dockerfile.node" || rc=$?
+        case "$rc" in
+            0) return 0 ;;
+            1) ;;
+            *) echo "could not compare the seeded Dockerfile.node" >&2; return 1 ;;
+        esac
+        [ "$replace" = 1 ] || {
+            echo "Dockerfile.node differs at $ctx; use seed.sh --replace-node-dockerfile to replace it, then publish again" >&2
+            return 1
+        }
+    fi
+    rm -f -- "$root/out/bin/PROVENANCE.txt" "$root/out/miner/PROVENANCE.txt" "$ctx/PROVENANCE.txt" || return 1
+    chmod 0644 "$incoming" || return 1
+    mv -f -- "$incoming" "$ctx/Dockerfile.node"
+)
+
+seed_node_dockerfile_on_volume() {
+    in_shell_stdin bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock seed_node_dockerfile seed_node_dockerfile_locked)
+WORK=/work
+seed_node_dockerfile /work \"\$@\"" bash "$@"
 }
 
 copy_image_context() {

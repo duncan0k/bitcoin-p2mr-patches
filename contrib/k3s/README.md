@@ -193,7 +193,7 @@ tests.
 | `RUN_ID` | UTC timestamp | names the Job and the log directory |
 | `PATCH_SETS` | `master` | directories under `/work/patches`, applied in order |
 | `FRESH_CLONE` | `0` | `1` deletes the source tree and clones again |
-| `APPLY_PATCHES` | `1` | `0` builds the tree as it stands, without touching git |
+| `APPLY_PATCHES` | `1` | `0` exports the existing recorded commit, without applying patches |
 | `BUILD_JOBS` | `32` | `cmake --build -j` |
 | `USE_CCACHE` | `1` | adds the two ccache compiler launchers |
 | `EXTRA_CMAKE_ARGS` | empty | appended to the configure step |
@@ -203,7 +203,8 @@ tests.
 | `RUN_DEFAULT_FUNCTIONAL` | `0` | `1` also runs the default set |
 | `FUNCTIONAL_JOBS` | `16` | `test_runner.py --jobs` |
 | `FUNCTIONAL_EXTRA_ARGS` | empty | appended to every `test_runner.py` call |
-| `M4S_BITCOIND` | empty | absolute path of an M4-S `bitcoind` on the volume, the late node of `feature_p2mr_rescue.py`; empty, the test stands in for it with this build |
+| `M4S_BITCOIND` | empty | absolute path of an M4-S `bitcoind` on the volume, copied privately for the late-node compatibility tests; empty, the test stands in for it with this build |
+| `M4TB_BITCOIND` | empty | absolute path of an M4-T/M4-B `bitcoind`, copied privately for the block key storage compatibility tests |
 | `CPU` / `MEMORY` | `32` / `48Gi` | request and limit of the build container |
 | `WAIT` | `1` | `0` returns as soon as the Job is created |
 
@@ -211,10 +212,15 @@ A passing build publishes to `$PUBLISH_ROOT/out/bin`,
 `$PUBLISH_ROOT/out/miner` and `$PUBLISH_ROOT/imgctx/node`. With the defaults
 these are `/work/out/bin`, `/work/out/miner` and `/work/imgctx/node`.
 The source HEAD is recorded once after the tree is ready, before compilation
-starts. Publication refuses a different HEAD. The miner source files come from
-that recorded commit, after Git checks that `contrib/signet/miner` and
-`test/functional/test_framework/` have no changes against it. The publication records the sha256 of every source file
-and node context file. No list of reserved directories is used: an alternate
+starts. `git archive` exports that commit into `$WORK/build-src`, emptied on
+every run. Configure, compilation, unit tests, functional tests and the
+published miner files all use that export. Its absolute path stays fixed for
+ccache; configure starts from scratch, with the same flags as before.
+Publication still refuses a different shared-tree HEAD or changes to its
+`contrib/signet/miner` and `test/functional/test_framework/` paths. The
+exported miner files are checked against their committed blobs too. The
+publication records the sha256 of every source file and node context file.
+No list of reserved directories is used: an alternate
 root always has its own name below `$WORK/pub/`. Every consumer refuses
 symbolic links in the root and selected paths, also on the mounted volume.
 
@@ -235,8 +241,10 @@ build driver and staging script prints its publish root as its first line.
 
 `CONTEXT_ROOT` and `BUILT_BIN` are no longer inputs. An environment value
 that differs from the path derived from `PUBLISH_ROOT` is refused, with that
-root in the error. Unset both when selecting a publication. `WORK` is not a
-launcher parameter: `run-build.sh` always mounts and builds at `/work`.
+root in the error. Unset both when selecting a publication. The three host
+scripts, `run-build.sh`, `build-image.sh` and `stage-miner.sh`, use the fixed
+`/work` mount. An inherited `WORK` with any different value is refused; choose
+a root through `PUBLISH_ROOT`.
 Direct use of `build.sh` keeps its existing `WORK` setting and spelling,
 and an unset `PUBLISH_ROOT` follows it without new path restrictions.
 Image paths are quoted as shell arguments and inserted as YAML strings after
@@ -248,8 +256,12 @@ It reads no shared source tree or Git metadata. A publication predating these
 source snapshots refuses miner staging. A saved publication must include its
 `out/miner` snapshot as well as its binaries and node context. Publish again, or explicitly set
 `BUILT_TREE` to a tree for which the operator takes responsibility. That
-explicit override is not checked and prints one loud warning. Staging writes
-its final provenance only after the complete miner context is assembled.
+explicit override is not checked and prints one loud warning. One helper
+process holds the root's exclusive lock for the entire staging transaction.
+It checks and copies the publication, sends the copied signer to the host's
+release-signer check, receives the producer files as a tar stream on standard
+input, checks the copied inputs again, and writes the final context hashes.
+A rejected signer or incomplete upload leaves no final miner context provenance.
 
 Image builds copy their selected context to a private directory under their
 image-output directory, check every file against the copy's `PROVENANCE.txt`,
@@ -264,16 +276,31 @@ as part of the M4 release. For a new build, publish and stage again.
 
 One persistent `$PUBLISH_ROOT/.publish.lock` coordinates publication and its
 readers. The publisher holds it exclusively from before removing provenance
-until after writing the last new marker. Image context copies and miner input
-checks and copies hold it shared. Each acquisition uses `flock -w 60` and
-fails with a clear message at the bound. The lock file is never removed.
-Publication runs in the Ubuntu 24.04 builder image; context copying and miner
-collection run in the pinned Ubuntu 22.04 helper from `shell.yaml`. Both
-include `flock` from the essential `util-linux` package; Kaniko only reads
-the completed private copy and does not acquire this lock.
+until after writing the last new marker. Miner staging holds it exclusively
+through the final hash record; image context copies hold it shared.
+`seed.sh` writes the default node Dockerfile under that root's exclusive lock.
+An identical file is untouched. A differing file requires
+`seed.sh --replace-node-dockerfile`, which invalidates all three publication
+markers before replacement; publish again afterwards. A named publisher first
+copies the default Dockerfile under its source root's shared lock, releases
+that lock, then locks the named root. A default publisher uses its one existing
+exclusive lock without reacquiring it.
+Compatibility binaries are copied to
+`$WORK/out/runs/$RUN_ID/compat/{m4s,m4tb}-bitcoind` under their source root's
+shared lock when they live in a publication. The summary hashes and the tests
+both use these private copies.
+
+The build shell also holds `$WORK/.build.lock` exclusively for its whole run,
+covering checkout preparation, the export and both caches. Every lock
+acquisition uses `flock -w 60` and fails with a clear message at the bound.
+Lock files are never removed. Publication and the build lock run in the Ubuntu
+24.04 builder image; context copying, staging and seeding run in the pinned
+Ubuntu 22.04 helper from `shell.yaml`. Both need `flock` from `util-linux`;
+confirm its presence and cross-image/host locking on the deployed PVC before
+acceptance. Kaniko only reads the completed private copy and takes no lock.
 
 The publication helpers can be checked without a cluster, with bash,
-coreutils, Git and `flock` (util-linux):
+coreutils, Git, tar and `flock` (util-linux):
 
 ```bash
 bash contrib/k3s/test-publish.sh
@@ -302,6 +329,8 @@ compiled; the default build leaves it out, as `apply.sh` does.
 /work/imgctx/node/      kaniko context for Dockerfile.node, bin/ staged by build.sh
 /work/img/              image tarballs, deleted once imported
 /work/src/              the bitcoin/bitcoin clone with the series applied
+/work/build-src/        fixed-path commit export, with build/ recreated on every run
+/work/.build.lock       persistent lock held by the build shell for its whole run
 /work/ccache/           compiler cache, capped at 20G, reused across runs
 /work/test-cache/       functional test framework --cachedir
 /work/test-tmp/<run>/   functional test framework --tmpdir
@@ -379,14 +408,11 @@ every patch file on the volume, which ignores commit metadata, line numbers and
 whitespace and compares only the changes themselves. Equal lists in the same
 order mean the tree is that series.
 
-Patch-ids compare committed history, and cmake compiles the working tree, so
-the comparison only means anything while the two agree. An uncommitted edit to
-a tracked file, or a new untracked `.cpp`, changes what gets compiled and
-changes nothing a patch-id sees. `build.sh` therefore requires a clean index
-and a clean tracked tree first, and refuses untracked files under `src/`,
-`test/`, `cmake/`, `CMakeLists.txt` and `depends/`. Untracked files elsewhere
-are fine: `build/`, the compiler cache and the functional tests' output are
-untracked by design and are not build inputs.
+Patch-ids compare committed history. The existing classification check still
+requires a clean index and tracked tree, and refuses untracked files under
+`src/`, `test/`, `cmake/`, `CMakeLists.txt` and `depends/`. Files outside
+those paths do not disqualify the series. The compiler reads the recorded
+commit export, so later checkout edits cannot become compile or test inputs.
 
 The provenance records all of it: `patch sets requested`, `patch sets
 verified`, `series verified` and a `series note` giving the reason when
@@ -395,15 +421,12 @@ series wins, so the tag follows the source. A tree that is dirty, or that
 matches no known set, records `series verified: no`, and `build-image.sh` then
 refuses to choose a tag at all.
 
-**The limitation this does not remove.** The build still happens in `/work/src`
-in place, so what is verified is that the tree was clean and its history
-matched a patch set at the moment the check ran, not that the bytes the
-compiler read were frozen. Nothing here takes an immutable snapshot and
-compiles that. Recording HEAD before compilation and checking HEAD and published
-source paths at publication detects drift still present then; it cannot detect
-an edit made and reverted during compilation. `FRESH_CLONE=1` deletes and
-clones the tree to remove earlier leftovers, but other builds must still keep
-off that shared tree while it is being used.
+A build uses `/work/src` to prepare and identify the commit, then exports it
+to `/work/build-src`. Nothing compiles in the shared checkout. The build job
+owns the export for the whole run, under the exclusive WORK lock, so another
+build cannot reuse its source, configure results or caches concurrently.
+`FRESH_CLONE=1` still deletes and reclones only the shared checkout; every run
+recreates the export regardless of that setting.
 
 A patch-set list with no tag defined is an error rather than a guess; add it to
 `node_image_for_patch_sets` in `common.sh`, or set `NODE_IMAGE` explicitly.

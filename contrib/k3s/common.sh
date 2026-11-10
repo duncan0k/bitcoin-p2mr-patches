@@ -217,6 +217,7 @@ ensure_workspace() {
 
 # Run a command in the helper pod.
 in_shell() { $KUBECTL -n "$NS" exec "$SHELL_POD" -- "$@"; }
+in_shell_stdin() { $KUBECTL -n "$NS" exec -i "$SHELL_POD" -- "$@"; }
 
 # Stream a local directory's contents into a directory on the work volume.
 # `kubectl cp` has changed its behaviour for directory destinations between

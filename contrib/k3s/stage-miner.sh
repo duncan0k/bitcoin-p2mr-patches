@@ -19,7 +19,7 @@
 #
 # Then build it with ./build-image.sh miner.
 #
-# PUBLISH_ROOT defaults to WORK (/work); its out/bin supplies the binaries,
+# PUBLISH_ROOT defaults to the fixed host mount /work; its out/bin supplies the binaries,
 # out/miner supplies the checked source files, and imgctx/miner gets the context.
 # CONTEXT_ROOT and BUILT_BIN are derived paths, with conflicting environment
 # values refused. An explicit BUILT_TREE names an unchecked tree for which
@@ -33,7 +33,7 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-WORK="${WORK:-/work}"
+require_host_work || die "invalid WORK"
 PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
 printf 'publish root: %s\n' "$PUBLISH_ROOT"
 PRODUCER_DIR="$HERE/ark0/producer"
@@ -434,6 +434,16 @@ if [ "${1:-}" = "--self-test" ]; then
     exit 0
 fi
 
+# Scan and upload the same local snapshot of the producer inputs.
+upload="$(mktemp -d)"
+trap 'rm -rf -- "$upload"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$upload/demo"
+cp "$PRODUCER_DIR/ark0.py" "$PRODUCER_DIR/miner_loop.sh" "$upload/demo/"
+cp "$HERE/Dockerfile.miner" "$HERE/miner-entrypoint.sh" "$HERE/check-signer.sh" "$upload/"
+PRODUCER_DIR="$upload/demo"
+
 for f in ark0.py miner_loop.sh; do
     [ -r "$PRODUCER_DIR/$f" ] || die "$PRODUCER_DIR/$f is not readable"
 done
@@ -455,28 +465,10 @@ done
 
 ensure_workspace
 
-log "collecting the pieces already on the volume"
-# A shared publish lock covers input checks and copying in the helper pod.
-# Checks precede context removal and also cover the copied bytes.
-collect_miner_files "$MINER_SOURCE" "$BUILT_BIN" "$MINER_CTX" "$PUBLISH_ROOT" "$MINER_SOURCE_MODE"
-
-# The copy in the image context, streamed out of the pod into check-signer.sh
-# (Python, which the shell pod lacks). Dockerfile.miner checks the same file again
-# inside the image.
-log "checking the staged signer"
-check_streamed in_shell cat "$MINER_CTX/bin/signet-slh-sign" \
-    || die "the staged signet-slh-sign is not a release signer; not staging it"
-
-log "copying the producer scripts from ark0/producer"
-push_file "$PRODUCER_DIR/ark0.py" "$MINER_CTX/demo"
-push_file "$PRODUCER_DIR/miner_loop.sh" "$MINER_CTX/demo"
-
-log "copying the Dockerfile and the entry point"
-push_file "$HERE/Dockerfile.miner" "$MINER_CTX"
-push_file "$HERE/miner-entrypoint.sh" "$MINER_CTX"
-push_file "$HERE/check-signer.sh" "$MINER_CTX"
-
-finish_miner_context "$PUBLISH_ROOT" "$MINER_CTX"
+log "staging the published files and producer scripts"
+# One helper holds the exclusive root lock while it checks and copies inputs,
+# streams the staged signer to the host check, receives the producer tar, and
+# writes the final hashes. No second helper call can interleave these steps.
+collect_miner_files "$MINER_SOURCE" "$BUILT_BIN" "$MINER_CTX" "$PUBLISH_ROOT" "$MINER_SOURCE_MODE" "$upload"
 
 log "staged"
-in_shell sh -c 'find "$1" -maxdepth 3 -not -path "*/test_framework/*" | sort; du -sh "$1"' sh "$MINER_CTX"
