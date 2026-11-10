@@ -136,6 +136,17 @@ class AlertTests(unittest.TestCase):
         self.files["OBSERVE_LOG"].write_text("\n".join(rows) + "\n", encoding="utf-8")
         self.files["SOAK_LOG"].write_text(self.alert.iso(when) + " | 1 | 1 | 1 | FAIL\n", encoding="utf-8")
 
+    def ordinary_sample(self, offset=0, tips=("tip-a", "tip-b"), heights=None):
+        when = self.start + offset
+        heights = [str(74000 + offset // 600)] * 2 if heights is None else heights
+        fields = [self.alert.iso(when), *heights, *tips, "2", "2", "1", "0"] + ["Running"] * 3
+        fields += ["FAIL" if height == "ERR" or tip == "ERR" else "ok" for height, tip in zip(heights, tips)]
+        fields += ["ready:yes restarts:0"] * 3
+        with self.files["OBSERVE_LOG"].open("a", encoding="utf-8") as handle:
+            handle.write(" | ".join(fields) + "\n")
+        self.files["SOAK_LOG"].write_text(self.alert.iso(when) + " | 1 | 1 | 1 | ok\n", encoding="utf-8")
+        return when
+
     def evaluate(self, when, run_id=None):
         # Every scenario also exercises the unchanged ordinary alerts and heartbeat.
         self.ordinary_faults(when)
@@ -617,6 +628,86 @@ class AlertTests(unittest.TestCase):
         obs = self.alert.observations([" | ".join(fields), rows[1]])
         self.assertNotIn("split", self.alert.problems(obs, None, self.start))
 
+    def test_split_stays_firing_through_unreadable_samples_until_agreement(self):
+        gaps = [(("ERR", "tip-b"), None), (("tip-a", "ERR"), None), (("ERR", "ERR"), None),
+                (("tip", "tip"), ("ERR", "74002")), (("tip", "tip"), ("74002", "ERR")),
+                (("tip", "tip"), ("ERR", "ERR"))]
+        for tips, heights in gaps:
+            with self.subTest(tips=tips, heights=heights):
+                self.files["STATE"].unlink(missing_ok=True)
+                self.files["OBSERVE_LOG"].unlink(missing_ok=True)
+                self.post.reset_mock()
+                self.heartbeat.reset_mock()
+                for offset in (0, 600):
+                    when = self.ordinary_sample(offset)
+                    self.assertEqual(self.alert.main(["alert.py", "--ordinary-only"], now=when), 0)
+                self.assertEqual(self.post.call_count, 1)
+                self.assertIn("NEW split:", self.post.call_args.args[0])
+                self.assertEqual(set(self.state()["firing"]), {"split"})
+
+                self.restart()
+                when = self.ordinary_sample(1200, tips, heights)
+                self.assertEqual(self.alert.main(["alert.py", "--ordinary-only"], now=when), 0)
+                self.assertEqual(set(self.state()["firing"]), {"split"})
+                self.assertEqual(self.post.call_count, 1)
+                self.assertNotIn("observation problems cleared", self.post.call_args.args[0])
+
+                when = self.ordinary_sample(1800, ("tip", "tip"))
+                self.assertEqual(self.alert.main(["alert.py", "--ordinary-only"], now=when), 0)
+                self.assertEqual(self.post.call_count, 2)
+                self.assertIn("observation problems cleared", self.post.call_args.args[0])
+                self.assertIn("resolved: split", self.post.call_args.args[0])
+                self.assertEqual(self.state()["firing"], {})
+
+                when = self.ordinary_sample(2400, ("ERR", "tip-b"))
+                self.assertEqual(self.alert.main(["alert.py", "--ordinary-only"], now=when), 0)
+                self.assertEqual(self.post.call_count, 2)
+                self.assertEqual(self.state()["firing"], {})
+                self.assertEqual(self.heartbeat.call_count, 5)
+
+    def test_split_is_detected_across_alternating_unreadable_samples(self):
+        samples = [("tip-a", "tip-b"), ("ERR", "tip-b"), ("tip-a", "tip-b"),
+                   ("tip-a", "ERR"), ("tip-a", "tip-b"), ("ERR", "ERR")]
+        for run, tips in enumerate(samples):
+            with self.subTest(run=run):
+                when = self.ordinary_sample(run * 600, tips)
+                self.assertEqual(self.alert.main(["alert.py", "--ordinary-only"], now=when), 0)
+                obs = self.alert.observations(self.alert.tail(self.alert.OBSERVE_LOG))
+                found = self.alert.problems(obs, self.alert.tail(self.alert.SOAK_LOG), when)
+                self.assertEqual(set(found), {"split"} if run >= 2 else set())
+                self.assertEqual(self.post.call_count, 1 if run >= 2 else 0)
+                if run >= 2:
+                    self.assertEqual(set(self.state()["firing"]), {"split"})
+        self.assertIn("NEW split:", self.post.call_args.args[0])
+        for offset in (0, 1200):
+            self.assertIn(self.alert.iso(self.start + offset), self.post.call_args.args[0])
+        when = self.ordinary_sample(3600, ("tip", "tip"))
+        self.assertEqual(self.alert.main(["alert.py", "--ordinary-only"], now=when), 0)
+        self.assertEqual(self.post.call_count, 2)
+        self.assertIn("observation problems cleared", self.post.call_args.args[0])
+        self.assertIn("resolved: split", self.post.call_args.args[0])
+        self.assertEqual(self.state()["firing"], {})
+        self.assertEqual(self.heartbeat.call_count, 7)
+
+    def test_split_uses_and_dates_readable_samples_even_when_old(self):
+        first = self.ordinary_sample()
+        second = self.ordinary_sample(600)
+        when = self.ordinary_sample(24 * 3600, ("ERR", "tip-new"))
+        obs = self.alert.observations(self.alert.tail(self.alert.OBSERVE_LOG))
+        found = self.alert.problems(obs, self.alert.tail(self.alert.SOAK_LOG), when)
+        self.assertEqual(set(found), {"split"})
+        self.assertIn(self.alert.iso(first), found["split"])
+        self.assertIn(self.alert.iso(second), found["split"])
+        self.assertNotIn(self.alert.iso(when), found["split"])
+        self.assertIn("A 74001 tip-a, B 74001 tip-b", found["split"])
+        self.assertNotIn("ERR", found["split"])
+        self.assertFalse(self.files["STATE"].exists())
+        self.assertEqual(self.alert.main(["alert.py", "--ordinary-only"], now=when), 0)
+        self.assertEqual(self.post.call_count, 1)
+        self.assertIn("NEW split: " + found["split"], self.post.call_args.args[0])
+        self.assertEqual(set(self.state()["firing"]), {"split"})
+        self.assertEqual(self.heartbeat.call_count, 1)
+
     def test_ordinary_delivery_and_heartbeat_precede_block_key_failure(self):
         order = []
         self.alert.post = lambda message: order.append("post") or True
@@ -694,7 +785,7 @@ sys.exit(response["status"])
 ''', encoding="utf-8")
         fake.chmod(0o755)
         # Record the outer limit, then use coreutils itself. The fake client
-        # never sleeps; status 124 reports a timeout without waiting for one.
+        # never sleeps; status 137 models expiry with --signal=KILL.
         wrapper = self.bin / "timeout"
         wrapper.write_text('''#!/bin/sh
 printf '%s %s\\n' "$1" "$2" >> "$OBSERVE_TEST_ROOT/timeouts"
@@ -764,7 +855,7 @@ exec "$OBSERVE_TEST_TIMEOUT" "$@"
             ("A", "uptime"), ("B", "uptime")])
 
     def test_a_fails_first_wait_and_b_is_read_in_full(self):
-        for status in (1, 124):
+        for status in (1, 137):
             with self.subTest(status=status):
                 fields, calls = self.observe({"A:wait": status})
                 self.assert_line(fields, self.a_fields)
@@ -773,7 +864,7 @@ exec "$OBSERVE_TEST_TIMEOUT" "$@"
 
     def test_b_fails_at_each_read_and_keeps_earlier_fields(self):
         for index, method in enumerate(self.b_reads):
-            for status in (1, 124):
+            for status in (1, 137):
                 with self.subTest(method=method, status=status):
                     fields, calls = self.observe({"B:" + method: status})
                     self.assert_line(fields, self.b_fields[max(0, index - 1):])
@@ -782,7 +873,7 @@ exec "$OBSERVE_TEST_TIMEOUT" "$@"
 
     def test_a_fails_at_each_read_and_keeps_earlier_fields(self):
         for index, method in enumerate(self.a_reads[1:]):
-            for status in (1, 124):
+            for status in (1, 137):
                 with self.subTest(method=method, status=status):
                     fields, calls = self.observe({"A:" + method: status})
                     self.assert_line(fields, self.a_fields[index:])
@@ -791,7 +882,7 @@ exec "$OBSERVE_TEST_TIMEOUT" "$@"
 
     def test_both_fail_at_the_wait_or_after_it(self):
         for method in ("wait", "getblockcount"):
-            for status in (1, 124):
+            for status in (1, 137):
                 with self.subTest(method=method, status=status):
                     fields, calls = self.observe({"A:" + method: status, "B:" + method: status})
                     self.assert_line(fields, self.a_fields + self.b_fields)
@@ -800,7 +891,7 @@ exec "$OBSERVE_TEST_TIMEOUT" "$@"
                     self.assert_reads(calls, "B", expected)
 
     def test_failed_mempool_read_with_valid_json_is_err_and_skips_uptime(self):
-        for status in (1, 124):
+        for status in (1, 137):
             with self.subTest(status=status):
                 fields, calls = self.observe({"A:getmempoolinfo": status})
                 self.assert_line(fields, [8, 12])

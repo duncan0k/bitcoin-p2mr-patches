@@ -446,10 +446,13 @@ data:
         ref = at_or_before(obs, cur["ts"] - STALL)
         if ref is not None and cur["hA"] is not None and ref["hA"] is not None and cur["hA"] <= ref["hA"]:
             found["stall"] = "node A has been at height %d since %s or earlier" % (cur["hA"], iso(ref["ts"]))
-        if last2 and all(o["hA"] is not None and o["hB"] is not None
-                         and o["tA"] != "ERR" and o["tB"] != "ERR" and o["tA"] != o["tB"] for o in last2):
-            found["split"] = "the nodes are on different tips in the last two samples: A %d %s, B %d %s" % (
-                cur["hA"], cur["tA"], cur["hB"], cur["tB"])
+        # Unreadable comparisons neither establish nor clear a split.
+        readable = [o for o in obs if o["hA"] is not None and o["hB"] is not None
+                    and o["tA"] != "ERR" and o["tB"] != "ERR"][-2:]
+        if len(readable) == 2 and all(o["tA"] != o["tB"] for o in readable):
+            before, after = readable
+            found["split"] = "the nodes had different tips in both samples at %s and %s; latter sample: A %d %s, B %d %s" % (
+                iso(before["ts"]), iso(after["ts"]), after["hA"], after["tA"], after["hB"], after["tB"])
 
         if soak:
             f = [x.strip() for x in soak[-1].split(" | ")]

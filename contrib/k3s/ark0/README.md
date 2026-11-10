@@ -465,11 +465,18 @@ rather than whole operations.
 | `pod-<name>` | a node or the producer was not Running and ready in the last two samples |
 | `restart-<name>` | its restart count went up within the last hour |
 | `stall` | node A's height has not moved for 30 minutes |
-| `split` | both heights and tips were read and the tips differed in each of the last two samples; an `ERR` tip does not count |
+| `split` | the tips differ in each of the two most recent samples with both heights and both tips read |
 | `tips` | node A lists more chain tips than an hour earlier: a fork or a rejected block |
 | `soak` | the last line of `soak.log` is a failure, `dims FAIL` included |
 | `soak-stale` | `soak.log` has had no line for ten hours; the job runs every six and may take 3 h 20 min. A missing or empty `soak.log` counts once `observe.log` goes back further than that: the soak job derives its address index from the lines in `soak.log`, so the file is never rotated, and missing or empty means a new volume or a lost log |
 | `observe` | the newest observe line is more than 20 minutes old |
+
+`split` uses the samples already loaded from `observe.log`, skipping unreadable
+comparisons with no age limit on the readable pair. With fewer than two such
+samples it is not reported. Once reported, it persists through unreadable
+comparisons and clears when a later sample reads both heights and equal tips.
+Its message names both sample times so an old pair is not taken for the present
+state.
 
 A problem is posted when it appears, again every six hours while any lasts,
 and once more when the last one clears; `/observe/alert-state.json` holds what
@@ -666,14 +673,16 @@ heartbeat are checked throughout. A shell harness extracts the section from
 `# BEGIN OBSERVE READS` through `# END OBSERVE READS` and uses the command
 from the manifest's CronJob, replacing its script path with a temporary file.
 It puts a fake `bitcoin-cli` first in `PATH`, records calls and their outer
-limits, and uses a control file to answer, fail or report a timeout without
-sleeping. It checks the unchanged line, first-wait failures, failures at each
-node read, retained earlier fields, skipped later reads and a failed mempool
-read even when its output is valid JSON. Temporary paths include a missing
-ServiceAccount token, so the pod API follows its existing error path without
-a request. Split fixtures reject `ERR` tips beside good heights and still
-report two samples with different readable tips. It contacts no nodes, Slack
-or Kubernetes.
+limits, and uses a control file to answer, fail or report status 137 for a
+timeout without sleeping. It checks the unchanged line, first-wait failures,
+failures at each node read, retained earlier fields, skipped later reads and a
+failed mempool read even when its output is valid JSON. Temporary paths include
+a missing ServiceAccount token, so the pod API follows its existing error path
+without a request. Split fixtures reject `ERR` tips beside good heights when
+no earlier readable pair differs, detect splits across alternating unreadable
+samples, retain them through unreadable tips or heights, and clear them on a
+later readable agreement. An old pair is reported with its own times and
+heights. The suite contacts no nodes, Slack or Kubernetes.
 
 The webhook is optional; without it `alert.py` prints what it would have sent
 and records no delivery, so the first run after the Secret appears posts
