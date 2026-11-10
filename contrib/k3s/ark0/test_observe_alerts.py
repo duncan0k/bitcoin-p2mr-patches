@@ -11,6 +11,7 @@ All fingerprints and block hashes below are synthetic; there are no keys.
 import copy
 import json
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import types
@@ -85,7 +86,7 @@ class AlertTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         paths = {name: str(self.root / name.lower()) for name in
-                 ("OBSERVE_LOG", "SOAK_LOG", "BLOCKKEY_LOG", "PLAN", "STATE", "LOCK")}
+                 ("OBSERVE_LOG", "SOAK_LOG", "BLOCKKEY_LOG", "EVIDENCE", "PLAN", "STATE", "LOCK")}
         self.files = {name: Path(path) for name, path in paths.items()}
         replacement = patch.multiple(self.alert, **paths)
         replacement.start()
@@ -100,6 +101,8 @@ class AlertTests(unittest.TestCase):
         self.say = replacement.start()
         self.addCleanup(replacement.stop)
         self.start = self.alert.parse_ts("2026-11-09T00:00:00Z")
+        self.sequence = 0
+        self.files["EVIDENCE"].write_text(json.dumps(self.alert.empty_evidence()), encoding="utf-8")
 
     def plan(self, changes=None):
         self.files["PLAN"].write_text(json.dumps({"version": 1, "changes": [entry()] if changes is None else changes}),
@@ -107,11 +110,13 @@ class AlertTests(unittest.TestCase):
 
     def sample(self, offset, a=None, b=None, collect=True):
         when = self.start + offset
+        self.sequence += 1
         a = success(info(74000 + offset // 600)) if a is None else a
         b = copy.deepcopy(a) if b is None else b
         if collect:
             with self.files["BLOCKKEY_LOG"].open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps({"utc": self.alert.iso(when), "A": a, "B": b}) + "\n")
+                handle.write(json.dumps({"sequence": self.sequence, "utc": self.alert.iso(when),
+                                         "A": a, "B": b}) + "\n")
         height = str(74000 + offset // 600)
         fields = [self.alert.iso(when), height, height, "same-tip", "same-tip", "2", "2", "1", "0",
                   "Running", "Running", "Running", "ok", "ok"] + ["ready:yes restarts:0"] * 3
@@ -120,9 +125,10 @@ class AlertTests(unittest.TestCase):
         self.files["SOAK_LOG"].write_text(self.alert.iso(when) + " | 1 | 1 | 1 | ok\n", encoding="utf-8")
         return when
 
-    def evaluate(self, when, status=0, run_utc=None):
+    def evaluate(self, when, status=0, run_utc=None, run_sequence=None):
         before = len(self.post.call_args_list)
         argv = ["alert.py", "--blockkey-run", self.alert.iso(when) if run_utc is None else run_utc,
+                "--blockkey-sequence", str(self.sequence if run_sequence is None else run_sequence),
                 "--blockkey-status", str(status)]
         self.assertEqual(self.alert.main(argv, now=when), 0)
         messages = "\n".join(call.args[0] for call in self.post.call_args_list[before:])
@@ -131,6 +137,15 @@ class AlertTests(unittest.TestCase):
 
     def state(self):
         return json.loads(self.files["STATE"].read_text(encoding="utf-8"))
+
+    def evidence(self):
+        return json.loads(self.files["EVIDENCE"].read_text(encoding="utf-8"))
+
+    def node_evidence(self, node="A"):
+        samples = [entry["samples"][node] for entry in self.evidence()["entries"].values()
+                   if node in entry["samples"]]
+        self.assertEqual(len(samples), 1)
+        return samples[0]
 
     def restart(self):
         """A new process must recover evidence from the persisted files."""
@@ -452,17 +467,17 @@ class AlertTests(unittest.TestCase):
             self.assertIn("blockkey-unplanned-A: CRITICAL", text)
             self.assertNotIn("resolved: blockkey-unplanned", text)
         self.assertIn("resolved:", self.evaluate(self.sample(1800)))
-        self.assertEqual(self.state()["blockkeys"]["unplanned"], {})
+        self.assertEqual(self.evidence()["entries"], {})
 
     def retain_unplanned(self, unreadable):
         self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
-        original = self.state()["blockkeys"]["unplanned"]["A"]
+        original = self.node_evidence()
         self.files["BLOCKKEY_LOG"].write_text("", encoding="utf-8")
         self.restart()
         text = self.evaluate(self.sample(600, unreadable, failure()))
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)
         self.assertNotIn("resolved: blockkey-unplanned", text)
-        self.assertEqual(self.state()["blockkeys"]["unplanned"]["A"], original)
+        self.assertEqual(self.node_evidence(), original)
         self.files["BLOCKKEY_LOG"].write_text("", encoding="utf-8")
         self.restart()
         for offset in (1200, 1800):
@@ -472,7 +487,7 @@ class AlertTests(unittest.TestCase):
         text = self.evaluate(self.sample(2400, success(info(75001)), failure()))
         self.assertIn("resolved:", text)
         self.assertIn("blockkey-unplanned-A", text.partition("resolved:")[2])
-        self.assertEqual(self.state()["blockkeys"]["unplanned"], {})
+        self.assertEqual(self.evidence()["entries"], {})
 
     def test_unreadable_anchor_null_does_not_resolve_unplanned(self):
         value = info(75001)
@@ -500,7 +515,7 @@ class AlertTests(unittest.TestCase):
     def test_clock_step_back_still_records_a_higher_unplanned_tip(self):
         self.evaluate(self.sample(600, success(info(75000, pending())), failure()))
         self.evaluate(self.sample(300, success(info(75001, pending())), failure()))
-        self.assertEqual(self.state()["blockkeys"]["unplanned"]["A"]["tip_height"], 75001)
+        self.assertEqual(self.node_evidence()["tip_height"], 75001)
         self.restart()
         text = self.evaluate(self.sample(900, success(info(75000)), failure()))
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)
@@ -508,7 +523,7 @@ class AlertTests(unittest.TestCase):
     def test_lower_pending_does_not_reduce_the_recovery_height(self):
         self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
         self.evaluate(self.sample(600, success(info(74000, pending())), failure()))
-        evidence = self.state()["blockkeys"]["unplanned"]["A"]
+        evidence = self.node_evidence()
         self.assertEqual(evidence["tip_height"], 75000)
         self.assertEqual(evidence["tip_hash"], digest(75000))
         self.files["BLOCKKEY_LOG"].write_text("", encoding="utf-8")
@@ -522,7 +537,7 @@ class AlertTests(unittest.TestCase):
         self.restart()
         text = self.evaluate(self.sample(1200, success(info(74999)), failure()))
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)
-        self.assertEqual(self.state()["blockkeys"]["unplanned"]["A"]["tip_height"], 75000)
+        self.assertEqual(self.node_evidence()["tip_height"], 75000)
 
     def test_real_reorg_removing_unplanned_change_resolves_once(self):
         changed = info(75000, pending())
@@ -534,7 +549,7 @@ class AlertTests(unittest.TestCase):
         reorganized["tip_hash"] = digest(99)
         text = self.evaluate(self.sample(600, success(reorganized), failure()))
         self.assertIn("resolved: blockkey-unplanned-A", text)
-        self.assertEqual(self.state()["blockkeys"]["unplanned"], {})
+        self.assertEqual(self.evidence()["entries"], {})
         self.assertEqual(self.evaluate(self.sample(1200, success(reorganized), failure())), "")
 
     def test_full_plan_can_resolve_at_the_same_validated_tip(self):
@@ -543,7 +558,7 @@ class AlertTests(unittest.TestCase):
         self.plan()
         text = self.evaluate(self.sample(600, success(changed), failure()))
         self.assertIn("resolved: blockkey-unplanned-A", text)
-        self.assertEqual(self.state()["blockkeys"]["unplanned"], {})
+        self.assertEqual(self.evidence()["entries"], {})
 
     def test_new_plan_cannot_use_old_state_to_clear_an_unreadable_node(self):
         self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
@@ -565,16 +580,325 @@ class AlertTests(unittest.TestCase):
         self.post.return_value = True
         text = self.evaluate(self.sample(1200, failure(), failure()))
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)
-        self.assertEqual(self.state()["blockkeys"]["unplanned"]["A"]["tip_height"], 75000)
+        self.assertEqual(self.node_evidence()["tip_height"], 75000)
 
-    def test_legacy_unplanned_evidence_is_not_discarded(self):
-        evidence = {k: entry()[k] for k in ("effective_height", "record_sha256")}
-        self.files["STATE"].write_text(json.dumps({"blockkeys": {"unplanned": {"A": evidence}}}),
-                                      encoding="utf-8")
-        text = self.evaluate(self.sample(0, success(info()), failure()))
+    def test_delivery_state_loss_cannot_reclassify_evidence_using_a_new_plan(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        original = self.node_evidence()
+        self.plan()
+        for offset, damage in ((600, None), (1200, "{broken"), (1800, "[" * 2000 + "0" + "]" * 2000)):
+            with self.subTest(damage=damage):
+                if damage is None:
+                    self.files["STATE"].unlink()
+                else:
+                    self.files["STATE"].write_text(damage, encoding="utf-8")
+                self.restart()
+                text = self.evaluate(self.sample(offset, failure(), failure()))
+                self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+                self.assertNotIn("resolved: blockkey-unplanned", text)
+                self.assertNotIn("blockkey-evidence: ERROR", text)
+                self.assertEqual(self.node_evidence(), original)
+                self.assertNotIn("unplanned", self.state()["blockkeys"])
+
+    def test_evidence_loss_rebuilds_pending_even_if_the_current_plan_approves_it(self):
+        self.plan()
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.assertEqual(self.evidence()["entries"], {})
+        for offset, damage in ((600, None), (1200, "{broken"), (1800, "[" * 2000 + "0" + "]" * 2000)):
+            with self.subTest(damage=damage is None):
+                self.files["STATE"].unlink(missing_ok=True)
+                if damage is None:
+                    self.files["EVIDENCE"].unlink()
+                else:
+                    self.files["EVIDENCE"].write_text(damage, encoding="utf-8")
+                self.restart()
+                text = self.evaluate(self.sample(offset, failure(), failure()))
+                self.assertIn("blockkey-evidence: ERROR", text)
+                self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+                self.assertNotIn("resolved: blockkey-unplanned", text)
+                self.assertEqual(self.node_evidence()["sequence"], 1)
+        text = self.evaluate(self.sample(2400, success(info(74000, pending())), failure()))
+        self.assertIn("blockkey-unplanned-A", text.partition("resolved:")[2])
+        self.assertEqual(self.evidence()["entries"], {})
+
+    def test_unreadable_evidence_rebuilds_without_suppressing_other_alerts(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.plan()
+        when = self.sample(3600, failure(), failure())
+        self.ordinary_faults(when)
+        original_open = open
+
+        def unreadable(path, *args, **kwargs):
+            if str(path) == self.alert.EVIDENCE:
+                raise PermissionError("unreadable evidence")
+            return original_open(path, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=unreadable):
+            text = self.evaluate(when)
+        self.assertIn("blockkey-evidence: ERROR", text)
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)
-        text = self.evaluate(self.sample(600, success(info(80000)), failure()))
+        self.assert_ordinary_faults(text)
+
+    def test_missing_evidence_and_log_are_reported_and_recovery_is_not_invented(self):
+        self.files["EVIDENCE"].unlink()
+        when = self.sample(0, collect=False)
+        text = self.evaluate(when, status=1)
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertIn("blockkey-collection: ERROR", text)
+        self.assertEqual(self.evidence()["entries"], {})
+
+    def test_unreadable_log_does_not_commit_an_empty_rebuild(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.files["EVIDENCE"].unlink()
+        when = self.sample(600, failure(), failure())
+        with patch.object(self.alert, "read_blockkeys", side_effect=PermissionError("unreadable log")):
+            text = self.evaluate(when)
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertIn("blockkey-collection: ERROR", text)
+        self.assertFalse(self.files["EVIDENCE"].exists())
+        text = self.evaluate(self.sample(1200, failure(), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertEqual(self.node_evidence()["sequence"], 1)
+
+    def test_rebuild_reads_evidence_outside_the_old_log_tail(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.plan()
+        with self.files["BLOCKKEY_LOG"].open("a", encoding="utf-8") as handle:
+            for index in range(12):
+                self.sequence += 1
+                sample = {"sequence": self.sequence, "utc": self.alert.iso(self.start + (index + 1) * 600),
+                          "A": failure(), "B": failure(), "padding": "x" * 100000}
+                handle.write(json.dumps(sample) + "\n")
+        self.assertGreater(self.files["BLOCKKEY_LOG"].stat().st_size, 1024 * 1024)
+        self.files["EVIDENCE"].unlink()
+        self.files["STATE"].unlink()
+        text = self.evaluate(self.sample(7800, failure(), failure()))
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertEqual(self.node_evidence()["sequence"], 1)
+
+    def test_healthy_history_does_not_clear_a_surviving_ledger(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.sample(600, success(info(75001)), failure())
+        self.restart()
+        text = self.evaluate(self.sample(1200, failure(-28), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
+
+    def test_clock_rollback_recovery_survives_restart_rpc_failure_and_ledger_loss(self):
+        self.evaluate(self.sample(600, success(info(75000, pending())), failure()))
+        text = self.evaluate(self.sample(300, success(info(75001)), failure()))
         self.assertIn("resolved: blockkey-unplanned-A", text)
+        self.assertEqual(self.evidence()["entries"], {})
+        self.assertEqual(self.evidence()["sequence"], 2)
+        self.restart()
+        text = self.evaluate(self.sample(900, failure(-28), failure()))
+        self.assertNotIn("blockkey-unplanned", text)
+        self.assertEqual(self.evidence()["entries"], {})
+        self.files["EVIDENCE"].unlink()
+        self.files["STATE"].unlink()
+        self.restart()
+        text = self.evaluate(self.sample(1200, failure(-28), failure()))
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertNotIn("blockkey-unplanned", text)
+        self.assertEqual(self.evidence()["entries"], {})
+
+    def test_current_approval_has_no_tip_height_condition(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.plan()
+        text = self.evaluate(self.sample(600, success(info(74000, pending())), failure()))
+        self.assertIn("resolved: blockkey-unplanned-A", text)
+        self.assertEqual(self.evidence()["entries"], {})
+
+    def test_current_plan_approval_still_requires_a_readable_validated_node(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        original = self.node_evidence()
+        self.plan()
+        for index, fault in enumerate(("state", "height", "error", "migration")):
+            with self.subTest(fault=fault):
+                value = info(74000, pending())
+                if fault == "state":
+                    value["anchor"]["state"] = "missing"
+                elif fault == "height":
+                    value["anchor"]["created_height"] = None
+                elif fault == "error":
+                    value["anchor"]["error"] = "anchor unreadable"
+                else:
+                    value["migration"]["validated"] = False
+                text = self.evaluate(self.sample((index + 1) * 600, success(value), failure()))
+                self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+                self.assertNotIn("resolved: blockkey-unplanned", text)
+                self.assertEqual(self.node_evidence(), original)
+
+    def test_new_plan_cannot_replay_an_old_pending_to_approve_it(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.sample(600, success(info(75000, pending())), failure())
+        self.plan()
+        self.restart()
+        text = self.evaluate(self.sample(1200, failure(), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
+
+    def test_another_node_cannot_clear_the_nodes_evidence(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.plan()
+        text = self.evaluate(self.sample(600, failure(), success(info(75001))))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned-A", text)
+        self.assertEqual(self.node_evidence()["tip_height"], 75000)
+
+    def test_lower_reorganization_retains_evidence_until_a_same_height_replacement(self):
+        changed = info(75000, pending())
+        changed["anchor"].update(outpoint=digest(90) + ":0", created_height=74900)
+        self.evaluate(self.sample(0, success(changed), failure()))
+        reorganized = info(74950)
+        reorganized["tip_hash"] = digest(99)
+        text = self.evaluate(self.sample(600, success(reorganized), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertEqual(self.node_evidence()["tip_height"], 75000)
+        self.files["EVIDENCE"].unlink()
+        self.restart()
+        text = self.evaluate(self.sample(1200, failure(-28), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        reorganized = info(75000)
+        reorganized["tip_hash"] = digest(100)
+        text = self.evaluate(self.sample(1800, success(reorganized), failure()))
+        self.assertIn("blockkey-unplanned-A", text.partition("resolved:")[2])
+        self.assertEqual(self.evidence()["entries"], {})
+
+    def test_records_and_anchors_have_independent_entries(self):
+        first = info(75000, pending())
+        self.evaluate(self.sample(0, success(first), failure()))
+        second = copy.deepcopy(first)
+        second["pending"]["record_sha256"] = digest(20)
+        second["tip_height"], second["tip_hash"] = 75001, digest(75001)
+        self.evaluate(self.sample(600, success(second), failure()))
+        third = copy.deepcopy(second)
+        third["anchor"]["outpoint"] = digest(90) + ":0"
+        third["tip_height"], third["tip_hash"] = 75002, digest(75002)
+        self.evaluate(self.sample(1200, success(third), failure()))
+        self.assertEqual(len(self.evidence()["entries"]), 3)
+        self.plan([{**entry(), "record_sha256": digest(20)}])
+        text = self.evaluate(self.sample(1800, success(third), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned-A", text)
+        self.assertEqual(len(self.evidence()["entries"]), 2)
+        self.assertTrue(all(item["anchor"] == first["anchor"]["outpoint"]
+                            for item in self.evidence()["entries"].values()))
+
+    def test_node_approval_does_not_clear_the_other_nodes_evidence(self):
+        self.evaluate(self.sample(0, success(info(75000, pending()))))
+        self.plan()
+        text = self.evaluate(self.sample(600, success(info(74000, pending())), failure()))
+        self.assertIn("blockkey-unplanned-B: CRITICAL", text)
+        self.assertIn("blockkey-unplanned-A", text.partition("resolved:")[2])
+        remaining = next(iter(self.evidence()["entries"].values()))
+        self.assertEqual(set(remaining["samples"]), {"B"})
+
+    def test_evidence_is_saved_even_when_no_webhook_is_configured(self):
+        self.post.return_value = None
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.assertFalse(self.files["STATE"].exists())
+        self.assertEqual(self.node_evidence()["sequence"], 1)
+        self.files["BLOCKKEY_LOG"].write_text("", encoding="utf-8")
+        self.plan()
+        self.restart()
+        text = self.evaluate(self.sample(600, failure(), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+
+    def test_failed_evidence_commit_cannot_announce_recovery(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        original = self.evidence()
+        self.plan()
+        original_replace = self.alert.os.replace
+
+        def fail_evidence(source, target):
+            if target == self.alert.EVIDENCE:
+                raise OSError("cannot commit evidence")
+            return original_replace(source, target)
+
+        with patch.object(self.alert.os, "replace", side_effect=fail_evidence):
+            text = self.evaluate(self.sample(600, success(info(74000, pending())), failure()))
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
+        self.assertEqual(self.evidence(), original)
+
+    def test_evidence_commit_syncs_file_then_renames_then_syncs_directory(self):
+        calls = []
+        original_sync, original_replace = self.alert.os.fsync, self.alert.os.replace
+
+        def sync(fd):
+            calls.append("directory" if stat.S_ISDIR(self.alert.os.fstat(fd).st_mode) else "file")
+            original_sync(fd)
+
+        def replace(source, target):
+            calls.append("replace")
+            original_replace(source, target)
+
+        with patch.object(self.alert.os, "fsync", side_effect=sync), \
+                patch.object(self.alert.os, "replace", side_effect=replace):
+            self.assertTrue(self.alert.save_evidence(self.alert.empty_evidence()))
+        self.assertEqual(calls, ["file", "replace", "directory"])
+
+    def test_deeply_nested_plan_is_isolated_and_other_alerts_still_work(self):
+        self.files["PLAN"].write_text("[" * 2000 + "0" + "]" * 2000, encoding="utf-8")
+        when = self.sample(0, success(info(change=pending())))
+        self.ordinary_faults(when)
+        text = self.evaluate(when)
+        self.assertIn("blockkey-plan: ERROR", text)
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assert_ordinary_faults(text)
+        self.assertEqual(self.heartbeat.call_count, 1)
+
+    def test_deeply_nested_plan_stays_silent_without_either_rpc(self):
+        self.files["PLAN"].write_text("[" * 2000 + "0" + "]" * 2000, encoding="utf-8")
+        self.files["EVIDENCE"].unlink()
+        when = self.sample(0, failure(), failure())
+        self.ordinary_faults(when)
+        with patch.object(self.alert, "load_plan", side_effect=AssertionError("must not read a plan")):
+            text = self.evaluate(when)
+        self.assertNotIn("blockkey-", text)
+        self.assert_ordinary_faults(text)
+        self.assertEqual(self.heartbeat.call_count, 1)
+
+    def test_every_plan_read_exception_is_isolated(self):
+        for index, error in enumerate((PermissionError, RecursionError, RuntimeError, MemoryError)):
+            with self.subTest(error=error.__name__):
+                self.files["STATE"].unlink(missing_ok=True)
+                when = self.sample(index * 600)
+                self.ordinary_faults(when)
+                with patch.object(self.alert, "load_plan", side_effect=error("plan failed")):
+                    text = self.evaluate(when)
+                self.assertIn("blockkey-plan: ERROR", text)
+                self.assert_ordinary_faults(text)
+
+    def test_sequence_gap_breaks_consecutive_rules(self):
+        blocked = info()
+        blocked["blocked_on_intent"] = {"hash": digest(50), "height": 79999}
+        self.evaluate(self.sample(0, success(blocked)))
+        self.sequence += 1
+        text = self.evaluate(self.sample(600, success(blocked)))
+        self.assertNotIn("blockkey-blocked-", text)
+        text = self.evaluate(self.sample(1200, success(blocked)))
+        self.assertIn("blockkey-blocked-A: WARNING", text)
+
+    def test_current_sample_requires_its_exact_sequence(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        when = self.sample(600, success(info(75001)), failure())
+        text = self.evaluate(when, run_sequence=self.sequence - 1)
+        self.assertIn("blockkey-collection: ERROR", text)
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
+
+    def test_duplicate_or_regressing_sequence_cannot_clear_evidence(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.sequence = 0
+        text = self.evaluate(self.sample(600, success(info(75001)), failure()))
+        self.assertIn("blockkey-data: ERROR", text)
+        self.assertIn("blockkey-collection: ERROR", text)
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
 
     def test_failed_collection_is_visible_and_ordinary_alerts_work(self):
         self.assertEqual(self.evaluate(self.sample(0)), "")
@@ -616,14 +940,7 @@ class AlertTests(unittest.TestCase):
     def test_unreadable_blockkey_log_does_not_stop_ordinary_alerts(self):
         when = self.sample(0)
         self.ordinary_faults(when)
-        original_tail = self.alert.tail
-
-        def unreadable(path, *args):
-            if path == self.alert.BLOCKKEY_LOG:
-                raise PermissionError("unreadable block key log")
-            return original_tail(path, *args)
-
-        with patch.object(self.alert, "tail", side_effect=unreadable):
+        with patch.object(self.alert, "read_blockkeys", side_effect=PermissionError("unreadable block key log")):
             text = self.evaluate(when)
         self.assertIn("blockkey-collection: ERROR", text)
         self.assert_ordinary_faults(text)
@@ -676,14 +993,14 @@ class AlertTests(unittest.TestCase):
 
     def test_malformed_latest_keeps_evidence_across_restart_and_rpc_failure(self):
         self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
-        original = self.state()["blockkeys"]["unplanned"]["A"]
+        original = self.node_evidence()
         self.files["BLOCKKEY_LOG"].write_text('{"utc":', encoding="utf-8")
         self.restart()
         text = self.evaluate(self.sample(600, collect=False))
         self.assertIn("blockkey-data: ERROR", text)
         self.assertIn("blockkey-collection: ERROR", text)
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)
-        self.assertEqual(self.state()["blockkeys"]["unplanned"]["A"], original)
+        self.assertEqual(self.node_evidence(), original)
         self.files["BLOCKKEY_LOG"].write_text("", encoding="utf-8")
         self.restart()
         text = self.evaluate(self.sample(1200, failure(-28), failure()))
@@ -755,10 +1072,15 @@ class AlertTests(unittest.TestCase):
 class ProbeTests(unittest.TestCase):
     def setUp(self):
         # Load the helper definitions from the deployed shell's Python heredoc.
-        source = script("observe.sh").split('python3 - "$ts" <<\'PY\' || blockkey_status=$?\n', 1)[1]
-        source = source.split('sample = {"utc": sys.argv[1]', 1)[0]
+        source = script("observe.sh").split('blockkey_sequence="$(python3 - "$ts" <<\'PY\'\n', 1)[1]
+        source = source.split("print(collect(sys.argv[1]))", 1)[0]
         self.probe = types.ModuleType("deployed_probe")
         exec(compile(source, str(MANIFEST) + ":observe.sh", "exec"), self.probe.__dict__)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        for name in ("BLOCKKEY_LOG", "SEQUENCE", "SEQUENCE_LOCK", "EVIDENCE"):
+            setattr(self.probe, name, str(self.root / name.lower()))
 
     def test_cli_method_not_found_code_is_preserved_without_stderr(self):
         result = self.probe.failure("error code: -32601\nerror message:\nMethod not found\n", 89)
@@ -787,13 +1109,74 @@ class ProbeTests(unittest.TestCase):
                 # Python collector or contacting a node.
                 stub = ('ts=2026-11-09T00:00:00Z\n'
                         'python3() {\n'
-                        '    if [ "$1" = "-" ]; then return %d; fi\n'
+                        '    if [ "$1" = "-" ]; then\n'
+                        '        if [ %d -eq 0 ]; then printf "7\\n"; fi\n'
+                        '        return %d\n'
+                        '    fi\n'
                         '    printf "%%s\\n" "$@"\n'
-                        '}\n') % status
+                        '}\n') % (status, status)
                 call = subprocess.run(["sh", "-c", stub + section], capture_output=True, text=True, check=True)
                 self.assertEqual(call.stdout.splitlines(),
                                  ["/script/alert.py", "--blockkey-run", "2026-11-09T00:00:00Z",
+                                  "--blockkey-sequence", "7" if status == 0 else "0",
                                   "--blockkey-status", str(status)])
+
+    def test_counter_orders_samples_even_when_the_clock_moves_backwards(self):
+        with patch.object(self.probe, "result", return_value=failure()):
+            self.assertEqual(self.probe.collect("2026-11-09T00:10:00Z"), 1)
+            self.assertEqual(self.probe.collect("2026-11-09T00:05:00Z"), 2)
+        self.assertEqual(json.loads(Path(self.probe.SEQUENCE).read_text(encoding="utf-8")), 2)
+        samples = [json.loads(line) for line in Path(self.probe.BLOCKKEY_LOG).read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([sample["sequence"] for sample in samples], [1, 2])
+        self.assertGreater(samples[0]["utc"], samples[1]["utc"])
+
+    def test_failed_collection_reserves_a_number_without_reusing_it(self):
+        with patch.object(self.probe, "result", side_effect=OSError("collection interrupted")):
+            with self.assertRaises(OSError):
+                self.probe.collect("2026-11-09T00:00:00Z")
+        self.assertEqual(json.loads(Path(self.probe.SEQUENCE).read_text(encoding="utf-8")), 1)
+        self.assertFalse(Path(self.probe.BLOCKKEY_LOG).exists())
+        with patch.object(self.probe, "result", return_value=failure()):
+            self.assertEqual(self.probe.collect("2026-11-09T00:10:00Z"), 2)
+        sample = json.loads(Path(self.probe.BLOCKKEY_LOG).read_text(encoding="utf-8"))
+        self.assertEqual(sample["sequence"], 2)
+
+    def test_counter_loss_or_corruption_never_restarts_numbering(self):
+        with patch.object(self.probe, "result", return_value=failure()):
+            self.probe.collect("2026-11-09T00:00:00Z")
+        for damage in (None, "{broken", "true", "0"):
+            with self.subTest(damage=damage):
+                if damage is None:
+                    Path(self.probe.SEQUENCE).unlink()
+                else:
+                    Path(self.probe.SEQUENCE).write_text(damage, encoding="utf-8")
+                with patch.object(self.probe, "result") as rpc:
+                    with self.assertRaises(ValueError):
+                        self.probe.collect("2026-11-09T00:10:00Z")
+                rpc.assert_not_called()
+
+    def test_counter_is_synced_before_probing_and_log_is_synced_afterwards(self):
+        calls = []
+        original_sync, original_replace = self.probe.os.fsync, self.probe.os.replace
+
+        def sync(fd):
+            calls.append("directory" if stat.S_ISDIR(self.probe.os.fstat(fd).st_mode) else "file")
+            original_sync(fd)
+
+        def replace(source, target):
+            calls.append("replace")
+            original_replace(source, target)
+
+        def rpc(node):
+            self.assertEqual(json.loads(Path(self.probe.SEQUENCE).read_text(encoding="utf-8")), 1)
+            self.assertEqual(calls, ["file", "replace", "directory"])
+            return failure()
+
+        with patch.object(self.probe.os, "fsync", side_effect=sync), \
+                patch.object(self.probe.os, "replace", side_effect=replace), \
+                patch.object(self.probe, "result", side_effect=rpc):
+            self.assertEqual(self.probe.collect("2026-11-09T00:00:00Z"), 1)
+        self.assertEqual(calls, ["file", "replace", "directory", "file", "directory"])
 
     def test_probe_recovers_intent_from_hash_pinned_headers(self):
         value = info(80000)
