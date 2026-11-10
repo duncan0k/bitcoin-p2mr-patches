@@ -1,7 +1,7 @@
 From 3f6d96fcd2351a2fc47a3e9b0d49dd631826b4e1 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 13:44:10 -0700
-Subject: [PATCH 149/164] test: define set_test_params in the block key IPC and
+Subject: [PATCH 149/167] test: define set_test_params in the block key IPC and
  reorganization tests
 
 The test framework requires every BitcoinTestFramework subclass to define set_test_params

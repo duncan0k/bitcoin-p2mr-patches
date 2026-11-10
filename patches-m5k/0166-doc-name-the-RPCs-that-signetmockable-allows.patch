@@ -1,0 +1,26 @@
+From c11201beb18eaa66a53862473243eefbe68b2ac2 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Tue, 10 Nov 2026 01:27:26 -0700
+Subject: [PATCH 166/167] doc: name the RPCs that -signetmockable allows
+
+It allows setmocktime, mockscheduler and addconnection.
+---
+ src/chainparamsbase.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/chainparamsbase.cpp b/src/chainparamsbase.cpp
+index f762d1c..2ed4990 100644
+--- a/src/chainparamsbase.cpp
++++ b/src/chainparamsbase.cpp
+@@ -32,7 +32,7 @@ void SetupChainParamsBaseOptions(ArgsManager& argsman)
+     argsman.AddArg("-signetlatticetripwire=<height>@<txid:vout>[,<txid:vout>...]", "Execute P2MR leaves of leaf version 0xe2 from <height> (at least 1) on, their elliptic curve signature checks following the tripwire of leaf version 0xe0, and from there fail their OP_CHECKMLDSA44 checks with a non-empty signature in every block whose parent leaves one of these lattice tripwire outputs missing: spent, never created, or created at or above <height>; see doc/p2mr-lattice-tripwire.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. On a signet it requires -signetchallenge, -signetmldsa44, -signettripwire and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code; on regtest it sets the height of p2mr_lattice_tripwire, which must be at or above those of p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s (only for signet and regtest networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetstanding=<height>@<txid:vout>[,<txid:vout>...]@<txid:vout>[,<txid:vout>...]", "Execute P2MR leaves of leaf version 0xe4 from <height> (at least 1) on, and from there fail their elliptic curve signature checks in every block whose parent leaves one of the first list of tripwire outputs missing, and their OP_CHECKMLDSA44 checks with a non-empty signature in every block whose parent leaves one of the second list missing: spent, never created, or created at or above <height>; see doc/p2mr-standing.md. The outputs may also be tripwire outputs of -signettripwire or -signetlatticetripwire. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. On a signet it requires -signetchallenge, -signetmldsa44, -signettripwire and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code; on regtest it sets the height of p2mr_standing, which must be at or above those of p2mr_mldsa44, p2mr_tripwire and p2mr_slhdsa128s (only for signet and regtest networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+     argsman.AddArg("-signetblockkeys=<height>@<txid>:<vout>,<cold pubkey>[,<min_delay>,<max_delay>]", "From <height> on, check the ML-DSA-44 and SLH-DSA-SHA2-128s block signatures against the keys in force, which follow a key anchor starting at <txid>:<vout>, an output created below <height> to the anchor script of <cold pubkey> (32 bytes, hex), and require every block to refer to the current key anchor; a key change, which only the cold key can make, lands between <min_delay> and <max_delay> blocks after the block that holds it (by default 1920 and 20160); see doc/signet-blockkeys.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. Requires -signetchallenge, and -signetpqblock, -signetslhblock and -signetslhdsa128s at or below <height>, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+-    argsman.AddArg("-signetmockable", "Allow setmocktime, mockscheduler and addconnection, as on regtest, for testing. Requires -signetchallenge, and is refused on the default signet and the Ark-0 signet (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
++    argsman.AddArg("-signetmockable", "Allow the setmocktime, mockscheduler and addconnection RPCs, as on regtest, for testing. Requires -signetchallenge, and is refused on the default signet and the Ark-0 signet (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+     argsman.AddArg("-signetslhdsa128s=<height>", "Execute OP_CHECKSLHDSA128S in P2MR leaves from <height> (at least 1) on; see doc/p2mr-slhdsa128s.md. This is a consensus rule of the network: every node must use the same value before the chain reaches <height>. Requires -signetchallenge, and is refused on the Ark-0 signet, whose rules are fixed in the code (only for signet networks)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+ }
+ 
+-- 
+2.49.0.windows.1
+

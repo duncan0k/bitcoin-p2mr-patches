@@ -1,7 +1,7 @@
 From ecef2b6ad2a72cf4b93b1cc0f1156346c2fe785e Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 09:53:39 -0700
-Subject: [PATCH 137/164] test: add feature_signet_blockkeys.py
+Subject: [PATCH 137/167] test: add feature_signet_blockkeys.py
 
 On a custom signet with -signetblockkeys: blocks below the height of the rules with and without a reference, the reference from that height on, block templates and proposals, rejected references and key changes, a key change that cancels, a landing, both ways a change lapses, a landing block forged with keys the intent block did not announce, and a restart.
 ---

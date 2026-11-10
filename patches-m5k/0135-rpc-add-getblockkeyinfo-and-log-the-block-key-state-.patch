@@ -1,7 +1,7 @@
 From 341e6e7e3c469054663f57bfcd9eecea7f740c27 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 09:53:39 -0700
-Subject: [PATCH 135/164] rpc: add getblockkeyinfo, and log the block key state
+Subject: [PATCH 135/167] rpc: add getblockkeyinfo, and log the block key state
  at startup
 
 getblockkeyinfo reports the parameters of the block key rules as the consensus code has them, the key anchor, the keys for the next block and what the next block may or must do about a key change, the pending change, whether the chain state was built under these rules, and the intent block the next downloads wait for. It uses the functions the consensus checks use. A node with these rules logs the same state at startup.

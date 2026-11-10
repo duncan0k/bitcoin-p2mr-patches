@@ -1,0 +1,355 @@
+From 7b4294fceec5506fa11473f92441e89bd5852399 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Tue, 10 Nov 2026 01:27:26 -0700
+Subject: [PATCH 165/167] validation: a refusal before storing that depends on
+ the clock is not recorded, and an import reports the blocks it leaves waiting
+ for an intent block
+
+The validity test that runs before a child of the tip is stored repeats the
+contextual header checks, the limit on a block time in the future among
+them. A header accepted earlier fails that limit if the node's clock has
+gone back since, and the failure was recorded like any other: the block
+stayed invalid after the clock was right again, until reconsiderblock.
+
+Record a failure before storing only when it is a property of the block.
+A block refused for its time, or without a result, is not stored and not
+marked, and is accepted when it is offered again.
+
+An import now also warns, for each intent block, about the blocks that a
+file leaves waiting for it, and says to import the file again.
+---
+ doc/signet-blockkeys.md                       |  23 +++-
+ src/node/blockstorage.cpp                     |   2 +-
+ src/validation.cpp                            |  18 ++-
+ src/validation.h                              |   9 +-
+ .../feature_signet_blockkeys_storage.py       |  32 +++++
+ .../feature_signet_blockkeys_time.py          | 111 ++++++++++++++++++
+ test/functional/test_runner.py                |   3 +-
+ 7 files changed, 186 insertions(+), 12 deletions(-)
+ create mode 100644 test/functional/feature_signet_blockkeys_time.py
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+index acb3f10..a795518 100644
+--- a/doc/signet-blockkeys.md
++++ b/doc/signet-blockkeys.md
+@@ -71,6 +71,10 @@ At startup a node logs
+ 
+ which operators compare.
+ 
++For testing, the debug-only option `-signetmockable` allows the `setmocktime`, `mockscheduler` and
++`addconnection` RPCs, as on regtest. It requires `-signetchallenge` and is refused on the default
++signet and the Ark-0 signet.
++
+ ## Ark-0
+ 
+ On the Ark-0 signet the rules are fixed in the code (`src/kernel/chainparams.h`), with no option to
+@@ -407,8 +411,17 @@ it is written, for every block at or above the height of the rules, those read b
+ 6. If its parent is the active tip, run the [tip check](#at-the-tip).
+ 7. If the block sets the intent bit, enter its `PQN1` key set in the intent table.
+ 
+-A block rejected here is marked invalid and is neither stored nor relayed; its header stays. So
+-are the intent blocks checked on its behalf in step 4 of KeysFor, when the failure is theirs.
++A block rejected here for a failure intrinsic to it is marked invalid and is neither stored nor
++relayed; its header stays. So are the intent blocks checked on its behalf in step 4 of KeysFor,
++when the failure is theirs. A refusal with `time-too-new` or an unset validation result marks and
++caches no failure, stores and relays nothing, and leaves the same block available for retry once
++the clock permits.
++
++With `-loadblock`, blocks waiting for an intent are retried only within the same file and counted
++as loaded only when their data is stored; give multiple files in chain order, with intent blocks
++before the blocks that depend on them. If a file ends with blocks still deferred, one warning
++per missing intent gives its hash, the file and count; import that file again after the intent
++is stored, or let a connected node fetch the blocks from peers.
+ 
+ #### KeysFor
+ 
+@@ -442,9 +455,9 @@ from `ConnectBlock` when it connects an intent block, and from step 4 above.
+ When the parent of a block, or of an intent block checked on its behalf, is the active tip, the
+ check before storing also runs `TestBlockValidity` with proof of work against the UTXO set of the
+ tip. That runs every rule: the reference's target, the bits, the content of `PQN1`, the K rules,
+-the signatures against [InForce](#inforce) and the scripts. A block that fails is marked invalid
+-and is neither stored nor relayed, so a producer's mistake stops at the first node. Other blocks
+-meet these checks in `ConnectBlock`.
++the signatures against [InForce](#inforce) and the scripts. A block that fails with a definite
++result independent of the clock is marked invalid and is neither stored nor relayed, so a
++producer's mistake stops at the first node. Other blocks meet these checks in `ConnectBlock`.
+ 
+ ### ConnectBlock
+ 
+diff --git a/src/node/blockstorage.cpp b/src/node/blockstorage.cpp
+index 7e3eebe..01f90de 100644
+--- a/src/node/blockstorage.cpp
++++ b/src/node/blockstorage.cpp
+@@ -1353,7 +1353,7 @@ void ImportBlocks(ChainstateManager& chainman, std::span<const fs::path> import_
+         AutoFile file{fsbridge::fopen(path, "rb")};
+         if (!file.IsNull()) {
+             LogInfo("Importing blocks file %s...", fs::PathToString(path));
+-            chainman.LoadExternalBlockFile(file);
++            chainman.LoadExternalBlockFile(file, /*dbp=*/nullptr, /*blocks_with_unknown_parent=*/nullptr, path);
+             if (chainman.m_interrupt) {
+                 LogInfo("Interrupt requested. Exit block importing.");
+                 return;
+diff --git a/src/validation.cpp b/src/validation.cpp
+index c7b80b2..e70542b 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -5224,7 +5224,9 @@ bool ChainstateManager::CheckSignetKeysBeforeStore(const CBlock& block, CBlockIn
+     std::vector<Work> work;
+     work.push_back({&index, &block, nullptr});
+     const auto invalid{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+-        if (state.IsInvalid()) {
++        // Only cache failures that are intrinsic to the block.
++        if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_TIME_FUTURE &&
++            state.GetResult() != BlockValidationResult::BLOCK_RESULT_UNSET) {
+             for (const auto& item : work) ActiveChainstate().InvalidBlockFound(item.index, state);
+         }
+         return false;
+@@ -5942,7 +5944,8 @@ bool Chainstate::LoadGenesisBlock()
+ void ChainstateManager::LoadExternalBlockFile(
+     AutoFile& file_in,
+     FlatFilePos* dbp,
+-    std::multimap<uint256, FlatFilePos>* blocks_with_unknown_parent)
++    std::multimap<uint256, FlatFilePos>* blocks_with_unknown_parent,
++    const fs::path& import_path)
+ {
+     // Either both should be specified (-reindex), or neither (-loadblock).
+     assert(!dbp == !blocks_with_unknown_parent);
+@@ -6149,6 +6152,17 @@ void ChainstateManager::LoadExternalBlockFile(
+     } catch (const std::runtime_error& e) {
+         GetNotifications().fatalError(strprintf(_("System error while loading external block file: %s"), e.what()));
+     }
++    if (params.GetConsensus().signet_block_keys && !deferred_blocks.empty()) {
++        LOCK(cs_main);
++        for (auto it{deferred_blocks.begin()}; it != deferred_blocks.end(); it = deferred_blocks.upper_bound(it->first)) {
++            const CBlockIndex* intent{m_blockman.LookupBlockIndex(it->first)};
++            if (!intent || intent->nHeight < params.GetConsensus().signet_block_keys->height ||
++                !SignetKeyIntentBit(intent->nVersion)) continue;
++            LogWarning("%u blocks from external file %s were not imported while waiting for intent block %s. "
++                       "Import this file again after that block is stored; a connected node fetches them from its peers instead.",
++                       deferred_blocks.count(it->first), fs::PathToString(import_path), it->first.ToString());
++        }
++    }
+     LogInfo("Loaded %i blocks from external file in %dms", nLoaded, Ticks<std::chrono::milliseconds>(SteadyClock::now() - start));
+ }
+ 
+diff --git a/src/validation.h b/src/validation.h
+index ae051c2..2d260d7 100644
+--- a/src/validation.h
++++ b/src/validation.h
+@@ -1237,19 +1237,22 @@ public:
+      * or stale blocks exist). It maps from parent-hash to child-disk-position.
+      *
+      * This function can also be used to read blocks from user-specified block files using the
+-     * -loadblock= option. There's no unknown-parent tracking, so the last two arguments are omitted.
++     * -loadblock= option. Deferred positions are tracked only within this file; import_path identifies
++     * the file in warnings about blocks left unimported.
+      *
+      *
+      * @param[in]     file_in                       File containing blocks to read
+      * @param[in]     dbp                           (optional) Disk block position (only for reindex)
+      * @param[in,out] blocks_with_unknown_parent    (optional) Map of disk positions for blocks with
+-     *                                              unknown parent, key is parent block hash
++     *                                              missing parent or intent, key is dependency block hash
+      *                                              (only used for reindex)
++     * @param[in]     import_path                   (optional) Source file path for -loadblock warnings
+      * */
+     void LoadExternalBlockFile(
+         AutoFile& file_in,
+         FlatFilePos* dbp = nullptr,
+-        std::multimap<uint256, FlatFilePos>* blocks_with_unknown_parent = nullptr);
++        std::multimap<uint256, FlatFilePos>* blocks_with_unknown_parent = nullptr,
++        const fs::path& import_path = {});
+ 
+     /**
+      * Process an incoming block. This only returns after the best known valid
+diff --git a/test/functional/feature_signet_blockkeys_storage.py b/test/functional/feature_signet_blockkeys_storage.py
+index 84e74f2..cf86336 100644
+--- a/test/functional/feature_signet_blockkeys_storage.py
++++ b/test/functional/feature_signet_blockkeys_storage.py
+@@ -62,6 +62,7 @@ class SignetBlockKeysStorageTest(SignetBlockKeysTest):
+         if self.options.pruned:
+             self.test_pruned_intent()
+             return
++        self.test_loadblock_files()
+         self.test_storage_restarts()
+         self.test_rpc_missing_and_certification()
+         if self.old_binary:
+@@ -96,6 +97,37 @@ class SignetBlockKeysStorageTest(SignetBlockKeysTest):
+             for block in self.landing_blocks:
+                 assert_equal(node.getblock(block.hash_hex, 0), block.serialize().hex())
+ 
++    def test_loadblock_files(self):
++        self.log.info("Reverse file order warns about unimported blocks and needs the first file again")
++        index = 3
++        node = self.nodes[index]
++        intent, landing, child = self.landing_blocks
++        self.restart_node(index, extra_args=self.rules.copy())
++        self.sync_from_source(index, self.nodes[0].getblockheader(intent.hash_hex)["height"] - 1)
++        for block in self.landing_blocks:
++            node.submitheader(CBlockHeader.serialize(block).hex())
++        later_path = self.block_file("import-later.dat", (landing, child))
++        intent_path = self.block_file("import-intent.dat", (intent,))
++        warning = (f"2 blocks from external file {later_path} were not imported while waiting for intent block {intent.hash_hex}. "
++                   "Import this file again after that block is stored; a connected node fetches them from its peers instead.")
++        log_offset = node.debug_log_size(encoding="utf-8")
++        with node.assert_debug_log([warning, "Loaded 0 blocks from external file", "Loaded 1 blocks from external file"]):
++            self.restart_node(index, extra_args=self.rules + [f"-loadblock={later_path}", f"-loadblock={intent_path}"])
++        with open(node.debug_log_path, encoding="utf-8") as stream:
++            stream.seek(log_offset)
++            assert_equal(stream.read().count(warning), 1)
++        assert_equal(node.getbestblockhash(), intent.hash_hex)
++        assert_equal(node.getblock(intent.hash_hex, 0), intent.serialize().hex())
++        for block in (landing, child):
++            assert_raises_rpc_error(-1, "Block not available", node.getblock, block.hash_hex)
++        with node.assert_debug_log(["Loaded 2 blocks from external file"], unexpected_msgs=["were not imported"]):
++            self.restart_node(index, extra_args=self.rules + [f"-loadblock={later_path}"])
++        assert_equal(node.getbestblockhash(), child.hash_hex)
++        for block in self.landing_blocks:
++            assert_equal(node.getblock(block.hash_hex, 0), block.serialize().hex())
++        # The certification and older-build cases below need this node to start at genesis.
++        self.reset_upgrade_node(old=False)
++
+     def assert_keys(self, index, keys):
+         info = self.nodes[index].getblockkeyinfo(True)
+         assert_equal(info["next_block"]["mldsa44"]["keys"][0]["pubkey"], keys.mldsa44.hex())
+diff --git a/test/functional/feature_signet_blockkeys_time.py b/test/functional/feature_signet_blockkeys_time.py
+new file mode 100644
+index 0000000..03afb81
+--- /dev/null
++++ b/test/functional/feature_signet_blockkeys_time.py
+@@ -0,0 +1,111 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 The Bitcoin Core developers
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""A clock rollback must not permanently invalidate a known signet block header."""
++
++import hashlib
++import os
++import subprocess
++import time
++
++from test_framework.blocktools import MAX_FUTURE_BLOCK_TIME, add_witness_commitment, create_block, create_coinbase
++from test_framework.messages import CBlockHeader, COutPoint, MAGIC_BYTES, from_hex, hash256, ser_string
++from test_framework.p2mr_slhdsa128s import slhdsa128s_keygen
++from test_framework.script import CScript, OP_TRUE
++from test_framework.signet_keys import insert_signet_key_ref, signet_key_anchor_script
++from test_framework.signet_pq import signet_pq_keygen
++from test_framework.signet_slh import (
++    SIGNET_SLH_SIGN_NOT_BUILT, add_signet_slh_and_pq_signatures,
++    program_slh_pubkey, program_slh_signer, signet_slh_sign_program,
++)
++from test_framework.test_framework import BitcoinTestFramework, SkipTest
++from test_framework.util import assert_equal, assert_raises_rpc_error
++
++CHALLENGE = b"\x51"
++H5 = 3
++
++
++class SignetBlockKeysTimeTest(BitcoinTestFramework):
++    def set_test_params(self):
++        self.chain = "signet"
++        self.setup_clean_chain = True
++        self.num_nodes = 1
++        # Test keys only: derived from public strings.
++        self.pq_pubkey, self.pq_secret = signet_pq_keygen(hashlib.sha256(b"blockkeys time pq").digest())
++        self.slh_seed = hashlib.sha256(b"blockkeys time slh").digest() + bytes(16)
++        self.slh_pubkey, _ = slhdsa128s_keygen(self.slh_seed)
++        self.cold_pubkey = hashlib.sha256(b"blockkeys time cold").digest()
++        self.extra_args = [[
++            "-signetchallenge=51", "-signetmockable", "-connect=0",
++            f"-signetpqblock={self.pq_pubkey.hex()}@2",
++            f"-signetslhblock={self.slh_pubkey.hex()}@2",
++            "-signetslhdsa128s=1", "-blockreservedweight=52000",
++        ]]
++
++    def skip_test_if_missing_module(self):
++        self.skip_if_no_bitcoin_util()
++        if signet_slh_sign_program(self.config) is None:
++            raise SkipTest(SIGNET_SLH_SIGN_NOT_BUILT)
++
++    def setup_network(self):
++        MAGIC_BYTES["signet"] = hash256(ser_string(CHALLENGE))[:4]
++        self.setup_nodes()
++
++    def make_block(self, *, anchor=False):
++        tmpl = self.nodes[0].getblocktemplate({"rules": ["signet", "segwit"]})
++        script = signet_key_anchor_script(self.cold_pubkey) if anchor else CScript([OP_TRUE])
++        coinbase = create_coinbase(tmpl["height"], script_pubkey=script, halving_period=210_000)
++        block = create_block(tmpl=tmpl, coinbase=coinbase)
++        add_witness_commitment(block)
++        if tmpl["height"] >= H5:
++            insert_signet_key_ref(block, self.anchor)
++        if tmpl["height"] >= 2:
++            add_signet_slh_and_pq_signatures(block, CHALLENGE, self.signer, self.pq_secret)
++        header = CBlockHeader.serialize(block).hex()
++        out = subprocess.run(self.nodes[0].binaries.util_argv() + ["grind", header],
++                             check=True, stdout=subprocess.PIPE).stdout
++        block.nNonce = from_hex(CBlockHeader(), out.decode().strip()).nNonce
++        return block
++
++    def run_test(self):
++        node = self.nodes[0]
++        keyfile = os.path.join(self.options.tmpdir, "blockkeys-time-slh.key")
++        with open(keyfile, "wb") as stream:
++            stream.write(self.slh_seed)
++        program = signet_slh_sign_program(self.config)
++        assert_equal(program_slh_pubkey(program, keyfile), self.slh_pubkey)
++        self.signer = program_slh_signer(program, keyfile)
++        # A coinbase anchor needs no mature funding input; this test never spends it.
++        first = self.make_block(anchor=True)
++        assert_equal(node.submitblock(first.serialize().hex()), None)
++        self.anchor = COutPoint(first.vtx[0].txid_int, 0)
++        rule = f"-signetblockkeys={H5}@{first.vtx[0].txid_hex}:0,{self.cold_pubkey.hex()}"
++        self.restart_node(0, extra_args=self.extra_args[0] + [rule])
++        mocktime = int(time.time())
++        node.setmocktime(mocktime)
++        while node.getblockcount() < H5:
++            assert_equal(node.submitblock(self.make_block().serialize().hex()), None)
++
++        self.log.info("A known header survives a clock rollback and its body succeeds on retry")
++        tip = node.getbestblockhash()
++        block = self.make_block()
++        data = block.serialize().hex()
++        assert_equal(node.submitheader(CBlockHeader.serialize(block).hex()), None)
++        assert_equal(node.getblockheader(block.hash_hex)["height"], H5 + 1)
++        node.setmocktime(block.nTime - MAX_FUTURE_BLOCK_TIME - 1)
++        assert_equal(node.submitblock(data), "time-too-new")
++        assert_equal(node.getbestblockhash(), tip)
++        tips = node.getchaintips()
++        assert_equal(next(t["status"] for t in tips if t["hash"] == block.hash_hex), "headers-only")
++        assert not any(t["status"] == "invalid" for t in tips)
++        assert_raises_rpc_error(-1, "Block not available", node.getblock, block.hash_hex)
++
++        node.setmocktime(mocktime)
++        assert_equal(node.submitblock(data), None)
++        assert_equal(node.getbestblockhash(), block.hash_hex)
++        assert_equal(node.getblock(block.hash_hex, 0), data)
++
++
++if __name__ == "__main__":
++    SignetBlockKeysTimeTest(__file__).main()
+diff --git a/test/functional/test_runner.py b/test/functional/test_runner.py
+index 64ca7b9..a2a560e 100755
+--- a/test/functional/test_runner.py
++++ b/test/functional/test_runner.py
+@@ -90,7 +90,7 @@ EXTENDED_SCRIPTS = [
+     'feature_pruning.py',
+     'feature_dbcrash.py',
+     'feature_index_prune.py',
+-    # The signet block key tests grind a signet chain of hundreds to over a thousand blocks
++    # The following signet block key tests grind a signet chain of hundreds to over a thousand blocks
+     # with two post-quantum block signatures each; they take tens of minutes and saturate
+     # the CPUs, so they run apart from the default set.
+     'feature_signet_blockkeys_storage.py --pruned',
+@@ -316,6 +316,7 @@ BASE_SCRIPTS = [
+     'feature_p2mr_rescue_signet.py',
+     'feature_p2mr_tripwire.py',
+     'feature_signet_pqblock.py',
++    'feature_signet_blockkeys_time.py',
+     'wallet_p2mr.py',
+     'wallet_p2mr_multisig.py',
+     'wallet_p2mr_timelock.py',
+-- 
+2.49.0.windows.1
+

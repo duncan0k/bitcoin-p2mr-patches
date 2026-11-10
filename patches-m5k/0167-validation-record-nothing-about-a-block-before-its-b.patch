@@ -1,0 +1,337 @@
+From d636342b9c295d51122837eba61e789123487eeb Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Tue, 10 Nov 2026 02:26:39 -0700
+Subject: [PATCH 167/167] validation: record nothing about a block before its
+ block key signatures pass
+
+The block keys depend on a block's ancestors, so their signatures are
+verified before the block is stored and no longer in CheckBlock().
+ProcessNewBlock() never marks a block that fails CheckBlock(): while the
+signatures were verified there, a block that the keys had not signed left
+no trace. After the move it could be marked invalid by the signature
+check, by the check of the key bits, or before both by the contextual
+checks in AcceptBlock(). Every mark walks the whole block index under
+cs_main, and the challenge key alone was enough to cause one per block.
+
+Verify the signatures first, and record nothing about an offered block
+until they pass. A block that the keys in force did not sign is refused
+with its reason and can be offered again, as before the move. A block
+they did sign, and an intent block read from disk, are marked as before.
+
+The import warning loses its number: it counted the file records that
+wait directly for an intent block, which is neither the blocks left out
+nor distinct blocks.
+---
+ doc/signet-blockkeys.md                       | 36 +++++++------
+ src/validation.cpp                            | 35 +++++++------
+ test/functional/feature_signet_blockkeys.py   |  2 +-
+ .../feature_signet_blockkeys_migration.py     | 15 ++++--
+ .../feature_signet_blockkeys_storage.py       |  2 +-
+ .../feature_signet_blockkeys_time.py          | 52 +++++++++++++++++--
+ 6 files changed, 100 insertions(+), 42 deletions(-)
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+index a795518..37f598f 100644
+--- a/doc/signet-blockkeys.md
++++ b/doc/signet-blockkeys.md
+@@ -394,9 +394,9 @@ BIP34, which `ContextualCheckBlock` enforces.
+ 
+ ### Before storing
+ 
+-In `AcceptBlock`, after `ContextualCheckBlock`, before the block is announced to peers and before
+-it is written, for every block at or above the height of the rules, those read by `-reindex` and
+-`-loadblock` included:
++In `AcceptBlock`, before the step that runs `CheckBlock` and `ContextualCheckBlock` and records
++their failure, and before announcement and storage, for every block at or above the height of
++the rules, those read by `-reindex` and `-loadblock` included:
+ 
+ 1. Find the keys of the block with [KeysFor](#keysfor), from the headers of its ancestors and the
+    intent table.
+@@ -404,24 +404,30 @@ it is written, for every block at or above the height of the rules, those read b
+ 3. If the keys depend on an intent block not stored yet, drop the block: it is not stored, not
+    marked invalid, the peer is not penalized, and nothing is kept. With `-debug=validation` the
+    node logs it. See [Downloads](#downloads).
+-4. Run `CheckBlock` and `ContextualCheckBlock`. This matters for an intent block that software
+-   without these rules stored.
++4. Run `CheckBlock`. This matters for an intent block that software without these rules stored.
+ 5. Check both signatures against those keys: ML-DSA-44 first (`bad-signet-pqblk`), then SLH-DSA
+    (`bad-signet-slhblk`).
+-6. If its parent is the active tip, run the [tip check](#at-the-tip).
+-7. If the block sets the intent bit, enter its `PQN1` key set in the intent table.
+-
+-A block rejected here for a failure intrinsic to it is marked invalid and is neither stored nor
+-relayed; its header stays. So are the intent blocks checked on its behalf in step 4 of KeysFor,
+-when the failure is theirs. A refusal with `time-too-new` or an unset validation result marks and
+-caches no failure, stores and relays nothing, and leaves the same block available for retry once
+-the clock permits.
++6. Run `ContextualCheckBlock`.
++7. If its parent is the active tip, run the [tip check](#at-the-tip).
++8. If the block sets the intent bit, enter its `PQN1` key set in the intent table.
++
++Nothing is recorded about an offered block until the keys in force for it have verified its
++signatures, as when `CheckBlock` verified them. An offered block that fails to resolve its keys,
++`CheckBlock`, or either signature gets no invalid mark or intent entry; its accepted header stays
++`headers-only`. For these consensus failures, offering it again repeats verification:
++`submitblock` returns the reason each time instead of `duplicate-invalid`, and a peer sending it
++in a `block` message is punished as upstream punishes a consensus failure. After both signatures
++verify, an intrinsic contextual or tip-check failure is marked invalid; for an intent read from
++disk, an intrinsic failure at any step marks that intent and its descendants. A refusal with
++`time-too-new` or an unset validation result records no failure and remains retryable; refused
++blocks are neither stored nor relayed. `-loadblock` and `-reindex` also leave `CheckBlock`
++failures unmarked above the rules height, as P2P and RPC already did.
+ 
+ With `-loadblock`, blocks waiting for an intent are retried only within the same file and counted
+ as loaded only when their data is stored; give multiple files in chain order, with intent blocks
+ before the blocks that depend on them. If a file ends with blocks still deferred, one warning
+-per missing intent gives its hash, the file and count; import that file again after the intent
+-is stored, or let a connected node fetch the blocks from peers.
++per missing intent names the file and the intent block without counting blocks; import that file
++again after the intent is stored, or let a connected node fetch the blocks from peers.
+ 
+ #### KeysFor
+ 
+diff --git a/src/validation.cpp b/src/validation.cpp
+index e70542b..81f21ce 100644
+--- a/src/validation.cpp
++++ b/src/validation.cpp
+@@ -5223,11 +5223,13 @@ bool ChainstateManager::CheckSignetKeysBeforeStore(const CBlock& block, CBlockIn
+     };
+     std::vector<Work> work;
+     work.push_back({&index, &block, nullptr});
+-    const auto invalid{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
++    const auto invalid{[&](const Work& item, bool signatures_checked = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
++        // An offered block leaves no failure record until its signatures verify.
+         // Only cache failures that are intrinsic to the block.
+-        if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_TIME_FUTURE &&
++        if ((item.loaded || signatures_checked) && state.IsInvalid() &&
++            state.GetResult() != BlockValidationResult::BLOCK_TIME_FUTURE &&
+             state.GetResult() != BlockValidationResult::BLOCK_RESULT_UNSET) {
+-            for (const auto& item : work) ActiveChainstate().InvalidBlockFound(item.index, state);
++            ActiveChainstate().InvalidBlockFound(item.index, state);
+         }
+         return false;
+     }};
+@@ -5237,7 +5239,7 @@ bool ChainstateManager::CheckSignetKeysBeforeStore(const CBlock& block, CBlockIn
+         if (source.kind == SignetKeysSource::Kind::INVALID ||
+             (source.intent && (source.intent->nStatus & BLOCK_FAILED_VALID))) {
+             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-signet-keyland");
+-            return invalid();
++            return invalid(item);
+         }
+         SignetKeySet keys{InitialSignetKeySet(params)};
+         if (source.kind == SignetKeysSource::Kind::ANNOUNCED) {
+@@ -5258,15 +5260,16 @@ bool ChainstateManager::CheckSignetKeysBeforeStore(const CBlock& block, CBlockIn
+             keys = it->second;
+         }
+         // Old software may have stored this intent without checking the new forms or signatures.
+-        if (!CheckBlock(*item.block, state, params) || !ContextualCheckBlock(*item.block, state, *this, item.index->pprev)) return invalid();
++        if (!CheckBlock(*item.block, state, params)) return invalid(item);
+         std::string reason;
+         if (!CheckSignetBlockKeySignatures(*item.block, params, keys, reason)) {
+             state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, reason);
+-            return invalid();
++            return invalid(item);
+         }
++        if (!ContextualCheckBlock(*item.block, state, *this, item.index->pprev)) return invalid(item, /*signatures_checked=*/true);
+         if (item.index->pprev == ActiveTip()) {
+             state = TestBlockValidity(ActiveChainstate(), *item.block, /*check_pow=*/true, /*check_merkle_root=*/true);
+-            if (!state.IsValid()) return invalid();
++            if (!state.IsValid()) return invalid(item, /*signatures_checked=*/true);
+         }
+         if (SignetKeyIntentBit(item.block->nVersion)) m_blockman.RecordSignetKeyIntent(*item.index, *Assert(SignetKeyNext(*item.block)));
+         work.pop_back();
+@@ -5328,6 +5331,13 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
+ 
+     const CChainParams& params{GetParams()};
+ 
++    const CBlockIndex* missing{nullptr};
++    if (!CheckSignetKeysBeforeStore(block, *pindex, state, missing)) return false;
++    if (missing) {
++        if (missing_intent) *missing_intent = missing;
++        return true;
++    }
++
+     if (!CheckBlock(block, state, params.GetConsensus()) ||
+         !ContextualCheckBlock(block, state, *this, pindex->pprev)) {
+         if (Assume(state.IsInvalid())) {
+@@ -5337,13 +5347,6 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
+         return false;
+     }
+ 
+-    const CBlockIndex* missing{nullptr};
+-    if (!CheckSignetKeysBeforeStore(block, *pindex, state, missing)) return false;
+-    if (missing) {
+-        if (missing_intent) *missing_intent = missing;
+-        return true;
+-    }
+-
+     // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
+     // (but if it does not build on our best tip, let the SendMessages loop relay it)
+     if (!IsInitialBlockDownload() && ActiveTip() == pindex->pprev && m_options.signals) {
+@@ -6158,9 +6161,9 @@ void ChainstateManager::LoadExternalBlockFile(
+             const CBlockIndex* intent{m_blockman.LookupBlockIndex(it->first)};
+             if (!intent || intent->nHeight < params.GetConsensus().signet_block_keys->height ||
+                 !SignetKeyIntentBit(intent->nVersion)) continue;
+-            LogWarning("%u blocks from external file %s were not imported while waiting for intent block %s. "
++            LogWarning("Blocks from external file %s were not imported while waiting for intent block %s. "
+                        "Import this file again after that block is stored; a connected node fetches them from its peers instead.",
+-                       deferred_blocks.count(it->first), fs::PathToString(import_path), it->first.ToString());
++                       fs::PathToString(import_path), it->first.ToString());
+         }
+     }
+     LogInfo("Loaded %i blocks from external file in %dms", nLoaded, Ticks<std::chrono::milliseconds>(SteadyClock::now() - start));
+diff --git a/test/functional/feature_signet_blockkeys.py b/test/functional/feature_signet_blockkeys.py
+index aaa1572..d817bc9 100644
+--- a/test/functional/feature_signet_blockkeys.py
++++ b/test/functional/feature_signet_blockkeys.py
+@@ -457,7 +457,7 @@ class SignetBlockKeysTest(BitcoinTestFramework):
+             if not announced:
+                 assert_equal(self.nodes[0].submitblock(attacker.serialize().hex()), "bad-signet-keyland")
+                 extension = self.signed(self.unsigned(tmpl=self.branch_template(landing_template, attacker, e + 1)), following)
+-                assert_equal(self.nodes[0].submitblock(extension.serialize().hex()), "bad-prevblk")
++                assert_equal(self.nodes[0].submitblock(extension.serialize().hex()), "bad-signet-keyland")
+                 forged_intent = self.signed(self.unsigned(tmpl=intent_template, intent=True, announce=following), following)
+                 assert_equal(self.nodes[0].submitblock(forged_intent.serialize().hex()), "bad-signet-pqblk")
+                 assert_equal(self.nodes[0].getbestblockhash(), operator_tip)
+diff --git a/test/functional/feature_signet_blockkeys_migration.py b/test/functional/feature_signet_blockkeys_migration.py
+index 6758c08..c4282d4 100644
+--- a/test/functional/feature_signet_blockkeys_migration.py
++++ b/test/functional/feature_signet_blockkeys_migration.py
+@@ -7,7 +7,7 @@
+ import shutil
+ 
+ from feature_signet_blockkeys import ANCHOR_HEIGHT, H5, SignetBlockKeysTest
+-from test_framework.messages import CBlock, CInv, MSG_BLOCK, from_hex, msg_getdata
++from test_framework.messages import CBlock, CBlockHeader, CInv, MSG_BLOCK, from_hex, msg_getdata
+ from test_framework.p2p import P2PInterface, p2p_lock
+ from test_framework.signet_keys import SignetKeySet, signet_key_next_script, signet_key_ref_script
+ from test_framework.signet_pq import witness_commitment_index
+@@ -91,11 +91,18 @@ class SignetBlockKeysMigrationTest(SignetBlockKeysTest):
+             # The old run could not have written this side intent into the key table.
+             landing = self.signed(self.unsigned_on(intent, effective, land=True), following)
+             if malformed:
++                child = self.signed(self.unsigned_on(landing, effective + 1), following)
++                for block in (landing, child):
++                    assert_equal(old.submitheader(CBlockHeader.serialize(block).hex()), None)
+                 assert_equal(old.submitblock(landing.serialize().hex()), "bad-signet-keynext")
+-                assert_raises_rpc_error(-1, "Block not available", old.getblock, landing.hash_hex)
++                # Marking the failing on-disk intent also marks its known descendants.
++                assert_raises_rpc_error(-25, "duplicate-invalid", old.submitheader, CBlockHeader.serialize(intent).hex())
++                for block in (landing, child):
++                    assert_raises_rpc_error(-1, "Block not available", old.getblock, block.hash_hex)
++                    assert_equal(old.submitblock(block.serialize().hex()), "duplicate-invalid")
+                 invalid = {t["hash"] for t in old.getchaintips() if t["status"] == "invalid"}
+-                assert landing.hash_hex in invalid
+-                self.request_blocks([landing], served=False)
++                assert child.hash_hex in invalid
++                self.request_blocks([landing, child], served=False)
+             else:
+                 # Stored on the side branch, which has no more work than the active chain.
+                 assert_equal(old.submitblock(landing.serialize().hex()), "inconclusive")
+diff --git a/test/functional/feature_signet_blockkeys_storage.py b/test/functional/feature_signet_blockkeys_storage.py
+index cf86336..b461906 100644
+--- a/test/functional/feature_signet_blockkeys_storage.py
++++ b/test/functional/feature_signet_blockkeys_storage.py
+@@ -108,7 +108,7 @@ class SignetBlockKeysStorageTest(SignetBlockKeysTest):
+             node.submitheader(CBlockHeader.serialize(block).hex())
+         later_path = self.block_file("import-later.dat", (landing, child))
+         intent_path = self.block_file("import-intent.dat", (intent,))
+-        warning = (f"2 blocks from external file {later_path} were not imported while waiting for intent block {intent.hash_hex}. "
++        warning = (f"Blocks from external file {later_path} were not imported while waiting for intent block {intent.hash_hex}. "
+                    "Import this file again after that block is stored; a connected node fetches them from its peers instead.")
+         log_offset = node.debug_log_size(encoding="utf-8")
+         with node.assert_debug_log([warning, "Loaded 0 blocks from external file", "Loaded 1 blocks from external file"]):
+diff --git a/test/functional/feature_signet_blockkeys_time.py b/test/functional/feature_signet_blockkeys_time.py
+index 03afb81..d23dc87 100644
+--- a/test/functional/feature_signet_blockkeys_time.py
++++ b/test/functional/feature_signet_blockkeys_time.py
+@@ -2,7 +2,7 @@
+ # Copyright (c) 2026 The Bitcoin Core developers
+ # Distributed under the MIT software license, see the accompanying
+ # file COPYING or http://www.opensource.org/licenses/mit-license.php.
+-"""A clock rollback must not permanently invalidate a known signet block header."""
++"""Block signatures precede recorded failures, and clock-dependent refusals remain retryable."""
+ 
+ import hashlib
+ import os
+@@ -11,7 +11,7 @@ import time
+ 
+ from test_framework.blocktools import MAX_FUTURE_BLOCK_TIME, add_witness_commitment, create_block, create_coinbase
+ from test_framework.messages import CBlockHeader, COutPoint, MAGIC_BYTES, from_hex, hash256, ser_string
+-from test_framework.p2mr_slhdsa128s import slhdsa128s_keygen
++from test_framework.p2mr_slhdsa128s import SLHDSA128S_SIGNATURE_SIZE, slhdsa128s_keygen
+ from test_framework.script import CScript, OP_TRUE
+ from test_framework.signet_keys import insert_signet_key_ref, signet_key_anchor_script
+ from test_framework.signet_pq import signet_pq_keygen
+@@ -52,16 +52,20 @@ class SignetBlockKeysTimeTest(BitcoinTestFramework):
+         MAGIC_BYTES["signet"] = hash256(ser_string(CHALLENGE))[:4]
+         self.setup_nodes()
+ 
+-    def make_block(self, *, anchor=False):
++    def make_block(self, *, anchor=False, coinbase_height=None, pq_secret=None, slh_signer=None):
+         tmpl = self.nodes[0].getblocktemplate({"rules": ["signet", "segwit"]})
+         script = signet_key_anchor_script(self.cold_pubkey) if anchor else CScript([OP_TRUE])
+-        coinbase = create_coinbase(tmpl["height"], script_pubkey=script, halving_period=210_000)
++        height = tmpl["height"] if coinbase_height is None else coinbase_height
++        coinbase = create_coinbase(height, script_pubkey=script, halving_period=210_000)
+         block = create_block(tmpl=tmpl, coinbase=coinbase)
+         add_witness_commitment(block)
+         if tmpl["height"] >= H5:
+             insert_signet_key_ref(block, self.anchor)
+         if tmpl["height"] >= 2:
+-            add_signet_slh_and_pq_signatures(block, CHALLENGE, self.signer, self.pq_secret)
++            add_signet_slh_and_pq_signatures(
++                block, CHALLENGE, self.signer if slh_signer is None else slh_signer,
++                self.pq_secret if pq_secret is None else pq_secret,
++            )
+         header = CBlockHeader.serialize(block).hex()
+         out = subprocess.run(self.nodes[0].binaries.util_argv() + ["grind", header],
+                              check=True, stdout=subprocess.PIPE).stdout
+@@ -106,6 +110,44 @@ class SignetBlockKeysTimeTest(BitcoinTestFramework):
+         assert_equal(node.getbestblockhash(), block.hash_hex)
+         assert_equal(node.getblock(block.hash_hex, 0), data)
+ 
++        self.test_signature_failures()
++
++    def test_signature_failures(self):
++        self.log.info("Unsigned contents leave headers only, even with a wrong coinbase height")
++        node = self.nodes[0]
++        tip = node.getbestblockhash()
++        height = node.getblockcount() + 1
++        _, wrong_pq_secret = signet_pq_keygen(hashlib.sha256(b"blockkeys time wrong pq").digest())
++        for kwargs, reason in (
++            ({"pq_secret": wrong_pq_secret}, "bad-signet-pqblk"),
++            ({"slh_signer": lambda _: bytes(SLHDSA128S_SIGNATURE_SIZE)}, "bad-signet-slhblk"),
++            ({"pq_secret": wrong_pq_secret, "coinbase_height": height + 1}, "bad-signet-pqblk"),
++        ):
++            block = self.make_block(**kwargs)
++            data = block.serialize().hex()
++            for _ in range(2):
++                assert_equal(node.submitblock(data), reason)
++                assert_equal(node.getbestblockhash(), tip)
++                tips = node.getchaintips()
++                assert_equal(next(t["status"] for t in tips if t["hash"] == block.hash_hex), "headers-only")
++                assert not any(t["status"] == "invalid" for t in tips)
++            assert_raises_rpc_error(-1, "Block not available", node.getblock, block.hash_hex)
++
++        self.log.info("Signed contents with a wrong coinbase height are recorded as invalid")
++        wrong_height = self.make_block(coinbase_height=height + 1)
++        data = wrong_height.serialize().hex()
++        assert_equal(node.submitblock(data), "bad-cb-height")
++        assert_equal(node.getbestblockhash(), tip)
++        tips = node.getchaintips()
++        assert_equal(next(t["status"] for t in tips if t["hash"] == wrong_height.hash_hex), "invalid")
++        assert_equal(node.submitblock(data), "duplicate-invalid")
++        assert_raises_rpc_error(-1, "Block not available", node.getblock, wrong_height.hash_hex)
++
++        correct = self.make_block()
++        assert_equal(node.submitblock(correct.serialize().hex()), None)
++        assert_equal(node.getbestblockhash(), correct.hash_hex)
++        assert_equal(node.getblock(correct.hash_hex, 0), correct.serialize().hex())
++
+ 
+ if __name__ == "__main__":
+     SignetBlockKeysTimeTest(__file__).main()
+-- 
+2.49.0.windows.1
+

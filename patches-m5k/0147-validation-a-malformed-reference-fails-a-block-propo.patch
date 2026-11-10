@@ -1,7 +1,7 @@
 From 6cf48dcb3ecdc819c993e948caa3a99a6b25d013 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 12:29:58 -0700
-Subject: [PATCH 147/164] validation: a malformed reference fails a block
+Subject: [PATCH 147/167] validation: a malformed reference fails a block
  proposal too; log a key change that changes nothing as such
 
 A block checked without its block keys, a proposal or a template, may lack the reference to the key anchor only when no coinbase output starts with the reference's prefix. Before, a malformed or misplaced reference read as none and passed, so the producer's precheck could not catch it; it now fails with bad-signet-keyref. ConnectTip logs that a pending change is cancelled only when the record it replaces had one; a key change that keeps the keys without replacing a pending change logs that no change was pending.

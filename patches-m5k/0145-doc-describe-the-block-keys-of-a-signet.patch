@@ -1,7 +1,7 @@
 From 5b62f64b4a252fd436525d5682ec6ba5415ca0da Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 11:49:44 -0700
-Subject: [PATCH 145/164] doc: describe the block keys of a signet
+Subject: [PATCH 145/167] doc: describe the block keys of a signet
 
 doc/signet-blockkeys.md, which the code comments of this series cite: what the rules prove and do not, -signetblockkeys and the Ark-0 constants, the formats of the key set, the key anchor, the record, the reference and the announcement, the keys in force, the two-step landing, the key change rules and delays, where each rule is checked and its reject reason, the migration of an existing chain state, the mempool checks, the download backpressure, the limit on repeated block requests, getblockkeyinfo, the logs, and what the block producer has to do.
 ---

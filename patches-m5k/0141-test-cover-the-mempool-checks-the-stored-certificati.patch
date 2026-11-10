@@ -1,7 +1,7 @@
 From b7e801410c517088b823b7965f44c162205da62b Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 10:31:23 -0700
-Subject: [PATCH 141/164] test: cover the mempool checks, the stored
+Subject: [PATCH 141/167] test: cover the mempool checks, the stored
  certification height, the download backpressure, and more key changes
 
 signet_blockkeys_tests checks the stored certification height, height zero included, and how the dependency of a header on an intent block changes once that block is stored. feature_signet_blockkeys.py adds the two mempool checks below and above the rules height with both relay settings, test_two_step, test_rotation_in_landing_block, test_revoke and test_behavior_table. feature_signet_blockkeys_download.py covers the download backpressure: a withheld intent block, no false stall, headers-direct fetch, compact blocks and a landing during the initial block download. Block variants build their coinbase scriptSig anew, since CScript refuses concatenation.
