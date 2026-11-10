@@ -7,7 +7,10 @@ All fingerprints, outpoints and block hashes are synthetic. No network is used.
 
 import copy
 import json
+import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import tempfile
 import types
@@ -590,6 +593,30 @@ class AlertTests(unittest.TestCase):
         self.assertIn("NEW soak-stale:", self.post.call_args.args[0])
         self.assertEqual(self.heartbeat.call_count, 3)
 
+    def test_split_ignores_samples_with_unreadable_tips(self):
+        self.ordinary_faults(self.start)
+        good = [line.split(" | ") for line in self.files["OBSERVE_LOG"].read_text().splitlines()]
+        for tips in (("ERR", "tip-b"), ("tip-a", "ERR"), ("ERR", "ERR")):
+            for missing in ((0,), (1,), (0, 1)):
+                with self.subTest(tips=tips, missing=missing):
+                    rows = copy.deepcopy(good)
+                    for index in missing:
+                        rows[index][3:5] = tips
+                    obs = self.alert.observations([" | ".join(row) for row in rows])
+                    self.assertEqual(len(obs), 2)
+                    self.assertTrue(all(o["hA"] == 74000 and o["hB"] == 74000 for o in obs))
+                    self.assertNotIn("split", self.alert.problems(obs, None, self.start))
+
+    def test_split_still_requires_two_samples_with_different_readable_tips(self):
+        self.ordinary_faults(self.start)
+        rows = self.files["OBSERVE_LOG"].read_text().splitlines()
+        obs = self.alert.observations(rows)
+        self.assertIn("split", self.alert.problems(obs, None, self.start))
+        fields = rows[0].split(" | ")
+        fields[4] = fields[3]
+        obs = self.alert.observations([" | ".join(fields), rows[1]])
+        self.assertNotIn("split", self.alert.problems(obs, None, self.start))
+
     def test_ordinary_delivery_and_heartbeat_precede_block_key_failure(self):
         order = []
         self.alert.post = lambda message: order.append("post") or True
@@ -598,6 +625,193 @@ class AlertTests(unittest.TestCase):
             self.ordinary_faults(self.start)
             self.assertEqual(self.alert.main(["alert.py"], now=self.start), 0)
         self.assertEqual(order, ["post", "heartbeat", "post"])
+
+
+class ObserveTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.a_reads = ["wait", "getblockcount", "getbestblockhash", "getconnectioncount",
+                        "getchaintips", "getmempoolinfo", "uptime"]
+        self.b_reads = ["wait", "getblockcount", "getbestblockhash", "getconnectioncount", "uptime"]
+        self.a_fields = [1, 3, 5, 7, 8, 12]
+        self.b_fields = [2, 4, 6, 13]
+        self.good = ["utc", "74000", "74000", "a" * 16, "a" * 16, "8", "6", "2", "3",
+                     "ERR", "ERR", "ERR", "ok", "ok"] + ["ready:ERR restarts:ERR"] * 3
+        self.responses = {}
+        for node, peers, reads in (("A", "8", self.a_reads), ("B", "6", self.b_reads)):
+            values = {"wait": "12345", "getblockcount": "74000", "getbestblockhash": "a" * 64,
+                      "getconnectioncount": peers, "uptime": "12345",
+                      "getchaintips": json.dumps([{"hash": digest(1)}, {"hash": digest(2)}], indent=2),
+                      "getmempoolinfo": json.dumps({"size": 3})}
+            for method in reads:
+                self.responses[node + ":" + method] = {"stdout": values[method] + "\n", "status": 0}
+
+        # The manifest's inline command is JSON as well as YAML. Keep its
+        # interpreter and flags, replacing only the script path for this run.
+        job = MANIFEST.read_text(encoding="utf-8").split("kind: CronJob\n", 1)[1]
+        command = next(line.strip()[len("command: "):] for line in job.splitlines()
+                       if line.strip().startswith("command: "))
+        self.command = json.loads(command)
+        self.assertEqual(self.command[-1], "/script/observe.sh")
+        source = script("observe.sh")
+        begin, end = "# BEGIN OBSERVE READS\n", "# END OBSERVE READS\n"
+        self.assertEqual(source.count(begin), 1)
+        self.assertEqual(source.count(end), 1)
+        source = source.split(begin, 1)[1].split(end, 1)[0]
+        for node in ("a", "b"):
+            source = source.replace("/tmp/" + node + ".conf", shlex.quote(str(self.root / (node + ".conf"))))
+        source = source.replace("-datadir=/tmp", "-datadir=" + shlex.quote(str(self.root)))
+        source = source.replace("/observe/observe.log", shlex.quote(str(self.root / "observe.log")))
+        # A missing temporary token makes the API's existing error path local.
+        base = '"/var/run/secrets/kubernetes.io/serviceaccount"'
+        self.assertIn(base, source)
+        source = source.replace(base, repr(str(self.root / "serviceaccount")))
+        self.shell = self.root / "observe.sh"
+        self.shell.write_text("set -u\n" + source, encoding="utf-8")
+
+        fake = self.bin / "bitcoin-cli"
+        fake.write_text(r'''#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(os.environ["OBSERVE_TEST_ROOT"])
+args = sys.argv[1:]
+node = next(Path(arg.split("=", 1)[1]).stem.upper() for arg in args if arg.startswith("-conf="))
+method = "wait" if "-rpcwait" in args else args[-1]
+with (root / "calls.jsonl").open("a") as handle:
+    handle.write(json.dumps({"node": node, "method": method, "args": args}) + "\n")
+response = json.loads((root / "control.json").read_text())[node + ":" + method]
+print(response["stdout"], end="")
+if response["status"]:
+    print("synthetic RPC failure", file=sys.stderr)
+sys.exit(response["status"])
+''', encoding="utf-8")
+        fake.chmod(0o755)
+        # Record the outer limit, then use coreutils itself. The fake client
+        # never sleeps; status 124 reports a timeout without waiting for one.
+        wrapper = self.bin / "timeout"
+        wrapper.write_text('''#!/bin/sh
+printf '%s %s\\n' "$1" "$2" >> "$OBSERVE_TEST_ROOT/timeouts"
+exec "$OBSERVE_TEST_TIMEOUT" "$@"
+''', encoding="utf-8")
+        wrapper.chmod(0o755)
+        real_timeout = shutil.which("timeout")
+        self.assertIsNotNone(real_timeout, "coreutils timeout is required")
+        self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
+                        OBSERVE_TEST_ROOT=str(self.root), OBSERVE_TEST_TIMEOUT=real_timeout)
+
+    def observe(self, failures=None, outputs=None):
+        responses = copy.deepcopy(self.responses)
+        for key, status in (failures or {}).items():
+            responses[key]["status"] = status
+        for key, stdout in (outputs or {}).items():
+            responses[key]["stdout"] = stdout
+        (self.root / "control.json").write_text(json.dumps(responses), encoding="utf-8")
+        for name in ("observe.log", "calls.jsonl", "timeouts"):
+            (self.root / name).write_text("", encoding="utf-8")
+        result = subprocess.run([*self.command[:-1], str(self.shell)], env=self.env, cwd=self.root,
+                                capture_output=True, text=True, check=False, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        lines = (self.root / "observe.log").read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(result.stdout, lines[0] + "\n")
+        fields = lines[0].split(" | ")
+        self.assertEqual(len(fields), 17)
+        self.assertRegex(fields[0], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        limits = (self.root / "timeouts").read_text().splitlines()
+        self.assertEqual(len(limits), len(calls))
+        for call, limit in zip(calls, limits):
+            args = call["args"]
+            self.assertEqual(args.count("-rpcclienttimeout=10"), 1)
+            self.assertIn("-conf=" + str(self.root / (call["node"].lower() + ".conf")), args)
+            self.assertIn("-datadir=" + str(self.root), args)
+            self.assertEqual(limit, "--signal=KILL " + ("32" if call["method"] == "wait" else "12"))
+            if call["method"] == "wait":
+                self.assertIn("-rpcwait", args)
+                self.assertIn("-rpcwaittimeout=20", args)
+                self.assertEqual(args[-1], "uptime")
+            else:
+                self.assertNotIn("-rpcwait", args)
+                self.assertEqual(args[-1], call["method"])
+        return fields, calls
+
+    def assert_line(self, fields, failed=()):
+        expected = self.good.copy()
+        for index in failed:
+            expected[index] = "FAIL" if index in (12, 13) else "ERR"
+        self.assertEqual(fields[1:], expected[1:])
+
+    def assert_reads(self, calls, node, expected):
+        self.assertEqual([call["method"] for call in calls if call["node"] == node], expected)
+
+    def test_both_nodes_answer_with_bounded_calls_and_the_same_line(self):
+        fields, calls = self.observe()
+        self.assert_line(fields)
+        self.assert_reads(calls, "A", self.a_reads)
+        self.assert_reads(calls, "B", self.b_reads)
+        self.assertEqual([(call["node"], call["method"]) for call in calls], [
+            ("A", "wait"), ("B", "wait"), ("A", "getblockcount"), ("B", "getblockcount"),
+            ("A", "getbestblockhash"), ("B", "getbestblockhash"), ("A", "getconnectioncount"),
+            ("B", "getconnectioncount"), ("A", "getchaintips"), ("A", "getmempoolinfo"),
+            ("A", "uptime"), ("B", "uptime")])
+
+    def test_a_fails_first_wait_and_b_is_read_in_full(self):
+        for status in (1, 124):
+            with self.subTest(status=status):
+                fields, calls = self.observe({"A:wait": status})
+                self.assert_line(fields, self.a_fields)
+                self.assert_reads(calls, "A", ["wait"])
+                self.assert_reads(calls, "B", self.b_reads)
+
+    def test_b_fails_at_each_read_and_keeps_earlier_fields(self):
+        for index, method in enumerate(self.b_reads):
+            for status in (1, 124):
+                with self.subTest(method=method, status=status):
+                    fields, calls = self.observe({"B:" + method: status})
+                    self.assert_line(fields, self.b_fields[max(0, index - 1):])
+                    self.assert_reads(calls, "A", self.a_reads)
+                    self.assert_reads(calls, "B", self.b_reads[:index + 1])
+
+    def test_a_fails_at_each_read_and_keeps_earlier_fields(self):
+        for index, method in enumerate(self.a_reads[1:]):
+            for status in (1, 124):
+                with self.subTest(method=method, status=status):
+                    fields, calls = self.observe({"A:" + method: status})
+                    self.assert_line(fields, self.a_fields[index:])
+                    self.assert_reads(calls, "A", self.a_reads[:index + 2])
+                    self.assert_reads(calls, "B", self.b_reads)
+
+    def test_both_fail_at_the_wait_or_after_it(self):
+        for method in ("wait", "getblockcount"):
+            for status in (1, 124):
+                with self.subTest(method=method, status=status):
+                    fields, calls = self.observe({"A:" + method: status, "B:" + method: status})
+                    self.assert_line(fields, self.a_fields + self.b_fields)
+                    expected = ["wait"] if method == "wait" else ["wait", "getblockcount"]
+                    self.assert_reads(calls, "A", expected)
+                    self.assert_reads(calls, "B", expected)
+
+    def test_failed_mempool_read_with_valid_json_is_err_and_skips_uptime(self):
+        for status in (1, 124):
+            with self.subTest(status=status):
+                fields, calls = self.observe({"A:getmempoolinfo": status})
+                self.assert_line(fields, [8, 12])
+                self.assert_reads(calls, "A", self.a_reads[:-1])
+                self.assert_reads(calls, "B", self.b_reads)
+
+    def test_unreadable_mempool_json_is_err_and_skips_uptime(self):
+        fields, calls = self.observe(outputs={"A:getmempoolinfo": "{bad"})
+        self.assert_line(fields, [8, 12])
+        self.assert_reads(calls, "A", self.a_reads[:-1])
+        self.assert_reads(calls, "B", self.b_reads)
 
 
 class ProbeTests(unittest.TestCase):
