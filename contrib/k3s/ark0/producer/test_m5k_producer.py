@@ -374,7 +374,8 @@ def test_boundary_unit(m, keys, following):
     check(result is None and len(from_hex(CBlock(), raw).vtx) == 1 and os.path.exists(queue_path),
           "failed queue precheck retains the file and produces an ordinary block")
     os.unlink(queue_path)
-    # Only a durable, attributable attempt may cause an automatic lapse.
+    # These invalid tips model landings whose signatures verified before a
+    # later rule failed. Only a durable, attributable attempt may cause a lapse.
     info["next_block"].update(step="land", landing=key_set(following), fallback=key_set(keys))
     info["pending"]["effective_height"] = H5
     tip = {"height": H5, "status": "invalid", "hash": "78" * 32}
@@ -467,19 +468,26 @@ def test_recovery_unit(src, keys, following):
                         return refusal
                     return submit(method, *args, **kwargs)
                 stack.enter_context(patch.object(fresh, "cli_stdin", side_effect=call))
-                stack.enter_context(patch.object(fresh, "cli_json", return_value=[]))
+                tips = [] if refusal == "duplicate-invalid" else [
+                    {"hash": block.hash_hex, "height": H5, "status": "headers-only"}]
+                stack.enter_context(patch.object(fresh, "cli_json", return_value=tips))
+                signed = fresh.sign_key_block
                 landed, _, result = fresh.mine_key_block(template(), info, ())
             with open(path) as f:
                 saved = json.load(f)
             check(replayed == [raw] and saved["result"] == refusal and fresh.lapse_requested(record_hash)
-                  and result is None and not from_hex(CBlock(), landed).nVersion & 0x20,
-                  f"{refusal}: replay without an invalid index durably lapses before a fresh block")
-            tip = {"hash": block.hash_hex, "height": H5, "status": "invalid"}
-            header = {"version": block.nVersion, "previousblockhash": info["tip_hash"]}
-            with patch.object(fresh, "cli_json", side_effect=[[tip], header]):
-                check(fresh.invalid_landing(info), "an indexed refusal remains attributable after its result is written")
-            with open(path) as f:
-                check(json.load(f)["result"] == refusal, "invalid-tip recovery preserves the original durable refusal reason")
+                  and result is None and not from_hex(CBlock(), landed).nVersion & 0x60
+                  and signed.call_count == 1 and signed.call_args.args[3] == keys and events.count("submitblock") == 1,
+                  f"{refusal}: replay without an invalid tip records the refusal and makes one ordinary block with P")
+            if refusal == "duplicate-invalid":
+                # A landing signed by its keys can still be marked for a later
+                # failure; its invalid flag may also have survived a restart.
+                tip = {"hash": block.hash_hex, "height": H5, "status": "invalid"}
+                header = {"version": block.nVersion, "previousblockhash": info["tip_hash"]}
+                with patch.object(fresh, "cli_json", side_effect=[[tip], header]):
+                    check(fresh.invalid_landing(info), "an authenticated invalid landing remains attributable")
+                with open(path) as f:
+                    check(json.load(f)["result"] == refusal, "invalid-tip recovery preserves the durable refusal reason")
             os.unlink(m.MANUAL_LAPSE)
             # A known refusal still restores its marker after approval is withdrawn.
             os.unlink(m.LANDING_ALLOWLIST)
@@ -553,9 +561,13 @@ def test_recovery_unit(src, keys, following):
         attempt = m.remember_attempt(block, template(), info, "land")
         del attempt["block_hex"]
         m.write_state(path, json.dumps(attempt) + "\n")
-        with patch.object(m, "cli_json", return_value=[]), patch.object(m, "signing_keys", return_value=b"secret"):
-            check(raises(lambda: m.recover_attempts(info), "no stored block") and not m.lapse_requested(record_hash),
-                  "an old identity-only unfinished attempt cannot fabricate a refusal or a replacement block")
+        with patch.object(m, "cli_json", return_value=[]), patch.object(m, "signing_keys", return_value=b"secret"), \
+                patch.object(m, "cli_stdin", side_effect=AssertionError("an identity-only attempt was submitted")):
+            check(raises(lambda: m.recover_attempts(info), "unfinished block attempt has no stored block")
+                  and not m.lapse_requested(record_hash),
+                  "an old identity-only attempt without an invalid tip stops without fabricating a refusal")
+        with open(path) as f:
+            check(json.load(f) == attempt, "an unrecoverable old attempt stays unfinished")
 
 
 def test_recovery_approval_unit(src, keys, following):
@@ -741,7 +753,7 @@ def test_legacy_parity_unit(m):
     check(upgraded == legacy, "below H5 fixed time and randomness give byte-for-byte M4-B blocks")
 
 
-def bad_pq_landing(env, module, block, finish, *, malformed=False):
+def bad_pq_block(env, module, block, finish, *, malformed=False):
     """A valid classical solution with a false or malformed PQ signature."""
     from test_framework.script import CScriptOp
     from test_framework.signet_pq import WITNESS_COMMITMENT_SIZE, signet_pq_push
@@ -758,16 +770,18 @@ def bad_pq_landing(env, module, block, finish, *, malformed=False):
     return finish(block, module.miner.get_solution_from_psbt(decoded), module.GRIND)
 
 
-def reject_own_landing(env, module, *, crash=False, malformed=False):
+def reject_own_boundary(env, module, *, crash=False, malformed=False):
     finish = module.miner.finish_block
     with patch.object(module.miner, "finish_block", side_effect=lambda block, *_:
-                      bad_pq_landing(env, module, block, finish, malformed=malformed)):
+                      bad_pq_block(env, module, block, finish, malformed=malformed)):
         if crash:
             import signal
             with patch.object(module, "record_attempt_result", side_effect=lambda *_: os.kill(os.getpid(), signal.SIGKILL)):
                 module.mine_block()
         else:
-            check(module.mine_block()[2] == "bad-signet-pqblk", "real node refuses this producer's recorded landing")
+            outcome = module.mine_block()
+            check(outcome[2] == "bad-signet-pqblk", "real node refuses this producer's recorded boundary block")
+            return outcome
 
 
 def crash_before_submit(module):
@@ -1054,14 +1068,68 @@ def test_recovery_approval(env):
         verify_block(env, env.block())
 
 
+def check_headers_only(module, block_hash, height):
+    tips = module.cli_json("getchaintips", wallet=False)
+    check(any(t["hash"] == block_hash and t["status"] == "headers-only" for t in tips)
+          and not any(t["height"] == height and t["status"] == "invalid" for t in tips),
+          "a signature refusal leaves a headers-only tip and no invalid tip at that height")
+
+
+def test_intent_refusal(env):
+    """A refused intent replays its reason, then retries while still approved."""
+    from test_framework.signet_keys import SignetKeySet
+    original = SignetKeySet(env.pq_pubkey, env.slh_pubkey)
+    target = env.following if env.keys == original else original
+    tx, effective = env.change(target)
+    check(env.module().mine_block([tx.serialize().hex()])[2] is None, "intent refusal change included")
+    env.approve()
+    env.until(effective - 2)
+    module = env.module()
+    info = module.block_key_info()
+    before = set(os.listdir(module.BLOCK_ATTEMPTS))
+    with patch.object(module, "record_attempt_result", side_effect=RuntimeError("stopped before recording the refusal")):
+        check(raises(lambda: reject_own_boundary(env, module), "stopped before recording the refusal"),
+              "an interrupted intent submission leaves its node refusal unrecorded")
+    created = set(os.listdir(module.BLOCK_ATTEMPTS)) - before
+    check(len(created) == 1, "the interrupted intent leaves exactly one durable attempt")
+    attempt_path = os.path.join(module.BLOCK_ATTEMPTS, created.pop())
+    with open(attempt_path) as f:
+        attempt = json.load(f)
+    check("result" not in attempt and attempt["block_hex"]
+          and module.attempt_matches(attempt, attempt["block_hash"], info, "intent")
+          and not os.path.exists(module.MANUAL_LAPSE), "the complete intent stays unfinished without a lapse marker")
+    check_headers_only(module, attempt["block_hash"], effective - 1)
+    check(module.cli_stdin("submitblock", attempt["block_hex"], wallet=False) == "bad-signet-pqblk",
+          "submitting the refused intent again repeats its signature reason")
+    p = env.mine(1)
+    with open(attempt_path) as f:
+        outcome = json.load(f)
+    check(p.returncode != 0 and b"block rejected: bad-signet-pqblk" in p.stderr
+          and env.height() == effective - 2 and outcome == {**attempt, "result": "bad-signet-pqblk"}
+          and not os.path.exists(module.MANUAL_LAPSE),
+          f"intent replay records the signature reason and fails without lapsing: {p.stderr.decode()[-400:]}")
+    check_headers_only(module, attempt["block_hash"], effective - 1)
+    env.until(effective - 1)
+    verify_block(env, env.block(), intent=True, following=target)
+    check(env.block().hash_hex != attempt["block_hash"] and not os.path.exists(module.MANUAL_LAPSE),
+          "the next process makes another approved intent without a lapse marker")
+    env.until(effective)
+    verify_block(env, env.block(), land=True, following=target)
+    env.keys = target
+    env.until(effective + 1)
+    verify_block(env, env.block())
+
+
 def test_producer_boundary(env):
     """Fresh processes at E-2/E-1/E/E+1, denials, restarts and transient faults."""
     # Both ML-DSA seeds remain available for alternating changes.
+    from test_framework.messages import CBlock, from_hex
+    from test_framework.script import CScript
     from test_framework.signet_keys import SignetKeySet
     original = SignetKeySet(env.pq_pubkey, env.slh_pubkey)
     target = env.following if env.keys == original else original
     for case in ("allowlist", "missing", "missing-land", "timeout", "foreign", "rejected", "crash-refusal",
-                 "crash-refusal-restart", "crash-checkblock", "crash-before-submit", "restart", "manual"):
+                 "crash-refusal-restart", "crash-checkblock", "crash-before-submit", "restart", "signed-invalid", "manual"):
         tx, effective = env.change(target)
         check(env.module().mine_block([tx.serialize().hex()])[2] is None, f"{case}: tight min_delay change included")
         env.until(effective - 2)
@@ -1095,13 +1163,42 @@ time.sleep(600)""")
             info = module.block_key_info()
             block, _ = module.prepare_key_block(tmpl, module.reward_spk(), info, land=True)
             # This construction uses no PQ secret, only the challenge wallet.
-            block = bad_pq_landing(env, module, block, module.miner.finish_block)
+            block = bad_pq_block(env, module, block, module.miner.finish_block)
             check(module.cli_stdin("submitblock", block.serialize().hex(), wallet=False) == "bad-signet-pqblk",
-                  "a third party's well-formed bad landing is invalid")
-            check(any(t["hash"] == block.hash_hex and t["status"] == "invalid"
-                      for t in module.cli_json("getchaintips", wallet=False)), "foreign invalid landing is visible at startup")
+                  "the node refuses a third party's landing for its signature")
+            check_headers_only(module, block.hash_hex, effective)
         if case == "rejected":
-            reject_own_landing(env, env.module())
+            module = env.module()
+            raw, _, _ = reject_own_boundary(env, module)
+            block = from_hex(CBlock(), raw)
+            with open(os.path.join(module.BLOCK_ATTEMPTS, block.hash_hex + ".json")) as f:
+                attempt = json.load(f)
+            check(attempt["result"] == "bad-signet-pqblk" and module.lapse_requested(attempt["record_sha256"]),
+                  "a direct landing refusal is recorded and remembered before the next process")
+            check_headers_only(module, block.hash_hex, effective)
+            check(module.cli_stdin("submitblock", raw, wallet=False) == "bad-signet-pqblk",
+                  "submitting the refused landing again repeats its signature reason")
+        if case == "signed-invalid":
+            module = env.module()
+            info = module.block_key_info()
+            sign = module.sign_key_block
+            def sign_wrong_height(block, *args):
+                # Change the coinbase after the proposal, before either signature.
+                block.vtx[0].vin[0].scriptSig = CScript([effective + 1])
+                block.hashMerkleRoot = block.calc_merkle_root()
+                sign(block, *args)
+            with patch.object(module, "sign_key_block", side_effect=sign_wrong_height):
+                raw, _, result = module.mine_block()
+            block = from_hex(CBlock(), raw)
+            verify_block(env, block, land=True, following=target)
+            check(result == "bad-cb-height" and module.cli_stdin("submitblock", raw, wallet=False) == "duplicate-invalid",
+                  "a signed landing with the wrong coinbase height is marked invalid and stays so on resubmission")
+            check(any(t["hash"] == block.hash_hex and t["status"] == "invalid"
+                      for t in module.cli_json("getchaintips", wallet=False)),
+                  "a landing that fails after its signatures verify remains an invalid tip")
+            check(not module.lapse_requested(info["pending"]["record_sha256"]) and module.invalid_landing(info)
+                  and module.lapse_requested(info["pending"]["record_sha256"]),
+                  "invalid_landing finds this producer's authenticated failure and remembers the lapse")
         if case in ("crash-refusal", "crash-refusal-restart", "crash-checkblock", "crash-before-submit"):
             if case == "crash-refusal-restart":
                 # Persist the intent and parent before the rejected child exists.
@@ -1112,11 +1209,11 @@ time.sleep(600)""")
             info = module.block_key_info()
             attempts_before = set(os.listdir(module.BLOCK_ATTEMPTS))
             code = (f"import os, sys; from types import SimpleNamespace; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); "
-                    "from test_m4b_producer import load_ark0; from test_m5k_producer import reject_own_landing, crash_before_submit; ")
+                    "from test_m4b_producer import load_ark0; from test_m5k_producer import reject_own_boundary, crash_before_submit; ")
             if case == "crash-before-submit":
                 code += "crash_before_submit(load_ark0(dict(os.environ)))"
             else:
-                code += (f"reject_own_landing(SimpleNamespace(challenge=bytes.fromhex({env.challenge.hex()!r})), "
+                code += (f"reject_own_boundary(SimpleNamespace(challenge=bytes.fromhex({env.challenge.hex()!r})), "
                          f"load_ark0(dict(os.environ)), crash=True, malformed={case == 'crash-checkblock'})")
             p = subprocess.run([sys.executable, "-B", "-c", code], env=env.producer_env(),
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1131,10 +1228,13 @@ time.sleep(600)""")
             check("result" not in saved_attempt and saved_attempt["block_hex"]
                   and module.attempt_matches(saved_attempt, saved_attempt["block_hash"], info, "land"),
                   "the full candidate and its attribution survive without an outcome")
-            invalid = any(t["hash"] == saved_attempt["block_hash"] and t["status"] == "invalid"
-                          for t in module.cli_json("getchaintips", wallet=False))
-            check(invalid == (case in ("crash-refusal", "crash-refusal-restart")),
-                  f"{case}: only a stored signature refusal creates an invalid tip")
+            if case in ("crash-refusal", "crash-refusal-restart"):
+                check_headers_only(module, saved_attempt["block_hash"], effective)
+            else:
+                tips = module.cli_json("getchaintips", wallet=False)
+                check(not any(t["hash"] == saved_attempt["block_hash"] for t in tips)
+                      and not any(t["height"] == effective and t["status"] == "invalid" for t in tips),
+                      f"{case}: an unsubmitted block or a CheckBlock refusal has no indexed tip")
             if case == "crash-refusal-restart":
                 env.proc.kill()
                 env.proc.wait(timeout=30)
@@ -1142,7 +1242,7 @@ time.sleep(600)""")
                 env.start()
                 check(not any(t["hash"] == saved_attempt["block_hash"] and t["status"] == "invalid"
                               for t in module.cli_json("getchaintips", wallet=False)),
-                      "the node crash before index flush forgets the invalid landing flag")
+                      "a node restart leaves no invalid mark for the signature refusal")
         if case == "manual":
             with open(env.module().MANUAL_LAPSE, "w"):
                 pass
@@ -1150,8 +1250,11 @@ time.sleep(600)""")
             env.kill_producer()
         env.until(effective)
         landed = case not in ("allowlist", "missing", "missing-land", "rejected", "crash-refusal",
-                              "crash-refusal-restart", "crash-checkblock", "manual")
+                              "crash-refusal-restart", "crash-checkblock", "signed-invalid", "manual")
         verify_block(env, env.block(), land=landed, following=target if landed else None)
+        last_change = json.loads(env.cli("getblockkeyinfo"))["last_change"]
+        check(last_change["height"] == effective and last_change["result"] == ("landed" if landed else "lapsed"),
+              f"{case}: one block at E records the expected change outcome")
         if case in ("crash-refusal", "crash-refusal-restart", "crash-checkblock", "crash-before-submit"):
             with open(attempt_path) as f:
                 outcome = json.load(f)
@@ -1160,13 +1263,14 @@ time.sleep(600)""")
                       and not env.module().lapse_requested(saved_attempt["record_sha256"]),
                       "a pre-submit crash replays its valid landing and never lapses")
             else:
-                expected = "duplicate-invalid" if case == "crash-refusal" else "bad-signet-pqblk"
-                check(outcome["result"] == expected and env.module().lapse_requested(saved_attempt["record_sha256"]),
-                      f"{case}: the next process durably records the refusal and lapses")
+                check(outcome["result"] == "bad-signet-pqblk" and env.module().lapse_requested(saved_attempt["record_sha256"]),
+                      f"{case}: replay records the signature reason and lapses with an ordinary block signed by P")
                 if case == "crash-checkblock":
                     check(not any(t["hash"] == saved_attempt["block_hash"]
                                   for t in env.module().cli_json("getchaintips", wallet=False)),
-                          "CheckBlock refusal still has no invalid tip after replay")
+                          "a malformed signature still has no indexed tip after replay")
+                else:
+                    check_headers_only(env.module(), saved_attempt["block_hash"], effective)
         if landed:
             env.keys, target = target, env.keys
         if case == "missing-land":
@@ -1232,6 +1336,7 @@ def main():
         test_full_template(env)
         test_anchor_reorg(env)
         test_recovery_approval(env)
+        test_intent_refusal(env)
         test_producer_boundary(env)
     finally:
         env.stop()
