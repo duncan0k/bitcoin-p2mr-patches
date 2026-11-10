@@ -249,6 +249,10 @@ else
     record patches skipped
 fi
 
+# Record the ready tree once, before series identification and compilation.
+# Every later identity and source snapshot uses this commit.
+BUILD_HEAD="$(git -C "$SRC" rev-parse HEAD)"
+
 # --- what this tree actually is ----------------------------------------------
 # A runtime image's tag is derived from the patch sets recorded in the
 # provenance, so those have to describe the source that was built rather than
@@ -275,7 +279,7 @@ fi
 # ignores their index lines.
 patch_ids_of_tree() {
     local c
-    for c in $(git -C "$SRC" log --format=%H --reverse "$CORE_TAG..HEAD" 2>/dev/null); do
+    for c in $(git -C "$SRC" log --format=%H --reverse "$CORE_TAG..$BUILD_HEAD" 2>/dev/null); do
         git -C "$SRC" show --binary "$c" | git -C "$SRC" patch-id --stable | cut -d' ' -f1
     done
 }
@@ -561,13 +565,12 @@ fi
 # Built in $LOGDIR and copied out from there, so that hashing the staged
 # binaries never has to hash the half-written provenance file itself.
 write_provenance() {
-    local out="$LOGDIR/provenance.txt" head_full commit_list file
-    head_full="$(git -C "$SRC" rev-parse HEAD)"
+    local out="$LOGDIR/provenance.txt" commit_list file
     # The ordered list of commits on top of the base tag, hashed. Two builds
     # sharing this value applied the same patches in the same order; a
     # reordered or edited series gives a different value even when the patch
     # count matches.
-    commit_list="$(git -C "$SRC" log --format=%H --reverse "$CORE_TAG..HEAD" 2>/dev/null \
+    commit_list="$(git -C "$SRC" log --format=%H --reverse "$CORE_TAG..$BUILD_HEAD" 2>/dev/null \
                    | sha256sum | cut -d' ' -f1 || true)"
     {
         echo "# Provenance of the binaries in this directory."
@@ -589,7 +592,7 @@ write_provenance() {
         echo "series note         : ${SERIES_NOTE:-clean tree, patch-ids match}"
         echo "commits over tag    : $TREE_COMMITS"
         echo "patches applied     : ${applied:-0}"
-        echo "head                : $head_full"
+        echo "head                : $BUILD_HEAD"
         echo "commit list sha256  : $commit_list"
         echo "binaries            :"
         (

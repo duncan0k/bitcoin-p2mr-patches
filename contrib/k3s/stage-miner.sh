@@ -21,9 +21,10 @@
 #
 # PUBLISH_ROOT defaults to WORK (/work); its out/bin supplies the binaries,
 # out/miner supplies the checked source files, and imgctx/miner gets the context.
-# CONTEXT_ROOT and BUILT_BIN keep their explicit overrides. An explicit
-# BUILT_TREE names an unchecked tree for which the operator is responsible;
-# without it no shared source tree or git metadata is read.
+# CONTEXT_ROOT and BUILT_BIN are derived paths, with conflicting environment
+# values refused. An explicit BUILT_TREE names an unchecked tree for which
+# the operator is responsible; without it no shared source tree or git metadata
+# is read.
 #
 # --self-test exercises the key material scanner below against files it makes
 # itself and exits. It reaches no cluster, copies nothing, and does not need the
@@ -41,7 +42,6 @@ BUILT_TREE="${BUILT_TREE:-}"
 MINER_SOURCE="${BUILT_TREE:-$PUBLISH_ROOT/out/miner}"
 MINER_SOURCE_MODE=published
 [ -z "$BUILT_TREE" ] || MINER_SOURCE_MODE=tree
-BUILT_BIN="${BUILT_BIN:-$PUBLISH_ROOT/out/bin}"
 MINER_CTX="$CONTEXT_PATH/miner"
 
 # The signer that goes into the image: check-signer.sh, the one entry point of
@@ -456,6 +456,7 @@ done
 ensure_workspace
 
 log "collecting the pieces already on the volume"
+# A shared publish lock covers input checks and copying in the helper pod.
 # Checks precede context removal and also cover the copied bytes.
 collect_miner_files "$MINER_SOURCE" "$BUILT_BIN" "$MINER_CTX" "$PUBLISH_ROOT" "$MINER_SOURCE_MODE"
 

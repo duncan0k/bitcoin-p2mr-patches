@@ -5,10 +5,21 @@
 
 # Refuse aliases even when the last components do not exist yet.
 check_publish_paths() {
-    local path resolved
+    local path resolved spelled component
     for path; do
+        # Inspect prefixes too: a link followed by /.. must not disappear
+        # during lexical normalization of an existing WORK spelling.
+        component="$path"
+        while [ -n "$component" ]; do
+            [ ! -L "$component" ] || { echo "symbolic link in publish path: $component" >&2; return 1; }
+            case "$component" in
+                */*) component="${component%/*}" ;;
+                *) break ;;
+            esac
+        done
         resolved="$(realpath -m -- "$path")" || return 1
-        [ "$resolved" = "$path" ] || {
+        spelled="$(realpath -ms -- "$path")" || return 1
+        [ "$resolved" = "$spelled" ] || {
             echo "publish path resolves somewhere else: $path -> $resolved" >&2
             return 1
         }
@@ -18,68 +29,100 @@ check_publish_paths() {
 validate_publish_root() {
     local root="$1" work="${WORK:-/work}" name
     shift
-    case "$work" in
-        /*) ;;
-        *) echo "WORK must be an absolute path" >&2; return 1 ;;
-    esac
-    case "$work" in
-        /|*[!a-zA-Z0-9_./-]*|*__*|*//*|*/.|*/./*|*/..|*/../*|*/)
-            echo "WORK must use plain path components, with no dot components, trailing slash or template tokens" >&2
-            return 1
-            ;;
-    esac
+    # WORK is the build driver's existing path, with its original spelling.
+    # Only the alternate publication's name has the new spelling restriction.
     if [ "$root" != "$work" ]; then
         case "$root" in
-            "$work/pub/"*) name="${root#"$work/pub/"}" ;;
-            *) echo "PUBLISH_ROOT must be WORK ($work) or $work/pub/<name>" >&2; return 1 ;;
+            "${work%/}/pub/"*) name="${root#"${work%/}/pub/"}" ;;
+            *) echo "PUBLISH_ROOT must be WORK ($work) or ${work%/}/pub/<name>" >&2; return 1 ;;
         esac
         [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || {
             echo "PUBLISH_ROOT name must match [a-z0-9][a-z0-9-]*" >&2
             return 1
         }
     fi
-    check_publish_paths "$root" "$root/out/bin" "$root/out/bin/PROVENANCE.txt" \
+    check_publish_paths "$root" "$root/.publish.lock" "$root/out/bin" "$root/out/bin/PROVENANCE.txt" \
         "$root/out/miner" "$root/out/miner/PROVENANCE.txt" \
         "$root/imgctx/node/bin" "$root/imgctx/node/Dockerfile.node" \
         "$root/imgctx/node/PROVENANCE.txt" "$root/imgctx/miner" "$root/img" "$@"
 }
 
-# Defaults derived from PUBLISH_ROOT. An explicit CONTEXT_ROOT keeps its old
-# meaning: one directory directly under /work, including its tarball layout.
+# All consumers derive their paths from PUBLISH_ROOT. Matching old environment
+# values are harmless; conflicting values must never select another root.
 resolve_publish_context() {
+    local root context bin
     WORK="${WORK:-/work}"
     PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
     validate_publish_root "$PUBLISH_ROOT" || return 1
-    case "$PUBLISH_ROOT" in
+    root="$(realpath -ms -- "$PUBLISH_ROOT")" || return 1
+    case "$root" in
         /work|/work/*) ;;
         *) echo "image contexts must be on the volume mounted at /work" >&2; return 1 ;;
     esac
-    if [ -n "${CONTEXT_ROOT:-}" ]; then
-        case "$CONTEXT_ROOT" in
-            img|-*|*[!a-z0-9-]*)
-                echo "CONTEXT_ROOT must be one directory name of lower-case letters, digits and dashes, not img" >&2
-                return 1
-                ;;
-        esac
-        case "$CONTEXT_ROOT" in
-            imgctx) POD_PREFIX="kaniko"; IMG_SUBPATH="img" ;;
-            *) POD_PREFIX="kaniko-$CONTEXT_ROOT"; IMG_SUBPATH="$CONTEXT_ROOT/img" ;;
-        esac
-    else
-        CONTEXT_ROOT="${PUBLISH_ROOT#/work}/imgctx"
-        CONTEXT_ROOT="${CONTEXT_ROOT#/}"
-        if [ "$PUBLISH_ROOT" = /work ]; then
-            POD_PREFIX="kaniko"
-            IMG_SUBPATH="img"
-        else
-            POD_PREFIX="$(printf '%s' "$PUBLISH_ROOT" | sha256sum)" || return 1
-            POD_PREFIX="kaniko-${POD_PREFIX:0:12}"
-            IMG_SUBPATH="${PUBLISH_ROOT#/work/}/img"
-        fi
+    context="${root#/work}/imgctx"
+    context="${context#/}"
+    bin="$root/out/bin"
+    if [ "${CONTEXT_ROOT+x}" = x ] && [ "$CONTEXT_ROOT" != "$context" ]; then
+        echo "CONTEXT_ROOT is no longer an input; PUBLISH_ROOT=$PUBLISH_ROOT requires CONTEXT_ROOT=$context" >&2
+        return 1
     fi
-    CONTEXT_PATH="/work/$CONTEXT_ROOT"
-    IMG_PATH="/work/$IMG_SUBPATH"
-    validate_publish_root "$PUBLISH_ROOT" "$CONTEXT_PATH" "$IMG_PATH"
+    if [ "${BUILT_BIN+x}" = x ] && [ "$BUILT_BIN" != "$bin" ]; then
+        echo "BUILT_BIN is no longer an input; PUBLISH_ROOT=$PUBLISH_ROOT requires BUILT_BIN=$bin" >&2
+        return 1
+    fi
+    CONTEXT_ROOT="$context"
+    BUILT_BIN="$bin"
+    CONTEXT_PATH="$root/imgctx"
+    IMG_PATH="$root/img"
+    if [ "$root" = /work ]; then
+        POD_PREFIX="kaniko"
+        IMG_SUBPATH="img"
+    else
+        POD_PREFIX="$(printf '%s' "$root" | sha256sum)" || return 1
+        POD_PREFIX="kaniko-${POD_PREFIX:0:12}"
+        IMG_SUBPATH="${root#/work/}/img"
+    fi
+    validate_publish_root "$PUBLISH_ROOT" "$CONTEXT_PATH" "$IMG_PATH" "$BUILT_BIN"
+}
+
+# One persistent inode per root, never removed or replaced. The subshell owns
+# the descriptor, so every return and handled signal releases the lock.
+with_publish_lock() (
+    local root="$1" mode="$2" lock
+    shift 2
+    validate_publish_root "$root" || return 1
+    command -v flock > /dev/null || { echo "flock from util-linux is required for PUBLISH_ROOT=$root" >&2; return 1; }
+    mkdir -p -- "$root" || return 1
+    exec {lock}> "$root/.publish.lock" || return 1
+    flock "$mode" -w 60 "$lock" || {
+        echo "could not acquire publish lock ($mode) within 60 seconds for PUBLISH_ROOT=$root: $root/.publish.lock" >&2
+        return 1
+    }
+    "$@"
+)
+
+# Insert volume paths after all other template substitutions. WORK can contain
+# punctuation or template tokens, so paths travel as YAML strings, never as sed
+# replacements or text to be substituted again.
+render_image_paths() {
+    local line value index
+    local -a paths=("$1" "$2")
+    for index in 0 1; do
+        value="${paths[$index]}"
+        value="${value//\\/\\\\}"
+        value="${value//\"/\\\"}"
+        value="${value//$'\n'/\\n}"
+        value="${value//$'\r'/\\r}"
+        value="${value//$'\t'/\\t}"
+        paths[$index]="\"$value\""
+    done
+    while IFS= read -r line; do
+        case "$line" in
+            *__CONTEXT_SUBPATH__) printf '%s%s\n' "${line%__CONTEXT_SUBPATH__}" "${paths[0]}" ;;
+            *__IMG_SUBPATH__) printf '%s%s\n' "${line%__IMG_SUBPATH__}" "${paths[1]}" ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done
 }
 
 # Keep the existing bare binary names; additional records use miner/ and
@@ -150,7 +193,13 @@ verify_published_files() (
             count=$((count + 1))
         fi
     done < "$prov"
-    [ "$count" -gt 0 ] || { echo "no $prefix hashes in $prov; publish again" >&2; return 1; }
+    [ "$count" -gt 0 ] || {
+        echo "no $prefix hashes in $prov; publish again" >&2
+        if [ "$prefix" = context/ ]; then
+            echo "contexts without complete image-input provenance are refused; rebuild an M4 image with the scripts kept with the M4 release, or publish and stage a new build" >&2
+        fi
+        return 1
+    }
     shopt -s globstar dotglob nullglob
     for file in "$dir"/**; do
         [ ! -L "$file" ] || { echo "symbolic link in published files: $file" >&2; return 1; }
@@ -158,22 +207,35 @@ verify_published_files() (
         [ "$file" != "$dir/PROVENANCE.txt" ] || continue
         relative="${file#"$dir/"}"
         [ -f "$file" ] || { echo "not a regular published file: $file" >&2; return 1; }
-        [ -n "${hashes[$relative]+present}" ] || { echo "no hash for $prefix$relative in $prov; publish again" >&2; return 1; }
+        [ -n "${hashes[$relative]+present}" ] || {
+            echo "no hash for $prefix$relative in $prov; publish again" >&2
+            if [ "$prefix" = context/ ]; then
+                echo "contexts without complete image-input provenance are refused; rebuild an M4 image with the scripts kept with the M4 release, or publish and stage a new build" >&2
+            fi
+            return 1
+        }
         actual="$(sha256sum < "$file")" || return 1
         [ "${actual%% *}" = "${hashes[$relative]}" ] || { echo "sha256 differs from $prov: $file" >&2; return 1; }
     done
 )
 
-# Inspect the build tree, then copy the committed blobs. A checkout changing
-# after the check cannot change the bytes published for the recorded commit.
-snapshot_miner_files() {
-    local src="$1" dest="$2" head="$3" dirty entries mode kind object path
+# The identity was recorded before compilation, never inferred at publication.
+check_build_source() {
+    local src="$1" head="$2" current dirty
     local -a paths=(contrib/signet/miner test/functional/test_framework)
+    current="$(git -C "$src" rev-parse HEAD)" || return 1
+    [ "$current" = "$head" ] || { echo "source HEAD differs from the recorded build head; not publishing" >&2; return 1; }
     dirty="$(git -C "$src" status --porcelain --untracked-files=all -- "${paths[@]}")" || return 1
     [ -z "$dirty" ] || { echo "miner source paths have changes against HEAD; not publishing" >&2; return 1; }
     git -C "$src" diff --quiet "$head" -- "${paths[@]}" \
         || { echo "miner source paths differ from the recorded head; not publishing" >&2; return 1; }
-    entries="$(git -C "$src" ls-tree -r "$head" -- "${paths[@]}")" || return 1
+}
+
+# Copy the committed blobs, so a later checkout cannot change the snapshot.
+snapshot_miner_files() {
+    local src="$1" dest="$2" head="$3" entries mode kind object path
+    check_build_source "$src" "$head" || return 1
+    entries="$(git -C "$src" ls-tree -r "$head" -- contrib/signet/miner test/functional/test_framework)" || return 1
     [ -n "$entries" ] || { echo "no miner files at $src" >&2; return 1; }
     while read -r mode kind object path; do
         case "$mode:$kind:$path" in
@@ -194,6 +256,10 @@ snapshot_miner_files() {
 # publish_binaries <root> <staged bin> <provenance> <default Dockerfile.node> <tree>
 # Explicit returns keep failures fatal when called in a test condition too.
 publish_binaries() {
+    with_publish_lock "$1" -x publish_binaries_locked "$@"
+}
+
+publish_binaries_locked() {
     local root="$1" stage="$2" prov="$3" dockerfile="$4" src="$5" file b head="" line
     local published="$1/out/bin" ctx="$1/imgctx/node" miner="$1/out/miner"
     validate_publish_root "$root" "$stage" "$prov" "$dockerfile" \
@@ -204,6 +270,7 @@ publish_binaries() {
         fi
     done < "$prov"
     [ -n "$head" ] || { echo "no head commit in $prov" >&2; return 1; }
+    check_build_source "$src" "$head" || return 1
     mkdir -p "$published" "$ctx/bin" "$miner" || return 1
     # Invalidate every destination before changing any of its inputs.
     rm -f "$published/PROVENANCE.txt" "$ctx/PROVENANCE.txt" "$miner/PROVENANCE.txt" \
@@ -234,6 +301,16 @@ publish_binaries() {
         echo "context files       :"
         write_file_hashes "$ctx" context/ || return 1
     } >> "$published/.PROVENANCE.txt.tmp" || return 1
+    # Recheck identity and destination binaries before installing any marker.
+    check_build_source "$src" "$head" || return 1
+    for file in "$stage"/*; do
+        b="${file##*/}"
+        [ "$b" != PROVENANCE.txt ] || continue
+        verify_file_hash "$prov" "$b" "$published/$b" || return 1
+        if [ -f "$ctx/bin/$b" ]; then
+            verify_file_hash "$prov" "$b" "$ctx/bin/$b" || return 1
+        fi
+    done
     install -m 0644 "$published/.PROVENANCE.txt.tmp" "$stage/PROVENANCE.txt" || return 1
     for file in "$miner" "$ctx"; do
         install -m 0644 "$published/.PROVENANCE.txt.tmp" "$file/.PROVENANCE.txt.tmp" || return 1
@@ -246,10 +323,16 @@ publish_binaries() {
 
 # Default staging needs neither the shared source tree nor git. BUILT_TREE is
 # the deliberate escape hatch for older publications and operator-owned trees.
-stage_miner_files() (
+stage_miner_files() {
+    with_publish_lock "$4" -s stage_miner_files_locked "$@"
+}
+
+stage_miner_files_locked() (
     local src="$1" bin="$2" ctx="$3" root="$4" mode="$5" b file left right
     validate_publish_root "$root" "$src" "$bin" "$bin/PROVENANCE.txt" "$ctx" || return 1
+    ctx="$(realpath -ms -- "$ctx")" || return 1
     for file in "$src" "$bin"; do
+        file="$(realpath -ms -- "$file")" || return 1
         case "$file/" in
             "$ctx/"*) echo "miner context would replace its own input: $file" >&2; return 1 ;;
         esac
@@ -319,7 +402,7 @@ validate_publish_root \"\$@\"" bash "${WORK:-/work}" "$@"
 }
 
 collect_miner_files() {
-    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root provenance_sha256 verify_file_hash verify_published_files stage_miner_files)
+    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock provenance_sha256 verify_file_hash verify_published_files stage_miner_files stage_miner_files_locked)
 WORK=\$1; shift
 stage_miner_files \"\$@\"" bash "${WORK:-/work}" "$@"
 }
@@ -331,6 +414,10 @@ finalize_miner_context \"\$@\"" bash "${WORK:-/work}" "$@"
 }
 
 copy_image_context() {
+    with_publish_lock "$1" -s copy_image_context_locked "$@"
+}
+
+copy_image_context_locked() {
     local root="$1" src="$2" dest="$3" target="$4"
     validate_publish_root "$root" "$src" "$dest" || return 1
     cp -a -- "$src/." "$dest/" || return 1
@@ -343,11 +430,15 @@ copy_image_context() {
 # Own the private directory for the entire build, including error and signal
 # paths. Run the callback in a child shell so its EXIT trap cannot replace ours.
 with_image_context() (
-    local root="$1" src="$2" images="$3" target="$4" private
+    local root="$1" src="$2" images="$3" target="$4" private nonce
     shift 4
     validate_publish_root_on_volume "$root" "$src" "$images" "$images/p2mr-$target.tar" || return 1
     in_shell mkdir -p -- "$images" || return 1
-    private="$(in_shell mktemp -d "$images/.context-$target.XXXXXX")" || return 1
+    # Choose the remote name here, so cleanup is armed even if creation
+    # succeeds but the transport reports failure before returning to us.
+    nonce="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')" || return 1
+    [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || { echo "could not name private image context" >&2; return 1; }
+    private="$images/.context-$target-$nonce"
     remove_image_context() {
         local status=$?
         in_shell rm -rf -- "$private" || { echo "could not remove private image context: $private" >&2; status=1; }
@@ -356,7 +447,8 @@ with_image_context() (
     trap remove_image_context EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root verify_published_files copy_image_context)
+    in_shell mkdir -- "$private" || return 1
+    in_shell bash -c "$(declare -f check_publish_paths validate_publish_root with_publish_lock verify_published_files copy_image_context copy_image_context_locked)
 WORK=\$1; shift
 copy_image_context \"\$@\"" bash "${WORK:-/work}" "$root" "$src" "$private" "$target" || return 1
     ( "$@" "$private" )

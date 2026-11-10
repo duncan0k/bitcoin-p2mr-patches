@@ -52,7 +52,7 @@ spec:
                   "$BUILD_SUPPORT_SHA256" "$scripts/build-support.sh" | sha256sum -c --strict --status -
               exec /bin/bash "$scripts/build.sh"
           env:
-            - { name: WORK, value: "__WORK__" }
+            - { name: WORK, value: "/work" }
             - { name: PUBLISH_ROOT, value: "__PUBLISH_ROOT__" }
             - { name: BUILD_SH_SHA256, value: "__BUILD_SH_SHA256__" }
             - { name: BUILD_SUPPORT_SHA256, value: "__BUILD_SUPPORT_SHA256__" }
@@ -78,7 +78,7 @@ spec:
             - { name: M4S_BITCOIND, value: "__M4S_BITCOIND__" }
             # An M4-T/M4-B release bitcoind on the volume, the older build of the block key storage tests.
             - { name: M4TB_BITCOIND, value: "__M4TB_BITCOIND__" }
-            - { name: CCACHE_DIR, value: "__WORK__/ccache" }
+            - { name: CCACHE_DIR, value: "/work/ccache" }
             - { name: CCACHE_MAXSIZE, value: "20G" }
           resources:
             requests: { cpu: "__CPU__", memory: "__MEMORY__" }

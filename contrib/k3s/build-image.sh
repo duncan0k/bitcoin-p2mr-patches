@@ -15,11 +15,9 @@
 # after a build Job has finished.
 #
 # PUBLISH_ROOT defaults to WORK (/work) and supplies imgctx/ and img/ below it.
-# CONTEXT_ROOT names another directory of the work volume to take the contexts
-# from, in place of imgctx; the kaniko tarball then goes to its img/ and the
-# build pod is kaniko-<root>-<target>, so that nothing the release images use is
-# touched. The M3 development images are staged that way, in m3-imgctx
-# (m3-dev/README.md).
+# CONTEXT_ROOT and BUILT_BIN are no longer inputs. Conflicting environment
+# values are refused; contexts and tarballs always belong to PUBLISH_ROOT.
+# The context copy holds the root's shared publish lock in the helper pod.
 #
 # --self-test checks the image reference normalisation in common.sh against its
 # table and exits. It reaches no cluster and changes nothing, so it needs
@@ -95,7 +93,7 @@ require_provenance() {
 # trailing whitespace removed. The labels are padded to a column, so a long one
 # can end up flush against its colon with no space at all; ' *:' matches both.
 provenance_field() {
-    in_shell sh -c "grep '^$2 *:' '$1/PROVENANCE.txt' | head -1 | sed 's/^[^:]*: *//; s/[[:space:]]*\$//'"
+    in_shell sh -c 'grep "^$2 *:" "$1/PROVENANCE.txt" | head -1 | sed "s/^[^:]*: *//; s/[[:space:]]*$//"' sh "$1" "$2"
 }
 
 # What a set of binaries has to prove before it may become a runtime image.
@@ -340,11 +338,10 @@ POD_STARTED=1
 sed "${MIRROR_SED[@]}" \
     -e "s|__NAME__|$POD|g" \
     -e "s|__IMAGE__|$IMPORT_REF|g" \
-    -e "s|__CONTEXT_SUBPATH__|$CONTEXT_SUBPATH|g" \
     -e "s|__DOCKERFILE__|$DOCKERFILE|g" \
     -e "s|__TAR_NAME__|$TAR_NAME|g" \
-    -e "s|__IMG_SUBPATH__|$IMG_SUBPATH|g" \
-    "$HERE/kaniko.yaml" | $KUBECTL apply -f - > /dev/null
+    "$HERE/kaniko.yaml" | render_image_paths "$CONTEXT_SUBPATH" "$IMG_SUBPATH" \
+        | $KUBECTL apply -f - > /dev/null
 
 log "waiting for $POD"
 deadline=$(( $(date +%s) + 2400 ))

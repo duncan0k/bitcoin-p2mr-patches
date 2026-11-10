@@ -24,14 +24,12 @@ set -euo pipefail
 # shellcheck source=common.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-WORK="${WORK:-/work}"
+# The launcher always uses the mount from build.yaml. WORK is only a
+# build.sh setting for direct in-pod use, not a launcher parameter.
+WORK=/work
 PUBLISH_ROOT="${PUBLISH_ROOT:-$WORK}"
 printf 'publish root: %s\n' "$PUBLISH_ROOT"
 validate_publish_root "$PUBLISH_ROOT" || die "invalid PUBLISH_ROOT"
-case "$WORK" in
-    /work|/work/*) ;;
-    *) die "WORK must be on the volume mounted at /work" ;;
-esac
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%d-%H%M%S)}"
 PATCH_SETS="${PATCH_SETS:-master}"
 FRESH_CLONE="${FRESH_CLONE:-0}"
@@ -126,7 +124,6 @@ sed -e "s|__RUN_ID__|$RUN_ID|g" \
     -e "s|__BUILD_SUPPORT_SHA256__|$BUILD_SUPPORT_SHA256|g" \
     -e "s|__CPU__|$CPU|g" \
     -e "s|__MEMORY__|$MEMORY|g" \
-    -e "s|__WORK__|$WORK|g" \
     -e "s|__PUBLISH_ROOT__|$PUBLISH_ROOT|g" \
     "$HERE/build.yaml" | $KUBECTL apply -f - > /dev/null
 

@@ -189,7 +189,6 @@ tests.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `WORK` | `/work` | build state directory on the volume mounted at `/work` |
 | `PUBLISH_ROOT` | `$WORK` | `$WORK` itself or `$WORK/pub/<name>`, with the name matching `[a-z0-9][a-z0-9-]*` |
 | `RUN_ID` | UTC timestamp | names the Job and the log directory |
 | `PATCH_SETS` | `master` | directories under `/work/patches`, applied in order |
@@ -211,9 +210,10 @@ tests.
 A passing build publishes to `$PUBLISH_ROOT/out/bin`,
 `$PUBLISH_ROOT/out/miner` and `$PUBLISH_ROOT/imgctx/node`. With the defaults
 these are `/work/out/bin`, `/work/out/miner` and `/work/imgctx/node`.
-The miner source files come from the build's recorded commit, after Git checks
-that `contrib/signet/miner` and `test/functional/test_framework/` have no
-changes against it. The publication records the sha256 of every source file
+The source HEAD is recorded once after the tree is ready, before compilation
+starts. Publication refuses a different HEAD. The miner source files come from
+that recorded commit, after Git checks that `contrib/signet/miner` and
+`test/functional/test_framework/` have no changes against it. The publication records the sha256 of every source file
 and node context file. No list of reserved directories is used: an alternate
 root always has its own name below `$WORK/pub/`. Every consumer refuses
 symbolic links in the root and selected paths, also on the mounted volume.
@@ -233,8 +233,15 @@ example, a release that validates `/work/out/bin` sets and exports
 trial root must never decide which files a release packages. Each launcher,
 build driver and staging script prints its publish root as its first line.
 
-`CONTEXT_ROOT` still explicitly selects a directory directly below `/work`;
-`BUILT_BIN` still explicitly selects the miner's binaries. Without
+`CONTEXT_ROOT` and `BUILT_BIN` are no longer inputs. An environment value
+that differs from the path derived from `PUBLISH_ROOT` is refused, with that
+root in the error. Unset both when selecting a publication. `WORK` is not a
+launcher parameter: `run-build.sh` always mounts and builds at `/work`.
+Direct use of `build.sh` keeps its existing `WORK` setting and spelling,
+and an unset `PUBLISH_ROOT` follows it without new path restrictions.
+Image paths are quoted as shell arguments and inserted as YAML strings after
+other template substitutions, so punctuation and tokens stay literal.
+Symbolic links are still refused. Without
 `BUILT_TREE`, miner staging reads `$PUBLISH_ROOT/out/miner`, verifies its files
 and binaries against their provenance, and checks the copied files again.
 It reads no shared source tree or Git metadata. A publication predating these
@@ -250,11 +257,23 @@ and use that copy for both provenance reads and kaniko. The private directory
 is removed on success, failure or a handled interruption. The builder remains
 the exception to provenance checks: it has a Dockerfile but no published build.
 Runtime contexts need a complete `context/` checksum list, including the
-Dockerfile. Older provenance listed only bare binary names, so those contexts
-must be published again; an older miner context must also be staged again.
+Dockerfile. Contexts published before this format are refused: their provenance
+listed only bare binary names and cannot attest to every image input. There is
+no migration or compatibility mode. Rebuild an M4 image with the scripts kept
+as part of the M4 release. For a new build, publish and stage again.
+
+One persistent `$PUBLISH_ROOT/.publish.lock` coordinates publication and its
+readers. The publisher holds it exclusively from before removing provenance
+until after writing the last new marker. Image context copies and miner input
+checks and copies hold it shared. Each acquisition uses `flock -w 60` and
+fails with a clear message at the bound. The lock file is never removed.
+Publication runs in the Ubuntu 24.04 builder image; context copying and miner
+collection run in the pinned Ubuntu 22.04 helper from `shell.yaml`. Both
+include `flock` from the essential `util-linux` package; Kaniko only reads
+the completed private copy and does not acquire this lock.
 
 The publication helpers can be checked without a cluster, with bash,
-coreutils and Git:
+coreutils, Git and `flock` (util-linux):
 
 ```bash
 bash contrib/k3s/test-publish.sh
@@ -380,9 +399,11 @@ refuses to choose a tag at all.
 in place, so what is verified is that the tree was clean and its history
 matched a patch set at the moment the check ran, not that the bytes the
 compiler read were frozen. Nothing here takes an immutable snapshot and
-compiles that. `FRESH_CLONE=1` is the way to be certain: it deletes the tree
-and clones again, so the source cannot carry anything from an earlier run or
-from anyone's editor. Use it for any build whose image will be deployed.
+compiles that. Recording HEAD before compilation and checking HEAD and published
+source paths at publication detects drift still present then; it cannot detect
+an edit made and reverted during compilation. `FRESH_CLONE=1` deletes and
+clones the tree to remove earlier leftovers, but other builds must still keep
+off that shared tree while it is being used.
 
 A patch-set list with no tag defined is an error rather than a guess; add it to
 `node_image_for_patch_sets` in `common.sh`, or set `NODE_IMAGE` explicitly.
