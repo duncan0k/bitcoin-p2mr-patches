@@ -487,11 +487,29 @@ RPC credentials, without `verbose`, and appends one JSON line to
 start, `YYYY-MM-DDTHH:MM:SSZ`), `A` and `B`. Each node holds either
 `{"result": <getblockkeyinfo object>}` or
 `{"error": {"code": <RPC code or null>, "kind": "rpc|client|invalid-result"}}`;
-a failed client call also records `exit_status`. Raw stderr and public keys
-are not copied into the log. Only error code `-32601` means the RPC is absent.
-Other errors, including rules not enabled on the network, count as failures.
-When both nodes report `-32601`, there are no new block key alerts or notices,
+a failed client call also records `exit_status`. RPC stdout and stderr are
+captured in memory; only redacted errors are saved, and no public keys are
+requested. Only error code `-32601` means the RPC is absent. Other errors,
+including rules not enabled on the network, count as failures.
+When both nodes report `-32601`, there are no new RPC/plan alerts or notices,
 even with a malformed plan; the existing observation alerts still work.
+An already observed unplanned change continues to alert if the RPC disappears.
+
+The shell explicitly passes the collector's exit status and the run's UTC
+start to `alert.py` as `--blockkey-status` and `--blockkey-run`. Only a zero
+exit status, a newest readable sample with that exact UTC, and an age of no
+more than 20 minutes (allowing five minutes of clock skew into the future)
+confirm this run's collection. Missing status, a failed append, an unreadable
+log or a stale/mismatched sample raises `blockkey-collection`; older samples
+are never treated as this run's current state. Existing observation alerts
+continue to run. A failed collection also breaks consecutive-sample rules,
+including after a Job restart.
+
+Malformed JSON lines or sample timestamps raise `blockkey-data`. Each bad
+line is skipped as a gap: it cannot clear unplanned-change evidence or join
+the samples on either side into two consecutive runs. Later valid samples
+and the existing RPC, pod, stall and soak alerts are still evaluated.
+Collection and data faults are reported regardless of rollout state.
 
 When `last_change` is present, the probe also reads its block header and that
 header's parent with `getblockheader`. The hashes pin both reads to the same
@@ -552,8 +570,10 @@ observation history and its completion notices.
 
 | Alert or notice | Severity | When; operator action | Cooldown |
 |---|---|---|---|
+| `blockkey-collection` | Error | This run has no confirmed fresh block key sample; check the observation volume, append permissions and collector before trusting block key monitoring | 6 hours |
+| `blockkey-data` | Error | The retained block key log contains malformed lines; inspect storage and repair the log without discarding change evidence | 6 hours |
 | `blockkey-plan` | Error | The mounted plan is unreadable or malformed; fix it to the format above and reapply the ConfigMap | 6 hours |
-| `blockkey-unplanned-A/B` | Critical | A current pending change matches no complete entry; verify the cold key and ceremony record, withhold intent approval and investigate before authorizing anything | Every run until gone or fully planned, including later RPC failures |
+| `blockkey-unplanned-A/B` | Critical | A pending change matches no complete entry and no trustworthy state has cleared it; verify the cold key and ceremony record, withhold intent approval and investigate before authorizing anything | Every run until proven gone or fully planned, including unreadable anchors, rebuilds, lower tips, absent RPCs and RPC failures |
 | Planned pending appeared | Notice | One matching change appears; verify E, the record hash and both fingerprints against the ceremony and producer allowlist | Once per record and anchor, shared by A and B |
 | Planned intent decided | Notice | `pending.intent` becomes true or false, or the header lookup recovers it; true means check readiness before E, false means the change will lapse and must be rescheduled if still wanted | Once per intent block and decision per record and anchor |
 | Planned landed or lapsed | Notice | `last_change` decides a previously identified planned record; confirm the keys in force after landing, or investigate and reschedule a lapse | Once per result block per record and anchor |
@@ -568,9 +588,19 @@ observation history and its completion notices.
 Block key cooldowns are per alert; other notifications do not shorten the
 24-hour pre-H5 warning. Recovery is posted once. Lifecycle delivery and
 cooldowns use the existing `/observe/alert-state.json`, lock and webhook,
-with the same at-least-once behavior. An unreadable node does not resolve a
-previously observed unplanned change. Failed or unconfigured posts acknowledge
-nothing and are retried. A changed intent decision or result block after a
+with the same at-least-once behavior. Unplanned evidence retains the record
+hash, E, observation time and the highest observed tip height and hash.
+Recovery requires an unspent readable anchor and `migration.validated: true`
+(Core clears certification before rebuilding). The tip must advance past the
+observed height, or reach that same height with a different hash proving a
+reorganization; a complete plan match for the same record may also resolve
+at that height. A null pending value at the identical tip hash is not proof.
+Unreadable anchors, rebuilds, lower tips, missing RPCs, RPC failures and bad
+log lines retain the evidence through Job restarts and log rotation. Legacy
+saved evidence without tip metadata requires reaching E, or reobserving the
+pending record to establish its tip, before an unplanned change can clear.
+Failed or unconfigured posts acknowledge nothing and are retried.
+A changed intent decision or result block after a
 reorg gets a new notice. Migration and rollout grace periods use timestamps
 in the last 1 MiB of block key log history; RPC errors do not erase the
 elapsed evidence, while a validated migration or a completed/reversed rollout
