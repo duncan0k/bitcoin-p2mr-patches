@@ -12,14 +12,15 @@
 #
 #   $WORK/out/runs/$RUN_ID/bin   this run's binaries, written as soon as the
 #                                build finishes, whatever the tests then say
-#   $WORK/out/bin                the last set that passed every requested check
-#   $WORK/imgctx/node/bin        the same set, as the node image build context
+#   $PUBLISH_ROOT/out/bin        the last set that passed every requested check
+#   $PUBLISH_ROOT/imgctx/node/bin the same set, as the node image build context
 #
 # The last two are written only at the end of a run that passed, and each gets
 # a PROVENANCE.txt naming the patch sets, the hash of the applied commit list
 # and the check results. build-image.sh refuses a context without one.
 #
 #   WORK                   root of the work PVC mount                 (/work)
+#   PUBLISH_ROOT           root of the published binaries and contexts (/work)
 #   RUN_ID                 names the log and tmp directories          (timestamp)
 #   CORE_REPO/CORE_TAG     upstream to clone           (bitcoin/bitcoin, v31.1)
 #   CORE_COMMIT            short commit the tag must resolve to       (9be056a)
@@ -54,8 +55,13 @@
 #                          tests; empty = those cases are skipped
 #
 set -euo pipefail
+# shellcheck source=build-support.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/build-support.sh"
 
 WORK="${WORK:-/work}"
+PUBLISH_ROOT="${PUBLISH_ROOT:-/work}"
+validate_publish_root "$PUBLISH_ROOT" || exit 1
+check_publish_paths "$PUBLISH_ROOT" || exit 1
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%d-%H%M%S)}"
 CORE_REPO="${CORE_REPO:-https://github.com/bitcoin/bitcoin.git}"
 CORE_TAG="${CORE_TAG:-v31.1}"
@@ -95,9 +101,8 @@ SUMMARY="$LOGDIR/summary.txt"
 # shared directories below are written only at the very end, and only if every
 # check that was asked for passed.
 STAGE="$WORK/out/runs/$RUN_ID/bin"
-PUBLISHED="$WORK/out/bin"
-IMGCTX="$WORK/imgctx/node"
-PROVENANCE_NAME="PROVENANCE.txt"
+PUBLISHED="$PUBLISH_ROOT/out/bin"
+IMGCTX="$PUBLISH_ROOT/imgctx/node"
 mkdir -p "$LOGDIR" "$STAGE" "$WORK/test-cache"
 
 # Phase bookkeeping: every phase appends one line to the summary, so the last
@@ -569,6 +574,7 @@ write_provenance() {
         echo "# Written by contrib/k3s/build.sh only after every requested check passed."
         echo "result              : pass"
         echo "run id              : $RUN_ID"
+        echo "publish root        : $PUBLISH_ROOT"
         echo "finished            : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
         echo "core repo           : $CORE_REPO"
         echo "core tag            : $CORE_TAG"
@@ -597,20 +603,7 @@ if [ "$fn_rc" = "0" ]; then
     record TOTAL ok "$(hms "$(secs_since "$RUN_START")")"
     say "publishing $STAGE to $PUBLISHED and $IMGCTX/bin"
     prov="$(write_provenance)"
-    mkdir -p "$PUBLISHED" "$IMGCTX/bin"
-    # Replace the contents rather than merging, so a binary that this series no
-    # longer builds cannot linger and be picked up by an image build.
-    rm -f "$PUBLISHED"/* "$IMGCTX/bin"/*
-    cp -p "$STAGE"/* "$PUBLISHED/"
-    for b in bitcoind bitcoin-cli bitcoin-tx bitcoin-util bitcoin-wallet; do
-        if [ -f "$STAGE/$b" ]; then cp -p "$STAGE/$b" "$IMGCTX/bin/$b"; fi
-    done
-    # Beside the context's bin/ rather than inside it: Dockerfile.node copies
-    # bin/ wholesale, and the provenance describes the build rather than being
-    # part of the runtime.
-    install -m 0644 "$prov" "$STAGE/$PROVENANCE_NAME"
-    install -m 0644 "$prov" "$PUBLISHED/$PROVENANCE_NAME"
-    install -m 0644 "$prov" "$IMGCTX/$PROVENANCE_NAME"
+    publish_binaries "$PUBLISH_ROOT" "$STAGE" "$prov" "$WORK/imgctx/node/Dockerfile.node"
     record published ok "$PUBLISHED, $IMGCTX/bin"
 else
     record TOTAL FAILED "$(hms "$(secs_since "$RUN_START")")"

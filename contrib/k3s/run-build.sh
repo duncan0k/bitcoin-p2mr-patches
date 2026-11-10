@@ -2,7 +2,7 @@
 #
 # Start one build-and-test run and follow it.
 #
-# Publishes contrib/k3s/build.sh as the ConfigMap p2mr-build-scripts, renders
+# Publishes build.sh and build-support.sh as p2mr-build-scripts, renders
 # build.yaml for this run, applies it, waits for the Job, and prints the tail of
 # the log together with the run's summary file.
 #
@@ -39,6 +39,8 @@ FUNCTIONAL_JOBS="${FUNCTIONAL_JOBS:-16}"
 FUNCTIONAL_EXTRA_ARGS="${FUNCTIONAL_EXTRA_ARGS:-}"
 M4S_BITCOIND="${M4S_BITCOIND:-}"
 M4TB_BITCOIND="${M4TB_BITCOIND:-}"
+PUBLISH_ROOT="${PUBLISH_ROOT:-/work}"
+validate_publish_root "$PUBLISH_ROOT" || die "invalid PUBLISH_ROOT"
 CPU="${CPU:-32}"
 MEMORY="${MEMORY:-48Gi}"
 WAIT="${WAIT:-1}"
@@ -79,10 +81,22 @@ require_builder_image() {
 require_builder_image
 log "builder image $BUILDER_REF"
 
-log "publishing build.sh as the ConfigMap p2mr-build-scripts"
+# The ConfigMap is shared by launchers in several directories. The manifest
+# must reject another launcher's files, even when its build.sh predates these
+# checks. Snapshot before hashing and uploading, so both refer to the same
+# bytes even if the checkout changes. The pod check is inline in build.yaml.
+upload="$(mktemp -d)"
+trap 'rm -rf -- "$upload"' EXIT
+cp "$HERE/build.sh" "$HERE/build-support.sh" "$upload/"
+BUILD_SH_SHA256="$(sha256sum < "$upload/build.sh" | cut -d' ' -f1)"
+BUILD_SUPPORT_SHA256="$(sha256sum < "$upload/build-support.sh" | cut -d' ' -f1)"
+log "publishing build.sh and build-support.sh as the ConfigMap p2mr-build-scripts"
 $KUBECTL -n "$NS" create configmap p2mr-build-scripts \
-    --from-file=build.sh="$HERE/build.sh" \
+    --from-file=build.sh="$upload/build.sh" \
+    --from-file=build-support.sh="$upload/build-support.sh" \
     --dry-run=client -o yaml | $KUBECTL apply -f - > /dev/null
+rm -rf -- "$upload"
+trap - EXIT
 
 log "starting $JOB (patch sets: $PATCH_SETS)"
 sed -e "s|__RUN_ID__|$RUN_ID|g" \
@@ -101,6 +115,9 @@ sed -e "s|__RUN_ID__|$RUN_ID|g" \
     -e "s|__FUNCTIONAL_EXTRA_ARGS__|$FUNCTIONAL_EXTRA_ARGS|g" \
     -e "s|__M4S_BITCOIND__|$M4S_BITCOIND|g" \
     -e "s|__M4TB_BITCOIND__|$M4TB_BITCOIND|g" \
+    -e "s|__PUBLISH_ROOT__|$PUBLISH_ROOT|g" \
+    -e "s|__BUILD_SH_SHA256__|$BUILD_SH_SHA256|g" \
+    -e "s|__BUILD_SUPPORT_SHA256__|$BUILD_SUPPORT_SHA256|g" \
     -e "s|__CPU__|$CPU|g" \
     -e "s|__MEMORY__|$MEMORY|g" \
     "$HERE/build.yaml" | $KUBECTL apply -f - > /dev/null

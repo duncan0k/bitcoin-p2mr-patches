@@ -16,6 +16,8 @@ PVC="${PVC:-p2mr-work}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # contrib/k3s/../.. is the repository root, which holds patches/ and patches-m05/.
 REPO_ROOT="${REPO_ROOT:-$(cd "$HERE/../.." && pwd)}"
+# shellcheck source=build-support.sh
+. "$HERE/build-support.sh"
 
 # Name and series only. Every image this tooling writes carries an immutable
 # suffix on top of these; see build-image.sh, and builder_image_ref below.

@@ -14,6 +14,7 @@
 # successful build: build.sh stages them at /work/imgctx/node/bin, so run it
 # after a build Job has finished.
 #
+# PUBLISH_ROOT defaults to /work and supplies imgctx/ and img/ below it.
 # CONTEXT_ROOT names another directory of the work volume to take the contexts
 # from, in place of imgctx; the kaniko tarball then goes to its img/ and the
 # build pod is kaniko-<root>-<target>, so that nothing the release images use is
@@ -28,12 +29,7 @@ set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 TARGET="${1:-}"
-CONTEXT_ROOT="${CONTEXT_ROOT:-imgctx}"
-case "$CONTEXT_ROOT" in
-    imgctx) POD_PREFIX="kaniko"; IMG_SUBPATH="img" ;;
-    img|-*|*[!a-z0-9-]*) die "CONTEXT_ROOT must be one directory name of lower-case letters, digits and dashes, not img" ;;
-    *) POD_PREFIX="kaniko-$CONTEXT_ROOT"; IMG_SUBPATH="$CONTEXT_ROOT/img" ;;
-esac
+resolve_publish_context || die "invalid publish context"
 
 # BASE_IMAGE is the name and series; the immutable suffix is added below, once
 # the provenance that names the source has been read.
@@ -149,13 +145,13 @@ require_verified_provenance() {
 }
 
 if [ "$TARGET" = "node" ]; then
-    in_shell test -x "/work/$CONTEXT_ROOT/node/bin/bitcoind" \
-        || die "/work/$CONTEXT_ROOT/node/bin/bitcoind is missing; run a build Job first"
-    require_verified_provenance "/work/$CONTEXT_ROOT/node"
+    in_shell test -x "$CONTEXT_PATH/node/bin/bitcoind" \
+        || die "$CONTEXT_PATH/node/bin/bitcoind is missing; run a build Job first"
+    require_verified_provenance "$CONTEXT_PATH/node"
     # The tag follows the build. Node A and node B run deliberately different
     # series, so the name has to come from what was compiled and tested rather
     # than from whoever is typing.
-    PATCH_SETS_BUILT="$(provenance_field "/work/$CONTEXT_ROOT/node" 'patch sets verified')"
+    PATCH_SETS_BUILT="$(provenance_field "$CONTEXT_PATH/node" 'patch sets verified')"
     if [ -n "${NODE_IMAGE:-}" ]; then
         BASE_IMAGE="$NODE_IMAGE"
         log "NODE_IMAGE is set: naming this $BASE_IMAGE rather than the tag for" \
@@ -167,12 +163,12 @@ if [ "$TARGET" = "node" ]; then
     fi
 fi
 if [ "$TARGET" = "miner" ]; then
-    in_shell test -f "/work/$CONTEXT_ROOT/miner/demo/ark0.py" \
-        || die "/work/$CONTEXT_ROOT/miner is not staged; run ./stage-miner.sh first"
+    in_shell test -f "$CONTEXT_PATH/miner/demo/ark0.py" \
+        || die "$CONTEXT_PATH/miner is not staged; run ./stage-miner.sh first"
     # stage-miner.sh copies the provenance across from the published binaries it
     # took the CLI and the utility from, so the producer image is traceable to
     # the same build as a node image, and is held to the same three conditions.
-    require_verified_provenance "/work/$CONTEXT_ROOT/miner"
+    require_verified_provenance "$CONTEXT_PATH/miner"
 fi
 
 # An image this script imports is never replaced. Every build produces its own

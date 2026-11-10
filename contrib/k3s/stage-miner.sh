@@ -19,6 +19,8 @@
 #
 # Then build it with ./build-image.sh miner.
 #
+# PUBLISH_ROOT defaults to /work; its out/bin supplies the binaries, and its
+# imgctx/miner receives the context. BUILT_TREE still defaults to /work/src.
 # CONTEXT_ROOT, BUILT_TREE and BUILT_BIN change where the context goes and where
 # the built tree and the published binaries are read from (imgctx, /work/src and
 # /work/out/bin unless set): the M3 development images are staged in m3-imgctx
@@ -32,13 +34,10 @@ set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 PRODUCER_DIR="$HERE/ark0/producer"
-CONTEXT_ROOT="${CONTEXT_ROOT:-imgctx}"
+resolve_publish_context || die "invalid publish context"
 BUILT_TREE="${BUILT_TREE:-/work/src}"
-BUILT_BIN="${BUILT_BIN:-/work/out/bin}"
-case "$CONTEXT_ROOT" in
-    img|-*|*[!a-z0-9-]*) die "CONTEXT_ROOT must be one directory name of lower-case letters, digits and dashes, not img" ;;
-esac
-MINER_CTX="/work/$CONTEXT_ROOT/miner"
+BUILT_BIN="${BUILT_BIN:-$PUBLISH_ROOT/out/bin}"
+MINER_CTX="$CONTEXT_PATH/miner"
 
 # The signer that goes into the image: check-signer.sh, the one entry point of
 # that check, which Dockerfile.miner runs too. It is Python; the shell pod (plain
@@ -452,33 +451,8 @@ done
 ensure_workspace
 
 log "collecting the pieces already on the volume"
-in_shell sh -c '
-set -eu
-src="$1" bin="$2" ctx="$3"
-test -f "$src/contrib/signet/miner" || { echo "no built tree at $src" >&2; exit 1; }
-test -x "$bin/bitcoin-cli" || { echo "no binaries at $bin" >&2; exit 1; }
-# The SLH-DSA block signer of M4-B, published by build.sh from a build with the
-# M4-B series (patches-m4b/, applied after patches-m4t/); an older set of
-# binaries cannot make this image.
-test -x "$bin/signet-slh-sign" || { echo "no signet-slh-sign at $bin: build with the M4-T and M4-B series (PATCH_SETS ending in m4r m4t m4b)" >&2; exit 1; }
-# /work/out/bin is written only by a build that passed every check it was asked
-# to run, and the provenance beside the binaries is what says so. Carry it into
-# the image context so build-image.sh can require it here too.
-test -f "$bin/PROVENANCE.txt" || {
-    echo "no PROVENANCE.txt beside $bin: those binaries were not published by a passing build" >&2
-    exit 1
-}
-rm -rf "$ctx"
-mkdir -p "$ctx/bin" \
-         "$ctx/bitcoin/contrib/signet" \
-         "$ctx/bitcoin/test/functional" \
-         "$ctx/demo"
-cp "$src/contrib/signet/miner" "$ctx/bitcoin/contrib/signet/miner"
-cp -r "$src/test/functional/test_framework" "$ctx/bitcoin/test/functional/"
-find "$ctx/bitcoin" -name __pycache__ -type d -prune -exec rm -rf {} +
-cp "$bin/bitcoin-cli" "$bin/bitcoin-util" "$bin/signet-slh-sign" "$ctx/bin/"
-cp "$bin/PROVENANCE.txt" "$ctx/PROVENANCE.txt"
-' sh "$BUILT_TREE" "$BUILT_BIN" "$MINER_CTX"
+# The HEAD guard runs before the context is removed or any source is copied.
+collect_miner_files "$BUILT_TREE" "$BUILT_BIN" "$MINER_CTX" "$PUBLISH_ROOT"
 
 # The copy in the image context, streamed out of the pod into check-signer.sh
 # (Python, which the shell pod lacks). Dockerfile.miner checks the same file again
