@@ -34,6 +34,15 @@ def script(name):
     return "".join(body)
 
 
+def probe():
+    """Load the helper definitions from the deployed shell's Python heredoc."""
+    source = script("observe.sh").split('blockkey_sequence="$(python3 - "$ts" <<\'PY\'\n', 1)[1]
+    source = source.split("print(collect(sys.argv[1]))", 1)[0]
+    module = types.ModuleType("deployed_probe")
+    exec(compile(source, str(MANIFEST) + ":observe.sh", "exec"), module.__dict__)
+    return module
+
+
 def digest(value):
     return "%064x" % value
 
@@ -65,12 +74,20 @@ def info(tip=74000, change=None):
     }
 
 
-def success(value=None, decided=None, intent_error=None):
+def success(value=None, decided=None, intent_error=None, orphaned=None, branch_error=None):
     out = {"result": info() if value is None else value}
     if decided is not None:
         out["decided_intent"] = {"hash": digest(79999), "height": 79999, "value": decided}
     if intent_error is not None:
         out["intent_error"] = intent_error
+    anchor = out["result"]["anchor"]
+    if (branch_error is None and out["result"]["pending"] is not None
+            and anchor["state"] == "unspent" and anchor["created_height"] is not None):
+        out["anchor_block"] = {"hash": digest(anchor["created_height"]), "height": anchor["created_height"]}
+    if orphaned is not None:
+        out["orphaned_block"] = orphaned
+    if branch_error is not None:
+        out["branch_error"] = branch_error
     return out
 
 
@@ -86,7 +103,7 @@ class AlertTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         paths = {name: str(self.root / name.lower()) for name in
-                 ("OBSERVE_LOG", "SOAK_LOG", "BLOCKKEY_LOG", "EVIDENCE", "PLAN", "STATE", "LOCK")}
+                 ("OBSERVE_LOG", "SOAK_LOG", "BLOCKKEY_LOG", "SEQUENCE", "EVIDENCE", "PLAN", "STATE", "LOCK")}
         self.files = {name: Path(path) for name, path in paths.items()}
         replacement = patch.multiple(self.alert, **paths)
         replacement.start()
@@ -111,6 +128,7 @@ class AlertTests(unittest.TestCase):
     def sample(self, offset, a=None, b=None, collect=True):
         when = self.start + offset
         self.sequence += 1
+        self.files["SEQUENCE"].write_text(json.dumps(self.sequence), encoding="utf-8")
         a = success(info(74000 + offset // 600)) if a is None else a
         b = copy.deepcopy(a) if b is None else b
         if collect:
@@ -146,6 +164,17 @@ class AlertTests(unittest.TestCase):
                    if node in entry["samples"]]
         self.assertEqual(len(samples), 1)
         return samples[0]
+
+    def reset_evidence(self):
+        """Use the deployed reset handler before reserving the next run."""
+        collector = probe()
+        collector.SEQUENCE = str(self.files["SEQUENCE"])
+        collector.EVIDENCE = str(self.files["EVIDENCE"])
+        collector.ALERT_LOCK = str(self.files["LOCK"])
+        collector.EVIDENCE_RESET = str(self.root / "evidence-reset")
+        Path(collector.EVIDENCE_RESET).write_text(json.dumps(self.sequence), encoding="utf-8")
+        collector.prepare_evidence(self.sequence)
+        self.assertFalse(Path(collector.EVIDENCE_RESET).exists())
 
     def restart(self):
         """A new process must recover evidence from the persisted files."""
@@ -617,6 +646,7 @@ class AlertTests(unittest.TestCase):
                 self.assertIn("blockkey-unplanned-A: CRITICAL", text)
                 self.assertNotIn("resolved: blockkey-unplanned", text)
                 self.assertEqual(self.node_evidence()["sequence"], 1)
+        self.reset_evidence()
         text = self.evaluate(self.sample(2400, success(info(74000, pending())), failure()))
         self.assertIn("blockkey-unplanned-A", text.partition("resolved:")[2])
         self.assertEqual(self.evidence()["entries"], {})
@@ -647,7 +677,7 @@ class AlertTests(unittest.TestCase):
         self.assertIn("blockkey-collection: ERROR", text)
         self.assertEqual(self.evidence()["entries"], {})
 
-    def test_unreadable_log_does_not_commit_an_empty_rebuild(self):
+    def test_unreadable_log_commits_incomplete_recovery_without_claiming_coverage(self):
         self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
         self.files["EVIDENCE"].unlink()
         when = self.sample(600, failure(), failure())
@@ -655,7 +685,7 @@ class AlertTests(unittest.TestCase):
             text = self.evaluate(when)
         self.assertIn("blockkey-evidence: ERROR", text)
         self.assertIn("blockkey-collection: ERROR", text)
-        self.assertFalse(self.files["EVIDENCE"].exists())
+        self.assertTrue(self.evidence()["recovery_incomplete"])
         text = self.evaluate(self.sample(1200, failure(), failure()))
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)
         self.assertEqual(self.node_evidence()["sequence"], 1)
@@ -756,7 +786,6 @@ class AlertTests(unittest.TestCase):
         text = self.evaluate(self.sample(600, success(reorganized), failure()))
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)
         self.assertEqual(self.node_evidence()["tip_height"], 75000)
-        self.files["EVIDENCE"].unlink()
         self.restart()
         text = self.evaluate(self.sample(1200, failure(-28), failure()))
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)
@@ -853,7 +882,6 @@ class AlertTests(unittest.TestCase):
 
     def test_deeply_nested_plan_stays_silent_without_either_rpc(self):
         self.files["PLAN"].write_text("[" * 2000 + "0" + "]" * 2000, encoding="utf-8")
-        self.files["EVIDENCE"].unlink()
         when = self.sample(0, failure(), failure())
         self.ordinary_faults(when)
         with patch.object(self.alert, "load_plan", side_effect=AssertionError("must not read a plan")):
@@ -1069,17 +1097,253 @@ class AlertTests(unittest.TestCase):
         self.assertNotIn("all clear", text)
 
 
+    def test_lost_evidence_after_rotation_stays_incomplete_until_restored(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        backup = self.files["EVIDENCE"].read_text(encoding="utf-8")
+        self.files["BLOCKKEY_LOG"].write_text("", encoding="utf-8")
+        self.files["EVIDENCE"].unlink()
+        self.plan()
+        for offset, current in ((600, failure()), (1200, failure(-28)),
+                                (1800, success(info(75001))), (2400, success(info(75000, pending())))):
+            with self.subTest(offset=offset):
+                self.restart()
+                text = self.evaluate(self.sample(offset, current, failure()))
+                self.assertIn("blockkey-evidence: ERROR", text)
+                self.assertIn("evidence recovery incomplete", text)
+                self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+                self.assertNotIn("resolved: blockkey-unplanned", text)
+                self.assertTrue(self.evidence()["recovery_incomplete"])
+        self.files["EVIDENCE"].write_text(backup, encoding="utf-8")
+        self.restart()
+        text = self.evaluate(self.sample(3000, failure(), failure()))
+        self.assertNotIn("blockkey-evidence: ERROR", text)
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("recovery_incomplete", self.evidence())
+        text = self.evaluate(self.sample(3600, success(info(75001)), failure()))
+        self.assertIn("blockkey-unplanned-A", text.partition("resolved:")[2])
+
+    def test_incomplete_recovery_survives_delivery_state_loss_until_reset(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.files["BLOCKKEY_LOG"].write_text("", encoding="utf-8")
+        self.files["EVIDENCE"].unlink()
+        text = self.evaluate(self.sample(600, failure(), failure()))
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
+        self.files["STATE"].unlink()
+        self.restart()
+        text = self.evaluate(self.sample(1200, failure(), failure()))
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertTrue(self.evidence()["recovery_incomplete"])
+        self.reset_evidence()
+        checkpoint = self.sequence
+        self.assertEqual(self.evidence()["sequence"], checkpoint)
+        self.restart()
+        text = self.evaluate(self.sample(1800, failure(), failure()))
+        self.assertNotIn("blockkey-evidence: ERROR", text)
+        self.assertNotIn("recovery_incomplete", self.evidence())
+
+    def test_counter_exists_without_evidence_is_never_a_silent_first_start(self):
+        self.files["EVIDENCE"].unlink()
+        text = self.evaluate(self.sample(0, failure(), failure()))
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertTrue(self.evidence()["recovery_incomplete"])
+        self.restart()
+        self.assertIn("blockkey-evidence: ERROR", self.evaluate(self.sample(600, failure(), failure())))
+
+    def test_unreadable_evidence_keeps_recovery_incomplete_on_later_runs(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        self.files["BLOCKKEY_LOG"].write_text("", encoding="utf-8")
+        original_open = open
+
+        def unreadable(path, *args, **kwargs):
+            if str(path) == self.alert.EVIDENCE:
+                raise PermissionError("unreadable evidence")
+            return original_open(path, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=unreadable):
+            text = self.evaluate(self.sample(600, failure(), failure()))
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
+        self.assertTrue(self.evidence()["recovery_incomplete"])
+        self.restart()
+        text = self.evaluate(self.sample(1200, failure(), failure()))
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
+
+    def test_lower_reorganization_resolves_with_current_orphan_proof(self):
+        changed = info(75000, pending())
+        changed["anchor"].update(outpoint=digest(90) + ":0", created_height=74900)
+        self.evaluate(self.sample(0, success(changed), failure()))
+        self.assertEqual(self.node_evidence()["created_block"], digest(74900))
+        self.files["BLOCKKEY_LOG"].write_text("", encoding="utf-8")
+        self.restart()
+        orphaned = {"hash": digest(74900), "height": 74900, "confirmations": -1}
+        text = self.evaluate(self.sample(600, success(info(74950), orphaned=orphaned), failure()))
+        self.assertIn("resolved: blockkey-unplanned-A", text)
+        self.assertEqual(self.evidence()["entries"], {})
+        self.assertEqual(self.evaluate(self.sample(1200, success(info(74950)), failure())), "")
+
+    def test_orphaned_change_clears_even_when_another_change_is_pending(self):
+        changed = info(75000, pending())
+        changed["anchor"].update(outpoint=digest(90) + ":0", created_height=74900)
+        self.evaluate(self.sample(0, success(changed), failure()))
+        replacement = info(74950, pending())
+        replacement["pending"]["record_sha256"] = digest(20)
+        orphaned = {"hash": digest(74900), "height": 74900, "confirmations": -1}
+        text = self.evaluate(self.sample(600, success(replacement, orphaned=orphaned), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned-A", text)
+        self.assertEqual({value["record_sha256"] for value in self.evidence()["entries"].values()}, {digest(20)})
+
+    def test_lower_reorganization_requires_matching_current_trustworthy_proof(self):
+        changed = info(75000, pending())
+        changed["anchor"].update(outpoint=digest(90) + ":0", created_height=74900)
+        self.evaluate(self.sample(0, success(changed), failure()))
+        original = self.node_evidence()
+        orphaned = {"hash": digest(74900), "height": 74900, "confirmations": -1}
+        same = info(74950)
+        same["anchor"]["outpoint"] = changed["anchor"]["outpoint"]
+        missing = info(74950)
+        missing["anchor"].update(state="missing", created_height=None)
+        rebuilding = info(74950)
+        rebuilding["migration"]["validated"] = False
+        cases = [
+            (success(info(74950), orphaned={**orphaned, "confirmations": 1}), failure(), 0),
+            (success(info(74950), orphaned={**orphaned, "hash": digest(99)}), failure(), 0),
+            (success(info(74950), orphaned={**orphaned, "height": 74899}), failure(), 0),
+            (success(same, orphaned=orphaned), failure(), 0),
+            (success(missing, orphaned=orphaned), failure(), 0),
+            (success(rebuilding, orphaned=orphaned), failure(), 0),
+            (failure(), success(info(74950), orphaned=orphaned), 0),
+            (success(info(74950), orphaned=orphaned), failure(), 1),
+            (success(info(74950), branch_error={"code": None, "kind": "client"}), failure(), 0),
+        ]
+        for index, (a, b, status) in enumerate(cases):
+            with self.subTest(index=index):
+                text = self.evaluate(self.sample((index + 1) * 600, a, b), status=status)
+                self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+                self.assertNotIn("resolved: blockkey-unplanned-A", text)
+                self.assertEqual(self.node_evidence(), original)
+
+    def test_historical_orphan_proof_cannot_clear_a_surviving_ledger(self):
+        changed = info(75000, pending())
+        changed["anchor"].update(outpoint=digest(90) + ":0", created_height=74900)
+        self.evaluate(self.sample(0, success(changed), failure()))
+        orphaned = {"hash": digest(74900), "height": 74900, "confirmations": -1}
+        self.sample(600, success(info(74950), orphaned=orphaned), failure())
+        self.restart()
+        text = self.evaluate(self.sample(1200, failure(-28), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
+
+    def test_older_evidence_without_creation_hash_keeps_existing_clearing_rules(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        evidence = self.evidence()
+        for entry_value in evidence["entries"].values():
+            for seen in entry_value["samples"].values():
+                del seen["created_block"]
+                del seen["created_height"]
+        self.files["EVIDENCE"].write_text(json.dumps(evidence), encoding="utf-8")
+        self.restart()
+        orphaned = {"hash": digest(73100), "height": 73100, "confirmations": -1}
+        value = info(74950)
+        value["anchor"]["outpoint"] = digest(90) + ":0"
+        text = self.evaluate(self.sample(600, success(value, orphaned=orphaned), failure()))
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("blockkey-evidence: ERROR", text)
+        text = self.evaluate(self.sample(1200, success(info(75001)), failure()))
+        self.assertIn("resolved: blockkey-unplanned-A", text)
+
+    def test_huge_sequence_is_a_gap_and_normal_samples_still_advance(self):
+        blocked = info()
+        blocked["blocked_on_intent"] = {"hash": digest(50), "height": 79999}
+        self.evaluate(self.sample(0, success(blocked)))
+        corrupt = {"sequence": 1000000000, "utc": self.alert.iso(self.start + 600),
+                   "A": success(info(75000, pending())), "B": failure()}
+        with self.files["BLOCKKEY_LOG"].open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(corrupt) + "\n")
+        text = self.evaluate(self.sample(600, success(blocked)))
+        self.assertIn("blockkey-data: ERROR", text)
+        self.assertNotIn("blockkey-collection: ERROR", text)
+        self.assertNotIn("blockkey-blocked-A: WARNING", text)
+        self.assertEqual(self.evidence()["sequence"], 2)
+        self.assertEqual(self.evidence()["entries"], {})
+        text = self.evaluate(self.sample(1200, success(blocked)))
+        self.assertIn("blockkey-blocked-A: WARNING", text)
+        self.assertEqual(self.evidence()["sequence"], 3)
+        rows = self.files["BLOCKKEY_LOG"].read_text(encoding="utf-8").splitlines()
+        self.files["BLOCKKEY_LOG"].write_text("\n".join(
+            row for row in rows if json.loads(row)["sequence"] != 1000000000) + "\n", encoding="utf-8")
+        self.restart()
+        text = self.evaluate(self.sample(1800, success(blocked)))
+        self.assertNotIn("blockkey-collection: ERROR", text)
+        self.assertEqual(self.evidence()["sequence"], 4)
+
+    def test_rebuild_uses_only_current_and_one_previous_log(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        log = self.files["BLOCKKEY_LOG"]
+        log.rename(str(log) + ".2")
+        other = info(75001, pending())
+        other["pending"]["record_sha256"] = digest(20)
+        self.sample(600, success(other), failure())
+        log.rename(str(log) + ".1")
+        self.files["EVIDENCE"].unlink()
+        self.files["STATE"].unlink()
+        text = self.evaluate(self.sample(1200, failure(), failure()))
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertTrue(self.evidence()["recovery_incomplete"])
+        self.assertEqual({value["record_sha256"] for value in self.evidence()["entries"].values()}, {digest(20)})
+
+    def test_oversized_retained_logs_are_bounded_even_before_collector_rotation(self):
+        self.evaluate(self.sample(0, success(info(75000, pending())), failure()))
+        log = self.files["BLOCKKEY_LOG"]
+        old = log.read_text(encoding="utf-8")
+        oversized = old + " " * (self.alert.BLOCKKEY_LOG_MAX + 100) + "\n"
+        log.write_text(oversized, encoding="utf-8")
+        Path(str(log) + ".1").write_text(oversized, encoding="utf-8")
+        self.files["EVIDENCE"].unlink()
+        when = self.sample(600, failure(), failure())
+        with patch.object(self.alert, "tail", wraps=self.alert.tail) as reads:
+            text = self.evaluate(when)
+        key_reads = [call.args for call in reads.call_args_list if call.args[0].startswith(str(log))]
+        self.assertEqual(key_reads, [(str(log) + ".1", 2 * 1024 * 1024), (str(log), 2 * 1024 * 1024)])
+        self.assertTrue(self.evidence()["recovery_incomplete"])
+        self.assertEqual(self.evidence()["entries"], {})
+        self.assertIn("blockkey-evidence: ERROR", text)
+        self.assertIn("blockkey-unplanned-A: CRITICAL", text)
+        self.assertNotIn("resolved: blockkey-unplanned", text)
+
+    def test_ordinary_delivery_and_heartbeat_precede_failed_blockkey_evaluation(self):
+        when = self.sample(0)
+        self.ordinary_faults(when)
+        calls = []
+
+        def post(text):
+            calls.append("ordinary" if "NEW rpc-A:" in text else "blockkeys")
+            return True
+
+        def read(*args):
+            calls.append("read-blockkeys")
+            raise RuntimeError("block key evaluation failed")
+
+        with patch.object(self.alert, "post", side_effect=post), \
+                patch.object(self.alert, "heartbeat", side_effect=lambda: calls.append("heartbeat")), \
+                patch.object(self.alert, "read_blockkeys", side_effect=read):
+            self.assertEqual(self.alert.main(["alert.py", "--blockkey-run", self.alert.iso(when),
+                                             "--blockkey-sequence", str(self.sequence), "--blockkey-status", "0"],
+                                            now=when), 0)
+        self.assertEqual(calls, ["ordinary", "heartbeat", "read-blockkeys", "blockkeys"])
+
+
 class ProbeTests(unittest.TestCase):
     def setUp(self):
-        # Load the helper definitions from the deployed shell's Python heredoc.
-        source = script("observe.sh").split('blockkey_sequence="$(python3 - "$ts" <<\'PY\'\n', 1)[1]
-        source = source.split("print(collect(sys.argv[1]))", 1)[0]
-        self.probe = types.ModuleType("deployed_probe")
-        exec(compile(source, str(MANIFEST) + ":observe.sh", "exec"), self.probe.__dict__)
+        self.probe = probe()
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        for name in ("BLOCKKEY_LOG", "SEQUENCE", "SEQUENCE_LOCK", "EVIDENCE"):
+        for name in ("BLOCKKEY_LOG", "SEQUENCE", "SEQUENCE_LOCK", "EVIDENCE", "EVIDENCE_RESET", "ALERT_LOCK"):
             setattr(self.probe, name, str(self.root / name.lower()))
 
     def test_cli_method_not_found_code_is_preserved_without_stderr(self):
@@ -1102,7 +1366,7 @@ class ProbeTests(unittest.TestCase):
 
     def test_collector_exit_status_is_passed_to_alert(self):
         source = script("observe.sh")
-        section = source[source.index("blockkey_status=0\n"):]
+        section = source[source.index("# Deliver the established alerts"):]
         for status in (0, 1):
             with self.subTest(status=status):
                 # Exercise the deployed shell handoff without executing the
@@ -1117,7 +1381,8 @@ class ProbeTests(unittest.TestCase):
                         '}\n') % (status, status)
                 call = subprocess.run(["sh", "-c", stub + section], capture_output=True, text=True, check=True)
                 self.assertEqual(call.stdout.splitlines(),
-                                 ["/script/alert.py", "--blockkey-run", "2026-11-09T00:00:00Z",
+                                 ["/script/alert.py", "--ordinary-only",
+                                  "/script/alert.py", "--blockkeys-only", "--blockkey-run", "2026-11-09T00:00:00Z",
                                   "--blockkey-sequence", "7" if status == 0 else "0",
                                   "--blockkey-status", str(status)])
 
@@ -1167,16 +1432,16 @@ class ProbeTests(unittest.TestCase):
             calls.append("replace")
             original_replace(source, target)
 
-        def rpc(node):
+        def rpc(node, evidence, sequence):
             self.assertEqual(json.loads(Path(self.probe.SEQUENCE).read_text(encoding="utf-8")), 1)
-            self.assertEqual(calls, ["file", "replace", "directory"])
+            self.assertEqual(calls, ["file", "replace", "directory", "file", "replace", "directory"])
             return failure()
 
         with patch.object(self.probe.os, "fsync", side_effect=sync), \
                 patch.object(self.probe.os, "replace", side_effect=replace), \
                 patch.object(self.probe, "result", side_effect=rpc):
             self.assertEqual(self.probe.collect("2026-11-09T00:00:00Z"), 1)
-        self.assertEqual(calls, ["file", "replace", "directory", "file", "directory"])
+        self.assertEqual(calls, ["file", "replace", "directory", "file", "replace", "directory", "file", "directory"])
 
     def test_probe_recovers_intent_from_hash_pinned_headers(self):
         value = info(80000)
@@ -1190,6 +1455,131 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(result["result"], value)
         self.assertEqual(result["decided_intent"], {"hash": digest(79999), "height": 79999, "value": True})
         self.assertEqual([call.args for call in header.call_args_list], [("a", digest(80000)), ("a", digest(79999))])
+
+
+    def test_true_first_start_initializes_evidence_before_probing(self):
+        with patch.object(self.probe, "result", return_value=failure()):
+            self.probe.collect("2026-11-09T00:00:00Z")
+        self.assertEqual(json.loads(Path(self.probe.EVIDENCE).read_text(encoding="utf-8")),
+                         {"version": 1, "sequence": 0, "entries": {}})
+
+    def test_reset_marker_must_name_the_current_sequence(self):
+        with patch.object(self.probe, "result", return_value=failure()):
+            self.probe.collect("2026-11-09T00:00:00Z")
+        evidence = {"version": 1, "sequence": 1, "entries": {}, "recovery_incomplete": True}
+        Path(self.probe.EVIDENCE).write_text(json.dumps(evidence), encoding="utf-8")
+        for marker in ("0", "2", "true", '"1"', "{broken"):
+            with self.subTest(marker=marker):
+                Path(self.probe.EVIDENCE_RESET).write_text(marker, encoding="utf-8")
+                with patch.object(self.probe, "result") as rpc:
+                    with self.assertRaises(ValueError):
+                        self.probe.collect("2026-11-09T00:10:00Z")
+                rpc.assert_not_called()
+                self.assertEqual(json.loads(Path(self.probe.SEQUENCE).read_text(encoding="utf-8")), 1)
+                self.assertEqual(json.loads(Path(self.probe.EVIDENCE).read_text(encoding="utf-8")), evidence)
+        Path(self.probe.EVIDENCE_RESET).write_text("1\n", encoding="utf-8")
+        with patch.object(self.probe, "result", return_value=failure()):
+            self.assertEqual(self.probe.collect("2026-11-09T00:10:00Z"), 2)
+        self.assertFalse(Path(self.probe.EVIDENCE_RESET).exists())
+        self.assertEqual(json.loads(Path(self.probe.EVIDENCE).read_text(encoding="utf-8")),
+                         {"version": 1, "sequence": 1, "entries": {}})
+
+    def test_previous_log_also_prevents_restarting_a_missing_counter(self):
+        Path(self.probe.BLOCKKEY_LOG + ".1").write_text("{}\n", encoding="utf-8")
+        with patch.object(self.probe, "result") as rpc:
+            with self.assertRaises(ValueError):
+                self.probe.collect("2026-11-09T00:00:00Z")
+        rpc.assert_not_called()
+
+    def test_rotation_keeps_only_current_and_previous_at_most_two_mib_each(self):
+        limit = self.probe.BLOCKKEY_LOG_MAX
+        self.assertEqual(limit, 2 * 1024 * 1024)
+        with patch.object(self.probe, "result", return_value=failure()):
+            self.probe.collect("2026-11-09T00:00:00Z")
+            log = Path(self.probe.BLOCKKEY_LOG)
+            old = b'{"old":true}\n'
+            previous = old * (limit // len(old))
+            log.write_bytes(previous)
+            self.probe.collect("2026-11-09T00:10:00Z")
+            self.assertEqual(Path(str(log) + ".1").read_bytes(), previous)
+            self.assertEqual(json.loads(log.read_text(encoding="utf-8"))["sequence"], 2)
+            newer = b'{"newer":true}\n'
+            previous = newer * (limit // len(newer))
+            log.write_bytes(previous)
+            self.probe.collect("2026-11-09T00:20:00Z")
+        self.assertEqual(Path(str(log) + ".1").read_bytes(), previous)
+        self.assertEqual(json.loads(log.read_text(encoding="utf-8"))["sequence"], 3)
+        for path in (log, Path(str(log) + ".1")):
+            self.assertLessEqual(path.stat().st_size, limit)
+        self.assertFalse(Path(str(log) + ".2").exists())
+
+    def test_oversized_legacy_logs_are_trimmed_to_complete_lines(self):
+        limit = self.probe.BLOCKKEY_LOG_MAX
+        with patch.object(self.probe, "result", return_value=failure()):
+            self.probe.collect("2026-11-09T00:00:00Z")
+            log = Path(self.probe.BLOCKKEY_LOG)
+            row = b'{"padding":"' + b"x" * 100000 + b'"}\n'
+            for path in (log, Path(str(log) + ".1")):
+                path.write_bytes(row * (limit // len(row) + 2))
+                self.assertGreater(path.stat().st_size, limit)
+            self.probe.collect("2026-11-09T00:10:00Z")
+        for path in (log, Path(str(log) + ".1")):
+            self.assertLessEqual(path.stat().st_size, limit)
+            for line in path.read_text(encoding="utf-8").splitlines():
+                self.assertIsInstance(json.loads(line), dict)
+
+    def test_probe_records_creation_hash_in_the_same_sample_and_pins_its_tip(self):
+        value = info(75000, pending())
+        call = types.SimpleNamespace(returncode=0, stdout=json.dumps(value), stderr="")
+        with patch.object(self.probe.subprocess, "run", return_value=call), \
+                patch.object(self.probe, "block_hash", side_effect=[(digest(73100), None),
+                                                                  (digest(75000), None)]) as hashes:
+            result = self.probe.result("a")
+        self.assertEqual(result["anchor_block"], {"hash": digest(73100), "height": 73100})
+        self.assertEqual([call.args for call in hashes.call_args_list], [("a", 73100), ("a", 75000)])
+
+    def test_branch_change_during_collection_does_not_publish_creation_proof(self):
+        value = info(75000, pending())
+        call = types.SimpleNamespace(returncode=0, stdout=json.dumps(value), stderr="")
+        with patch.object(self.probe.subprocess, "run", return_value=call), \
+                patch.object(self.probe, "block_hash", side_effect=[(digest(73100), None), (digest(99), None)]):
+            result = self.probe.result("a")
+        self.assertEqual(result["result"], value)
+        self.assertIn("branch_error", result)
+        self.assertNotIn("anchor_block", result)
+        self.assertNotIn("orphaned_block", result)
+
+    def test_orphan_checks_are_by_hash_and_bounded_to_one_per_node_per_run(self):
+        entries = {str(index): {"anchor": digest(index) + ":0",
+                               "samples": {"A": {"created_height": 73000 + index,
+                                                 "created_block": digest(73000 + index)}}}
+                   for index in range(10, 15)}
+        checked = []
+
+        def header(node, block):
+            checked.append(block)
+            return {"hash": block, "height": int(block, 16), "confirmations": -1}, None
+
+        for sequence in range(1, 6):
+            with patch.object(self.probe, "header", side_effect=header) as headers, \
+                    patch.object(self.probe, "block_hash", return_value=(digest(74950), None)):
+                extra, error = self.probe.branch_evidence("a", info(74950), {"entries": entries}, sequence)
+            self.assertIsNone(error)
+            self.assertEqual(extra["orphaned_block"]["confirmations"], -1)
+            headers.assert_called_once()
+        self.assertEqual(set(checked), {digest(73000 + index) for index in range(10, 15)})
+
+    def test_an_active_creation_block_is_not_published_as_orphaned(self):
+        retained = {"entries": {"record": {"anchor": digest(90) + ":0",
+                                           "samples": {"A": {"created_height": 74900,
+                                                             "created_block": digest(74900)}}}}}
+        for confirmations in (0, 1, 51):
+            with self.subTest(confirmations=confirmations):
+                old = {"hash": digest(74900), "height": 74900, "confirmations": confirmations}
+                with patch.object(self.probe, "header", return_value=(old, None)):
+                    extra, error = self.probe.branch_evidence("a", info(74950), retained, 1)
+                self.assertIsNone(error)
+                self.assertNotIn("orphaned_block", extra)
 
 
 if __name__ == "__main__":
