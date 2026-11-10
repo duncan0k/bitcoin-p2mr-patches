@@ -518,13 +518,14 @@ data:
         entries, records = {}, set()
         fields = {"anchor", "effective_height", "record_sha256", "mldsa44_sha256", "slhdsa128s_sha256"}
         for entry in plan["changes"]:
-            if not isinstance(entry, dict) or set(entry) - {"note"} != fields:
+            if not isinstance(entry, dict) or set(entry) - {"note", "optional"} != fields:
                 raise ValueError("plan entry fields differ from the format")
             if (not outpoint(entry["anchor"]) or entry["anchor"][:64] == "0" * 64
                     or not height(entry["effective_height"])
                     or not all(sha256(entry[k]) for k in ("record_sha256", "mldsa44_sha256", "slhdsa128s_sha256"))
+                    or ("optional" in entry and type(entry["optional"]) is not bool)
                     or ("note" in entry and (not isinstance(entry["note"], str) or len(entry["note"]) > 200))):
-                raise ValueError("invalid plan anchor, height, SHA256 or note")
+                raise ValueError("invalid plan anchor, height, SHA256, optional flag or note")
             if entry["anchor"] in entries or entry["record_sha256"] in records:
                 raise ValueError("duplicate plan anchor or record")
             entries[entry["anchor"]] = entry
@@ -683,6 +684,33 @@ data:
             elif blocked is not None and counts["blocked"] == 0:
                 counts["blocked"] = 1
             counters[node] = counts
+
+            key = "blockkey-missed-" + node
+            reason = untrustworthy(value)
+            if (reason is None and info["anchor"]["outpoint"] != info["initial_anchor"]
+                    and info["anchor"]["outpoint"] not in entries):
+                reason = "current anchor is unplanned"
+            if reason is not None:
+                if key in alerts:
+                    found[key] = (
+                        "CRITICAL node %s cannot check whether the planned change appeared: %s; "
+                        "the missed-change alert remains unresolved" % (node, reason), 0)
+            else:
+                # A later planned anchor, including an optional one, covers earlier
+                # items; last_change is null after a cancellation.
+                changes = list(entries.values())
+                for index, change in enumerate(changes):
+                    if change["anchor"] == info["anchor"]["outpoint"]:
+                        changes = changes[index + 1:]
+                        break
+                missed = ["%s (intent height %d)" % (change["anchor"], change["effective_height"] - 1)
+                          for change in changes if not change.get("optional", False)
+                          and change["effective_height"] - 1 <= info["tip_height"]]
+                if missed:
+                    found[key] = (
+                        "CRITICAL node %s at tip %d/%s shows no planned change for %s; "
+                        "inspect the producer queue, logs, approval and key readiness" % (
+                            node, info["tip_height"], info["tip_hash"], ", ".join(missed)), 0)
 
             key = "blockkey-unplanned-" + node
             remembered = alerts.get(key, {})
