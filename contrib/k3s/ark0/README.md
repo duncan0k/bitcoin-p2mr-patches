@@ -315,9 +315,12 @@ against a local node of the M4-B build and checks that and every gate.
    is withdrawn or keys are missing, it leaves the attempt unfinished, emits one
    ALERT and produces an ordinary block without recording a refusal.
    Acceptance or a valid duplicate finishes the attempt; a landing-related
-   refusal durably lapses the change even if the node forgot its invalid flag
-   or never indexed the block. An absent outcome alone never
-   means refusal: a crash before submission can still land the saved block.
+   refusal durably lapses the change without relying on an invalid flag: the
+   node never marks a block refused with `bad-signet-pqblk`,
+   `bad-signet-slhblk` or `bad-signet-keyland`, marks only one that fails after
+   its signatures verify, can lose that mark in a crash, and may never index a
+   refused block. An absent outcome alone never means refusal: a crash before
+   submission can still land the saved block.
    An invalid landing tip at E on the current parent only lapses the change
    when all identity fields match its own recorded landing attempt. Older
    unfinished records without a saved block require an attributed invalid tip
