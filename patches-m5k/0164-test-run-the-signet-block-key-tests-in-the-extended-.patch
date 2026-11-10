@@ -1,0 +1,56 @@
+From c52b15b2c6ef4eb9be160ccefc25c932d47e7613 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Mon, 9 Nov 2026 20:45:49 -0700
+Subject: [PATCH 164/164] test: run the signet block key tests in the extended
+ set
+
+Each grinds a signet chain of hundreds to over a thousand blocks with two
+post-quantum block signatures per block, takes tens of minutes and keeps every
+CPU busy; in the default set they starved other tests, whose RPC calls then
+timed out. They now run apart, longest first.
+---
+ test/functional/test_runner.py | 21 ++++++++++++---------
+ 1 file changed, 12 insertions(+), 9 deletions(-)
+
+diff --git a/test/functional/test_runner.py b/test/functional/test_runner.py
+index eabff05..64ca7b9 100755
+--- a/test/functional/test_runner.py
++++ b/test/functional/test_runner.py
+@@ -90,6 +90,18 @@ EXTENDED_SCRIPTS = [
+     'feature_pruning.py',
+     'feature_dbcrash.py',
+     'feature_index_prune.py',
++    # The signet block key tests grind a signet chain of hundreds to over a thousand blocks
++    # with two post-quantum block signatures each; they take tens of minutes and saturate
++    # the CPUs, so they run apart from the default set.
++    'feature_signet_blockkeys_storage.py --pruned',
++    'feature_signet_blockkeys_download.py',
++    'feature_signet_blockkeys.py',
++    'feature_signet_blockkeys_migration.py --pruned',
++    'feature_signet_blockkeys_network.py',
++    'feature_signet_blockkeys_storage.py',
++    'feature_signet_blockkeys_migration.py',
++    'feature_signet_blockkeys_reorg.py',
++    'feature_signet_blockkeys_ipc.py',
+ ]
+ 
+ # Special script to run each bench sanity check
+@@ -110,15 +122,6 @@ BASE_SCRIPTS = [
+     'p2p_node_network_limited.py --v1transport',
+     'p2p_node_network_limited.py --v2transport',
+     'feature_signet_slhblock.py',
+-    'feature_signet_blockkeys.py',
+-    'feature_signet_blockkeys_download.py',
+-    'feature_signet_blockkeys_migration.py',
+-    'feature_signet_blockkeys_migration.py --pruned',
+-    'feature_signet_blockkeys_storage.py',
+-    'feature_signet_blockkeys_storage.py --pruned',
+-    'feature_signet_blockkeys_ipc.py',
+-    'feature_signet_blockkeys_reorg.py',
+-    'feature_signet_blockkeys_network.py',
+     'feature_signet_slhblock_lattice.py',
+     # vv Tests less than 2m vv
+     'feature_signet_pqblock_edges.py',
+-- 
+2.49.0.windows.1
+

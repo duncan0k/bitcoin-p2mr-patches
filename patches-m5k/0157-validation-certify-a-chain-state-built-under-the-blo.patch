@@ -1,7 +1,7 @@
 From 92f076a671af67087437a642b58ad1bb75d22f0c Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 15:07:02 -0700
-Subject: [PATCH 157/163] validation: certify a chain state built under the
+Subject: [PATCH 157/164] validation: certify a chain state built under the
  block key rules as soon as it can be
 
 Only a full flush outside shutdown certifies a chain state that this process built under the

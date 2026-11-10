@@ -1,7 +1,7 @@
 From f8f083b8ec16facfe384154e75569b457c1c8c05 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 07:08:05 -0700
-Subject: [PATCH 132/163] test: add repeat_block_limiter_tests
+Subject: [PATCH 132/164] test: add repeat_block_limiter_tests
 
 repeat_block_limiter_tests checks node::RepeatBlockLimiter on its own:
 its parameters; that it remembers the blocks sent, the last 2048 of them

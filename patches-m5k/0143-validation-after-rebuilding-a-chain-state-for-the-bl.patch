@@ -1,7 +1,7 @@
 From b4497fdd6ef23e69007b5d0b307cb7407f34d993 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Mon, 9 Nov 2026 11:00:10 -0700
-Subject: [PATCH 143/163] validation: after rebuilding a chain state for the
+Subject: [PATCH 143/164] validation: after rebuilding a chain state for the
  block key rules, do not trust old side branches
 
 The rebuild reconnects the chain it selects under the block key rules, but the block index keeps the validity old software gave the blocks of other branches, and a node serves recent blocks of side branches that look valid. Before rebuilding, every block index entry at or above the height of the rules is lowered to BLOCK_VALID_TRANSACTIONS, keeping its data, its header validity and its failure flags, and is written again, so that none of them counts as script-valid until it has been connected under these rules.
