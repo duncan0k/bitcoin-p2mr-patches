@@ -226,6 +226,209 @@ class AlertTests(unittest.TestCase):
                     self.assertEqual("blockkey-unplanned-A: CRITICAL" in text, changed)
                     self.assertEqual("blockkey-plan: ERROR" in text, plan is not None and plan["version"] == 1)
 
+    def test_missed_change_starts_at_intent_height_and_repeats(self):
+        self.plan()
+        self.assertNotIn("blockkey-missed", self.evaluate(self.sample(a=success(info(79998)))))
+        for offset, tip in ((600, 79999), (1200, 80000), (1800, 90000), (2400, 90000)):
+            with self.subTest(tip=tip, offset=offset):
+                text = self.evaluate(self.sample(offset, success(info(tip))))
+                for node in ("A", "B"):
+                    self.assertIn("blockkey-missed-" + node + ": CRITICAL", text)
+                    self.assertEqual(set(self.state()["blockkeys"]["alerts"]["blockkey-missed-" + node]),
+                                     {"sent", "severity"})
+                self.assertIn(point(3) + " (intent height 79999)", text)
+                self.assertNotIn("blockkey-unplanned", text)
+
+    def test_pending_landed_lapsed_and_null_changes_are_not_missed(self):
+        self.plan()
+        for value in (info(79999, pending(True)), info(79999, pending(False)),
+                      completed("landed"), completed("lapsed"), info(90000, anchor=point(3))):
+            with self.subTest(value=value):
+                self.files["STATE"].unlink(missing_ok=True)
+                text = self.evaluate(self.sample(a=success(value)))
+                self.assertNotIn("blockkey-missed", text)
+                self.assertNotIn("blockkey-unplanned", text)
+
+    def test_later_plan_item_accounts_for_earlier_changes_in_array_order(self):
+        for effective in (79000, 80000, 82000):
+            with self.subTest(effective=effective):
+                self.files["STATE"].unlink(missing_ok=True)
+                later = {**entry(), "anchor": point(6), "effective_height": effective,
+                         "record_sha256": digest(20), "mldsa44_sha256": digest(21)}
+                self.plan([entry(), later])
+                value = info(83000, anchor=point(6))
+                value["last_change"] = {"height": effective, "result": "landed", "block": digest(effective)}
+                value["next_block"]["mldsa44"] = algorithm(21)
+                value["next_block"]["slhdsa128s"] = algorithm(12)
+                text = self.evaluate(self.sample(a=success(value)))
+                self.assertNotIn("blockkey-missed", text)
+                self.assertIn(" landed in block", text)
+                self.plan([later, entry()])
+                text = self.evaluate(self.sample(600, success(value)))
+                self.assertIn("blockkey-missed-A: CRITICAL", text)
+                self.assertIn(point(3) + " (intent height 79999)", text)
+                self.assertNotIn(point(6) + " (intent height", text)
+
+    def test_another_items_pending_or_last_change_cannot_hide_a_missed_item(self):
+        earlier = {**entry(), "anchor": point(6), "effective_height": 82000,
+                   "record_sha256": digest(20), "mldsa44_sha256": digest(21)}
+        self.plan([earlier, entry()])
+        other_pending = {**pending(), "effective_height": 82000,
+                         "record_sha256": digest(20), "mldsa44": algorithm(21)}
+        waiting = info(79999, other_pending, anchor=point(6))
+        landed = info(83000, anchor=point(6))
+        landed["last_change"] = {"height": 82000, "result": "landed", "block": digest(82000)}
+        for value in (waiting, landed):
+            with self.subTest(value=value):
+                self.files["STATE"].unlink(missing_ok=True)
+                text = self.evaluate(self.sample(a=success(value)))
+                self.assertIn("blockkey-missed-A: CRITICAL", text)
+                self.assertIn(point(3) + " (intent height 79999)", text)
+                self.assertNotIn(point(6) + " (intent height", text)
+                self.assertNotIn("blockkey-unplanned", text)
+
+    def test_cancellation_has_a_new_anchor_without_pending_or_last_change(self):
+        cancellation = {**entry(), "anchor": point(6), "effective_height": 79000,
+                        "record_sha256": digest(20), "mldsa44_sha256": digest(4),
+                        "slhdsa128s_sha256": digest(5)}
+        self.plan([entry(), cancellation])
+        self.assertIn("blockkey-missed-A: CRITICAL", self.evaluate(self.sample(a=success(info(80001)))))
+        value = info(80001, anchor=point(6))
+        self.assertIsNone(value["pending"])
+        self.assertIsNone(value["last_change"])
+        text = self.evaluate(self.sample(600, success(value)))
+        self.assertIn("resolved: blockkey-missed-A, blockkey-missed-B", text)
+        self.assertNotIn("blockkey-missed-A:", text)
+        self.assertNotIn("blockkey-unplanned", text)
+        self.assertNotIn("NOTICE", text)
+
+    def test_trustworthy_pending_landing_or_lapse_clears_missed(self):
+        self.plan()
+        for value in (info(79999, pending(True)), info(79999, pending(False)),
+                      completed("landed"), completed("lapsed")):
+            with self.subTest(value=value):
+                self.files["STATE"].unlink(missing_ok=True)
+                self.evaluate(self.sample(a=success(info(79999))))
+                text = self.evaluate(self.sample(600, success(value)))
+                self.assertIn("resolved: blockkey-missed-A, blockkey-missed-B", text)
+                for node in ("A", "B"):
+                    self.assertNotIn("blockkey-missed-" + node, self.state()["blockkeys"]["alerts"])
+                self.assertNotIn("blockkey-missed", self.evaluate(self.sample(1200, failure())))
+
+    def test_untrustworthy_readings_neither_raise_nor_clear_missed(self):
+        self.plan()
+        rebuilding = info(80001)
+        rebuilding["migration"]["validated"] = False
+        missing = info(80001)
+        missing["anchor"].update(state="missing", created_height=None)
+        missing["next_block"] = None
+        missing_height = info(80001)
+        missing_height["anchor"]["created_height"] = None
+        no_next = completed("landed")
+        no_next["next_block"] = None
+        incomplete = info(80001)
+        del incomplete["pending"]
+        for value in (failure(), failure(-32601), success(incomplete), success(rebuilding),
+                      success(missing), success(missing_height), success(no_next)):
+            with self.subTest(value=value):
+                self.files["STATE"].unlink(missing_ok=True)
+                self.assertNotIn("blockkey-missed", self.evaluate(self.sample(a=value)))
+                self.evaluate(self.sample(600, success(info(80001))))
+                self.restart()
+                for offset in (1200, 1800):
+                    text = self.evaluate(self.sample(offset, value))
+                    for node in ("A", "B"):
+                        key = "blockkey-missed-" + node
+                        self.assertIn(key + ": CRITICAL", text)
+                        self.assert_not_resolved(text, key)
+                    self.assertIn("cannot check whether the planned change appeared", text)
+
+    def test_missing_stale_and_malformed_samples_cannot_clear_missed(self):
+        self.plan()
+        for fault in ("missing", "stale", "malformed", "unreadable"):
+            with self.subTest(fault=fault):
+                self.files["STATE"].unlink(missing_ok=True)
+                self.evaluate(self.sample(a=success(info(80001))))
+                when = self.sample(600, write=False)
+                if fault in ("missing", "unreadable"):
+                    self.files["CURRENT"].unlink()
+                if fault == "unreadable":
+                    self.files["CURRENT"].mkdir()
+                if fault == "malformed":
+                    self.files["CURRENT"].write_text("{bad", encoding="utf-8")
+                text = self.evaluate(when)
+                self.assertIn("blockkey-collection: ERROR", text)
+                for node in ("A", "B"):
+                    key = "blockkey-missed-" + node
+                    self.assertIn(key + ": CRITICAL", text)
+                    self.assert_not_resolved(text, key)
+                if fault == "unreadable":
+                    self.files["CURRENT"].rmdir()
+
+    def test_missed_landing_resolves_only_the_node_that_observed_it(self):
+        self.plan()
+        self.evaluate(self.sample(a=success(info(80001))))
+        text = self.evaluate(self.sample(600, success(completed("landed")), failure()))
+        self.assertIn("resolved: blockkey-missed-A", text)
+        self.assertIn("blockkey-missed-B: CRITICAL", text)
+        self.assert_not_resolved(text, "blockkey-missed-B")
+        self.assertNotIn("blockkey-missed-A", self.state()["blockkeys"]["alerts"])
+        text = self.evaluate(self.sample(1200, failure(), success(completed("landed"))))
+        self.assertIn("resolved: blockkey-missed-B", text)
+        self.assertNotIn("blockkey-missed-A", text)
+
+    def test_missed_alert_survives_failed_delivery_without_extra_memory(self):
+        self.plan()
+        for delivered in (False, None):
+            with self.subTest(delivered=delivered):
+                self.files["STATE"].unlink(missing_ok=True)
+                self.post.return_value = delivered
+                self.evaluate(self.sample(a=success(info(80001))))
+                self.assertEqual(self.state()["blockkeys"]["alerts"]["blockkey-missed-A"], {})
+                self.restart()
+                text = self.evaluate(self.sample(600, failure()))
+                self.assertIn("blockkey-missed-A: CRITICAL", text)
+                self.assert_not_resolved(text, "blockkey-missed-A")
+                self.post.return_value = True
+                self.evaluate(self.sample(1200, success(info(80001))))
+                self.post.return_value = False
+                text = self.evaluate(self.sample(1800, success(completed("landed"))))
+                self.assertIn("resolved: blockkey-missed-A", text)
+                self.post.return_value = True
+                text = self.evaluate(self.sample(2400, failure()))
+                self.assertIn("blockkey-missed-A: CRITICAL", text)
+                self.assert_not_resolved(text, "blockkey-missed-A")
+                text = self.evaluate(self.sample(3000, success(completed("landed"))))
+                self.assertIn("resolved: blockkey-missed-A", text)
+
+    def test_lost_state_raises_missed_again_on_the_next_trustworthy_reading(self):
+        self.plan()
+        self.evaluate(self.sample(a=success(info(80001))))
+        self.files["STATE"].unlink()
+        self.restart()
+        self.assertNotIn("blockkey-missed", self.evaluate(self.sample(600, failure())))
+        self.assertIn("blockkey-missed-A: CRITICAL", self.evaluate(self.sample(1200, success(info(80001)))))
+
+    def test_absent_empty_invalid_or_removed_plan_has_no_missed_item(self):
+        for plan in (None, {"version": 2, "changes": []}, {"version": 1, "changes": [entry()]}):
+            for anchor in (None, point(3)):
+                with self.subTest(plan=plan, anchor=anchor):
+                    self.files["STATE"].unlink(missing_ok=True)
+                    self.files["PLAN"].unlink(missing_ok=True)
+                    if plan is not None:
+                        self.files["PLAN"].write_text(json.dumps(plan), encoding="utf-8")
+                    text = self.evaluate(self.sample(a=success(info(90000, anchor=anchor))))
+                    self.assertNotIn("blockkey-missed", text)
+                    self.assertEqual("blockkey-unplanned-A: CRITICAL" in text, anchor is not None)
+        self.plan()
+        self.evaluate(self.sample(a=success(info(90000))))
+        self.plan([])
+        text = self.evaluate(self.sample(600, failure()))
+        self.assertIn("blockkey-missed-A: CRITICAL", text)
+        self.assert_not_resolved(text, "blockkey-missed-A")
+        text = self.evaluate(self.sample(1200, success(info(90000))))
+        self.assertIn("resolved: blockkey-missed-A, blockkey-missed-B", text)
+
     def test_initial_anchor_with_pending_is_not_implicitly_approved(self):
         text = self.evaluate(self.sample(a=success(info(change=pending(), anchor=point(2)))))
         self.assertIn("blockkey-unplanned-A: CRITICAL", text)

@@ -684,6 +684,29 @@ data:
                 counts["blocked"] = 1
             counters[node] = counts
 
+            key = "blockkey-missed-" + node
+            reason = untrustworthy(value)
+            if reason is not None:
+                if key in alerts:
+                    found[key] = (
+                        "CRITICAL node %s cannot check whether the planned change appeared: %s; "
+                        "the missed-change alert remains unresolved" % (node, reason), 0)
+            else:
+                # A later planned anchor covers earlier items; last_change only
+                # describes the current record and is null after a cancellation.
+                changes = list(entries.values())
+                for index, change in enumerate(changes):
+                    if change["anchor"] == info["anchor"]["outpoint"]:
+                        changes = changes[index + 1:]
+                        break
+                missed = ["%s (intent height %d)" % (change["anchor"], change["effective_height"] - 1)
+                          for change in changes if change["effective_height"] - 1 <= info["tip_height"]]
+                if missed:
+                    found[key] = (
+                        "CRITICAL node %s at tip %d/%s shows no planned change for %s; "
+                        "inspect the producer queue, logs, approval and key readiness" % (
+                            node, info["tip_height"], info["tip_hash"], ", ".join(missed)), 0)
+
             key = "blockkey-unplanned-" + node
             remembered = alerts.get(key, {})
             reason = untrustworthy(value)

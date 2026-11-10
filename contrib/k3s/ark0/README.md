@@ -289,7 +289,7 @@ against a local node of the M4-B build and checks that and every gate.
    entries also record the inclusion block hash and height. On every block,
    a detached inclusion or a restored spent anchor requeues an entry inside
    that same retry window; expired entries stay archived. Every move is logged.
-   Keep the archive on the PVC and route log alerts separately.
+   Keep the archive on the PVC; the observer watches the chain outcome.
 5. `/producer/state/landing-allowlist` (`ARK0_LANDING_ALLOWLIST`), mode 0600,
    contains one approved `getblockkeyinfo.pending.record_sha256` per line (the
    SHA256 of the record's 2743-byte payload, so it can be worked out from the signed
@@ -376,6 +376,19 @@ against a local node of the M4-B build and checks that and every gate.
    producer's separate Secret as scheduled. Once the change has landed or
    lapsed and `pending` is null, delete Deployment `ark0-trial-signer` and its
    two dedicated Secrets; recreate them for the next pending change.
+
+The producer's `ALERT:` lines are diagnostics in its log; nothing forwards
+those lines to the alert channel. The observer reports the chain outcome.
+RPC, template or signing failures that stop blocks are covered by `stall`
+after 30 minutes. An invalid queue file or a failed key-change precheck can
+leave ordinary blocks advancing without the planned change; at its intent
+height, `blockkey-missed-A/B` covers that outcome. Withheld approval, missing
+new keys or refusal of the producer's own landing can instead let the change
+lapse: the planned intent/lapse notices cover that outcome, and it is not a
+missed change. Missing anchors retain the anchor alerts; unrelated invalid
+landing blocks that the producer ignores need not change the active chain
+or cause an observer alert. See [Block key observations and the plan](#block-key-observations-and-the-plan)
+for the readings and alerts; inspect the producer log for the cause.
 
 The trial pod assembles a candidate from the current template and reward
 script, including PQA1, and assumes approval for the intent/landing layout
@@ -601,15 +614,21 @@ kubectl -n ark0 create configmap ark0-blockkey-plan \
 
 The CronJob mounts it read-only at `/blockkey-plan/plan.json`; the next Job
 reads it. This plan does not grant producer landing approval: maintain the
-producer's separate persistent allowlist described under M5-K. Keep old
+producer's separate persistent allowlist described under M5-K. Put `changes`
+in anchor-spend order: a later item means a later position in this array,
+not a greater E; a cancellation can have a lower E. Every retained item is
+an expected chain outcome, including a prepared revocation: remove an unused
+option before its intent height if it is no longer expected. Keep confirmed
 anchor entries in the observation plan: after landing, lapse or cancellation,
 the current anchor still identifies the cold-key use.
 
 A trustworthy reading means the RPC answered and parsed, its required
 fields are complete, `migration.validated` is true, `anchor.state` is
 `unspent` with an integer `created_height`, and `next_block` is not null.
-Only trustworthy readings can identify an unplanned change, compare the
-nodes or generate lifecycle notices.
+Only trustworthy readings can identify an unplanned or missed change, compare
+the nodes or generate lifecycle notices. An unseen future planned anchor is
+not a missed change before its intent height. A missing current anchor is
+untrustworthy and remains the concern of `blockkey-anchor-A/B`.
 
 On such a reading, a violation is an anchor other than `initial_anchor`
 that is absent from the plan, or a present `pending` that differs from
@@ -618,9 +637,39 @@ A planned anchor with no pending change is allowed. With an absent or
 invalid plan, only `initial_anchor` is allowed. This also detects a changed
 anchor first seen after it landed or lapsed.
 
+For each plan item, the intent block is at `E - 1`, where E is its
+`effective_height`. Once the node's active `tip_height` reaches that height,
+`blockkey-missed-A/B` reports the absence of any chain evidence for the item.
+A current anchor that is the item's anchor, or a later anchor in the plan,
+accounts for it even if its `pending` or `last_change` is no longer available.
+The following table follows Core's `doc/signet-blockkeys.md`; `P` and `N`
+are the old and new key sets.
+
+| State of a due item | What a trustworthy `getblockkeyinfo` reading shows | Missed alert | Core specification section |
+|---|---|---|---|
+| Intent visible | The item's anchor and matching `pending`; at `E - 1`, `pending.intent` is true or false | No | Landing; getblockkeyinfo |
+| Landed | The item's anchor, `pending: null`, `last_change` at E with `result: landed`; next-block keys N | No | Landing, L-3/L-4; getblockkeyinfo |
+| Later plan item reached | The later item's anchor; `pending` and `last_change` describe only that current anchor, not earlier items | No for the earlier items | Key changes, K-4/K-5; getblockkeyinfo, known limitations |
+| Lapsed | The item's anchor; `pending.intent: false` at `E - 1`, or `last_change` at E with `result: lapsed`; keys P remain | No | Landing, lapse and L-3/L-4; getblockkeyinfo |
+| Cancelled or null change | A new planned anchor for the `N = P` record, later in spend order for a cancellation; both `pending` and `last_change` are null and keys P remain | No | Formats / Key record (PQR1); Landing; getblockkeyinfo, known limitations |
+| Nothing for the due item | No matching `pending`, no item/later planned anchor and no lapse or cancellation evidence | Critical, every run | Landing (`E - 1`); getblockkeyinfo |
+
+The producer's `ALERT:` lines remain log diagnostics; the observer reads no
+producer log and reports outcomes as follows. Transient errors that recover
+before an alert condition holds need not produce any notification.
+
+| Producer diagnostic | Outcome on the chain | Observer coverage |
+|---|---|---|
+| Invalid queue file or queued change failed precheck | Ordinary blocks can continue without including the planned change | `blockkey-missed-A/B` from the item's `E - 1` if no other listed state is visible |
+| RPC, template, proposal, signing or retry failure that prevents production | No new blocks while retries fail | `stall` after 30 minutes without height progress |
+| Intent/landing not authorized or new keys unavailable; producer's own landing refused or found invalid | The producer can continue under P, omitting intent or landing; the change lapses | Planned intent/lapse notices when sampled; the missed alert does not fire for a visible lapse |
+| Initial/current anchor missing | No trustworthy anchor; from H5, blocks cannot proceed without it | Existing `blockkey-anchor-A/B`, and `stall` if block production stops |
+| Unattributed invalid landing or landing on another parent, ignored | No required change to the active chain | No direct alert for the log line; the observer still evaluates the actual chain |
+
 | Alert or notice | Severity | When; operator action | Repeat |
 |---|---|---|---|
 | `blockkey-unplanned-A/B` | Critical | A trustworthy reading violates the anchor/plan rule; verify the cold key and ceremony record and withhold intent approval. During unreadable, rebuilding, missing-anchor or lower-tip runs, inspect the stated reason while the remembered change remains firing | Every run |
+| `blockkey-missed-A/B` | Critical | A trustworthy tip has reached a planned item's `E - 1` without the chain evidence listed above; inspect the producer queue, logs, approval and key readiness, then correct or reschedule the plan | Every run |
 | `blockkey-disagreement` | Critical | Both readings are trustworthy at the same full tip hash but have different anchor outpoints or `pending`; compare builds, configuration and chainstate before approving a change | Every run |
 | `blockkey-anchor-A/B` | Critical | Two consecutive RPC readings have `anchor.state` other than `unspent`, with the current tip at or above `height` (H5); inspect the UTXO anchor and migration | 6 hours |
 | `blockkey-anchor-A/B` | Warning | The same two-run condition below H5; establish and verify A0 before activation | 24 hours |
@@ -640,6 +689,17 @@ reading breaks the affected consecutive count; changing the blocked block
 starts its count again. Losing the state file only delays counter-based
 alerts. Severity escalation at H5 is sent immediately, without waiting for
 the earlier warning's cooldown.
+
+The missed-change rule uses only the current reading and plan. Its entry in
+`blockkeys.alerts` keeps only the existing delivery fields, `sent` and
+`severity`; it adds no history, counter or separate record. A trustworthy
+reading that shows the item or a later planned anchor clears it. An item
+removed from the plan, or no longer due after a reorg, no longer violates the
+rule. An untrustworthy reading neither starts nor clears it: an existing
+entry remains firing each run with the reason it could not be checked,
+even after a failed post. Failed resolution delivery is retried. Losing the
+state file loses that retained alert until a trustworthy reading can raise
+it again, as with the unplanned alert.
 
 The entry `blockkeys.alerts.blockkey-unplanned-A` (or `-B`) keeps the outpoint,
 tip height and hash, and a one-line summary of the violation. Repeated
@@ -668,7 +728,9 @@ python3 contrib/k3s/ark0/test_observe_alerts.py
 
 It extracts the deployed scripts from the manifest, uses temporary current
 samples, state and plans, and replaces delivery and the heartbeat. Fixtures
-cover the anchor rule before and after completion, unreadable nodes, rebuilds,
+cover missed changes at and after intent height, pending, landing, lapse,
+cancellation, later planned anchors and failed delivery, the anchor rule
+before and after completion, unreadable nodes, rebuilds,
 missing anchors, lower tips, reorgs, lost state, plan failures, counter
 thresholds and cooldowns, stale/missing samples, lifecycle notices, RPC
 redaction, atomic publication and archive rotation. The ordinary alerts and
