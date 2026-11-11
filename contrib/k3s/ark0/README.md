@@ -90,7 +90,7 @@ over `--from-literal` where there is a choice.
 
 | Key | Content | Read by |
 |---|---|---|
-| `rpcauth` | one `user:salt$hash` line, without the `rpcauth=` prefix | both nodes, expanded into `-rpcauth=` |
+| `rpcauth` | one `user:salt$hash` line, without the `rpcauth=` prefix or a trailing newline | both nodes, expanded into `-rpcauth=` |
 | `rpccredentials.conf` | two lines, `rpcuser=` and `rpcpassword=` | the producer, appended to the client configurations its entry point writes |
 
 Generate the pair with Core's own tool, `share/rpcauth/rpcauth.py` in the
@@ -102,29 +102,62 @@ never reaches a command line either.
 
 | Key | Content | Read by |
 |---|---|---|
-| `rpcauth` | one `ark0trial:<salt>$<hash>` line, without the `rpcauth=` prefix | node A, expanded into its second `-rpcauth=` argument |
+| `rpcauth` | one `ark0trial:<salt>$<hash>` line, without the `rpcauth=` prefix or a trailing newline | node A, expanded into its second `-rpcauth=` argument |
 | `bitcoin.conf` | `signet=1`, a `[signet]` section, `rpcconnect=ark0-nodea`, `rpcport=38432`, and this user's `rpcuser`/`rpcpassword` | the trial pod, which mounts only this key |
 
 Create it before the M5 roll, which checks that it exists before changing
 anything. Use Core's `share/rpcauth/rpcauth.py` as in `../ARK0-MIGRATION.md`,
 step 3, with a new password for `ark0trial`. Never reuse the user or password
 of `ark0-rpc`. Run in a private directory with shell tracing off; the generator's
-output goes only to a file, and both Secret files are made from that output:
+output goes only to a file, and both Secret files are made from that output.
+The auth value must have no trailing newline: the StatefulSet passes every
+byte to the node unchanged. The block checks the stored Secret without printing
+its value, and shreds the three temporary files on success, failure or interruption:
 
 ```sh
+(
 set -eu
 set +x
 umask 077
 d=$(mktemp -d)
+cleanup() {
+    status=$?
+    trap - EXIT HUP INT QUIT PIPE TERM
+    for file in "$d/rpcauth.out" "$d/rpcauth.txt" "$d/bitcoin.conf"; do
+        if [ -f "$file" ]; then
+            shred -u -- "$file" || { [ "$status" -ne 0 ] || status=1; }
+        fi
+    done
+    rmdir -- "$d" || { [ "$status" -ne 0 ] || status=1; }
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
 python3 ~/bitcoin-p2mr/share/rpcauth/rpcauth.py ark0trial > "$d/rpcauth.out"
-grep '^rpcauth=' "$d/rpcauth.out" | cut -d= -f2- > "$d/rpcauth.txt"
+count=$(grep -c '^rpcauth=' "$d/rpcauth.out")
+[ "$count" -eq 1 ] || { echo "expected exactly one rpcauth entry" >&2; exit 1; }
+auth=$(sed -n 's/^rpcauth=//p' "$d/rpcauth.out")
+printf '%s\n' "$auth" | LC_ALL=C grep -Eq '^ark0trial:[0-9a-f]+\$[0-9a-f]{64}$' \
+    || { echo "invalid rpcauth entry" >&2; exit 1; }
+printf '%s' "$auth" > "$d/rpcauth.txt"
 printf 'signet=1\n[signet]\nrpcconnect=ark0-nodea\nrpcport=38432\nrpcuser=ark0trial\nrpcpassword=%s\n' \
     "$(tail -1 "$d/rpcauth.out")" > "$d/bitcoin.conf"
 sudo k3s kubectl -n ark0 create secret generic ark0-trial-rpc \
     --from-file=rpcauth="$d/rpcauth.txt" \
     --from-file=bitcoin.conf="$d/bitcoin.conf"
-shred -u "$d/rpcauth.out" "$d/rpcauth.txt" "$d/bitcoin.conf"
-rmdir "$d"
+encoded=$(sudo k3s kubectl -n ark0 get secret ark0-trial-rpc -o jsonpath='{.data.rpcauth}')
+printf '%s' "$encoded" | python3 -c '
+import base64, sys
+value = base64.b64decode(sys.stdin.buffer.read(), validate=True)
+if not value or b"\n" in value or b"\r" in value or value[-1:] not in b"0123456789abcdef":
+    sys.exit("invalid stored rpcauth bytes")
+print("rpcauth: %d bytes; last byte: %02x" % (len(value), value[-1]))
+'
+)
 ```
 
 Node A reads this Secret at every start and does not start without it; keep
