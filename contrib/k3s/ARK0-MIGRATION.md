@@ -394,27 +394,62 @@ a `/24`. With nothing supplied, the script reads the cluster's own
 `spec.podCIDR` rather than widening it to the template's value.
 
 The two Secrets are created by hand and never committed. The `rpcauth` line
-and its password come from Core's own generator:
+and its password come from Core's own generator. Run with shell tracing off.
+The private temporary directory is removed on success, failure or interruption;
+cleanup preserves a failed command's exit status. The stored auth value is
+checked without printing it, only its byte count and last byte in hex:
 
 ```bash
-cd ~/ark0-migration
-python3 ~/bitcoin-p2mr/share/rpcauth/rpcauth.py ark0 > rpcauth.out
-# rpcauth.out holds the rpcauth=... line and, on its last line, the password.
-grep '^rpcauth=' rpcauth.out | cut -d= -f2- > rpcauth.txt
-printf 'rpcuser=ark0\nrpcpassword=%s\n' "$(tail -1 rpcauth.out)" > rpccredentials.conf
-
+(
+set -eu
+set +x
+umask 077
+d=$(mktemp -d)
+cleanup() {
+    status=$?
+    trap - EXIT HUP INT QUIT PIPE TERM
+    for file in "$d/rpcauth.out" "$d/rpcauth.txt" "$d/rpccredentials.conf"; do
+        if [ -f "$file" ]; then
+            shred -u -- "$file" || { [ "$status" -ne 0 ] || status=1; }
+        fi
+    done
+    rmdir -- "$d" || { [ "$status" -ne 0 ] || status=1; }
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
+python3 ~/bitcoin-p2mr/share/rpcauth/rpcauth.py ark0 > "$d/rpcauth.out"
+count=$(grep -c '^rpcauth=' "$d/rpcauth.out")
+[ "$count" -eq 1 ] || { echo "expected exactly one rpcauth entry" >&2; exit 1; }
+auth=$(sed -n 's/^rpcauth=//p' "$d/rpcauth.out")
+printf '%s\n' "$auth" | LC_ALL=C grep -Eq '^ark0:[0-9a-f]+\$[0-9a-f]{64}$' \
+    || { echo "invalid rpcauth entry" >&2; exit 1; }
+printf '%s' "$auth" > "$d/rpcauth.txt"
+printf 'rpcuser=ark0\nrpcpassword=%s\n' "$(tail -1 "$d/rpcauth.out")" > "$d/rpccredentials.conf"
 sudo k3s kubectl -n ark0 create secret generic ark0-rpc \
-    --from-file=rpcauth=rpcauth.txt \
-    --from-file=rpccredentials.conf
+    --from-file=rpcauth="$d/rpcauth.txt" \
+    --from-file=rpccredentials.conf="$d/rpccredentials.conf"
+encoded=$(sudo k3s kubectl -n ark0 get secret ark0-rpc -o jsonpath='{.data.rpcauth}')
+printf '%s' "$encoded" | python3 -c '
+import base64, sys
+value = base64.b64decode(sys.stdin.buffer.read(), validate=True)
+if not value or b"\n" in value or b"\r" in value or value[-1:] not in b"0123456789abcdef":
+    sys.exit("invalid stored rpcauth bytes")
+print("rpcauth: %d bytes; last byte: %02x" % (len(value), value[-1]))
+'
 sudo k3s kubectl -n ark0 create secret generic ark0-signer \
-    --from-file=signer.wif=$HOME/.ark0/signer.wif
-
-shred -u rpcauth.out rpcauth.txt rpccredentials.conf
+    --from-file=signer.wif="$HOME/.ark0/signer.wif"
+)
 ```
 
 Everything goes in through `--from-file` so that no secret ever reaches the
 shell history, and `rpcauth.txt` holds the line without its `rpcauth=` prefix
-because the StatefulSets add that themselves.
+or a trailing newline. The StatefulSets add the prefix themselves and pass the
+remaining bytes unchanged; a trailing newline would prevent authentication.
 
 The nodes take the `rpcauth` line as an argument expanded from the Secret, so
 the password itself never reaches a pod's command line; only the salted hash

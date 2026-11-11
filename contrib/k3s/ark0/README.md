@@ -90,13 +90,81 @@ over `--from-literal` where there is a choice.
 
 | Key | Content | Read by |
 |---|---|---|
-| `rpcauth` | one `user:salt$hash` line, without the `rpcauth=` prefix | both nodes, expanded into `-rpcauth=` |
+| `rpcauth` | one `user:salt$hash` line, without the `rpcauth=` prefix or a trailing newline | both nodes, expanded into `-rpcauth=` |
 | `rpccredentials.conf` | two lines, `rpcuser=` and `rpcpassword=` | the producer, appended to the client configurations its entry point writes |
 
 Generate the pair with Core's own tool, `share/rpcauth/rpcauth.py` in the
 source tree. The hash is what the nodes get, so the password never reaches a
 node's command line; the password is what the producer gets, in a file, so it
 never reaches a command line either.
+
+**`ark0-trial-rpc`**, the dedicated `ark0trial` RPC user, two keys:
+
+| Key | Content | Read by |
+|---|---|---|
+| `rpcauth` | one `ark0trial:<salt>$<hash>` line, without the `rpcauth=` prefix or a trailing newline | node A, expanded into its second `-rpcauth=` argument |
+| `bitcoin.conf` | `signet=1`, a `[signet]` section, `rpcconnect=ark0-nodea`, `rpcport=38432`, and this user's `rpcuser`/`rpcpassword` | the trial pod, which mounts only this key |
+
+Create it before the M5 roll, which checks that it exists before changing
+anything. Use Core's `share/rpcauth/rpcauth.py` as in `../ARK0-MIGRATION.md`,
+step 3, with a new password for `ark0trial`. Never reuse the user or password
+of `ark0-rpc`. Run in a private directory with shell tracing off; the generator's
+output goes only to a file, and both Secret files are made from that output.
+The auth value must have no trailing newline: the StatefulSet passes every
+byte to the node unchanged. The block checks the stored Secret without printing
+its value, and shreds the three temporary files on success, failure or interruption:
+
+```sh
+(
+set -eu
+set +x
+umask 077
+d=$(mktemp -d)
+cleanup() {
+    status=$?
+    trap - EXIT HUP INT QUIT PIPE TERM
+    for file in "$d/rpcauth.out" "$d/rpcauth.txt" "$d/bitcoin.conf"; do
+        if [ -f "$file" ]; then
+            shred -u -- "$file" || { [ "$status" -ne 0 ] || status=1; }
+        fi
+    done
+    rmdir -- "$d" || { [ "$status" -ne 0 ] || status=1; }
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
+python3 ~/bitcoin-p2mr/share/rpcauth/rpcauth.py ark0trial > "$d/rpcauth.out"
+count=$(grep -c '^rpcauth=' "$d/rpcauth.out")
+[ "$count" -eq 1 ] || { echo "expected exactly one rpcauth entry" >&2; exit 1; }
+auth=$(sed -n 's/^rpcauth=//p' "$d/rpcauth.out")
+printf '%s\n' "$auth" | LC_ALL=C grep -Eq '^ark0trial:[0-9a-f]+\$[0-9a-f]{64}$' \
+    || { echo "invalid rpcauth entry" >&2; exit 1; }
+printf '%s' "$auth" > "$d/rpcauth.txt"
+printf 'signet=1\n[signet]\nrpcconnect=ark0-nodea\nrpcport=38432\nrpcuser=ark0trial\nrpcpassword=%s\n' \
+    "$(tail -1 "$d/rpcauth.out")" > "$d/bitcoin.conf"
+sudo k3s kubectl -n ark0 create secret generic ark0-trial-rpc \
+    --from-file=rpcauth="$d/rpcauth.txt" \
+    --from-file=bitcoin.conf="$d/bitcoin.conf"
+encoded=$(sudo k3s kubectl -n ark0 get secret ark0-trial-rpc -o jsonpath='{.data.rpcauth}')
+printf '%s' "$encoded" | python3 -c '
+import base64, sys
+value = base64.b64decode(sys.stdin.buffer.read(), validate=True)
+if not value or b"\n" in value or b"\r" in value or value[-1:] not in b"0123456789abcdef":
+    sys.exit("invalid stored rpcauth bytes")
+print("rpcauth: %d bytes; last byte: %02x" % (len(value), value[-1]))
+'
+)
+```
+
+Node A reads this Secret at every start and does not start without it; keep
+it after a trial. The M5 roll installs the user and the template's whitelist
+with node A's planned restart, so no separate restart is needed. The separate
+`ark0-trial-signer` Secret holds only pending seeds, is created when a change
+is pending (step 8 below), and is not needed by the roll.
 
 **`ark0-signer`**, one key, `signer.wif`, from `~/.ark0/signer.wif`.
 
@@ -339,16 +407,17 @@ against a local node of the M4-B build and checks that and every gate.
    material as `slh-key`. Do not put any in-force seed in that Secret.
    This manifest names the Secrets; it does not generate keys.
 
-   Give node A a dedicated `ark0trial` RPC user with its own `rpcauth`, and
-   configure `rpcwhitelist=ark0trial:getblockkeyinfo,getblocktemplate,validateaddress`
-   and `rpcwhitelistdefault=0` in node A's live configuration before restarting
-   it. The latter preserves access for the existing RPC users. Supply the
-   matching client configuration in Secret `ark0-trial-rpc`, key `bitcoin.conf`:
-   `signet=1`, a `[signet]` section, `rpcconnect=ark0-nodea`, `rpcport=38432`,
-   and this user's `rpcuser`/`rpcpassword`. Never reuse `ark0-rpc`. Check that
-   this user can read templates/state and cannot call `walletprocesspsbt` or
-   `submitblock` before rolling the trial pod. On a private chain, match the
-   manifest's two signature start heights to the producer's settings.
+   Node A's dedicated `ark0trial` user's `rpcauth` comes from `ark0-trial-rpc`
+   through its StatefulSet's second `-rpcauth=` argument. The template already
+   contains `rpcwhitelist=ark0trial:getblockkeyinfo,getblocktemplate,validateaddress`
+   and `rpcwhitelistdefault=0`; the latter preserves access for every other
+   user, including the startup probe's cookie. Both go live with the M5 roll,
+   with no separate restart. Create `ark0-trial-rpc` before that roll as in
+   "The Secrets" above; its `bitcoin.conf` is the matching client configuration.
+   Once node A runs with this user, check that it can read templates/state and
+   cannot call `walletprocesspsbt` or `submitblock` before rolling the trial pod.
+   On a private chain, match the manifest's two signature start heights to the
+   producer's settings.
 
    Apply or roll it with the running producer's immutable image reference:
 
@@ -374,8 +443,10 @@ against a local node of the M4-B build and checks that and every gate.
    the current tip again. The producer still performs its own final trial at
    E minus 1/E. Near E minus 1,000, install the pending ML-DSA seed in the
    producer's separate Secret as scheduled. Once the change has landed or
-   lapsed and `pending` is null, delete Deployment `ark0-trial-signer` and its
-   two dedicated Secrets; recreate them for the next pending change.
+   lapsed and `pending` is null, delete only Deployment `ark0-trial-signer`
+   and Secret `ark0-trial-signer`; recreate the pending-seed Secret for the next
+   pending change. Keep `ark0-trial-rpc`: node A reads it at every start and
+   does not start without it.
 
 The producer's `ALERT:` lines are diagnostics in its log; nothing forwards
 those lines to the alert channel. The observer reports the chain outcome.
