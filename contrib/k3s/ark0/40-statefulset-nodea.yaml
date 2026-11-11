@@ -85,11 +85,18 @@ spec:
             # never appears in a command line. rpcauth carries only a salted
             # hash, which cannot be used to authenticate.
             - -rpcauth=$(ARK0_RPCAUTH)
+            # A separate user for the pending-key trial, limited by nodea.conf.
+            - -rpcauth=$(ARK0_TRIAL_RPCAUTH)
           env:
             - name: ARK0_RPCAUTH
               valueFrom:
                 secretKeyRef:
                   name: ark0-rpc
+                  key: rpcauth
+            - name: ARK0_TRIAL_RPCAUTH
+              valueFrom:
+                secretKeyRef:
+                  name: ark0-trial-rpc
                   key: rpcauth
           ports:
             - { name: p2p, containerPort: 38433 }

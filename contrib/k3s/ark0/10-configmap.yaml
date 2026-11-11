@@ -15,13 +15,14 @@
 # The configurations differ from the host's only where a pod forces them to:
 # bind and rpcbind move off the loopback, because another pod cannot reach a
 # pod's loopback, and the peer addresses become Service names. The ports, the
-# challenge, txindex and the debug category are unchanged. Four lines the host
+# challenge, txindex and the debug category are unchanged. Lines the host
 # never had: signetpowtargetspacing, added on 2026-09-22 for the retargets from
 # height 8064 on (it needs a node image built with patches-spacing/, and an
 # older bitcoind would ignore it with only a warning), since 2026-09-24,
 # the addnode line for the network's public node (ark0/JOIN.md), since
 # 2026-09-25, discover=0, and, on node A since the M2 roll, blockreservedweight.
 # Since 2026-11-02 both nodes also add the network's second public node.
+# M5 adds rpcwhitelist and rpcwhitelistdefault on node A for the trial user.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -54,6 +55,9 @@ data:
     bind=0.0.0.0:38433
     rpcbind=0.0.0.0
     rpcallowip=10.42.0.0/16
+    # Limit the trial user to these three calls; keep every other user's access.
+    rpcwhitelist=ark0trial:getblockkeyinfo,getblocktemplate,validateaddress
+    rpcwhitelistdefault=0
     addnode=ark0-nodeb:38443
     # The public nodes (ark0/JOIN.md), which this node keeps connections to.
     addnode=node.ark0.si:38433
