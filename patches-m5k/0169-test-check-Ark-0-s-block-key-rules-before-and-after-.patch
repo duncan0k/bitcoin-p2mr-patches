@@ -1,0 +1,175 @@
+From e88c97d163b7b66a809c23f0fca07f7fb7c3be49 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Thu, 12 Nov 2026 00:16:12 -0700
+Subject: [PATCH 169/169] test: check Ark-0's block key rules before and after
+ its initial key anchor is set
+
+Whether an Ark-0 build carries the block key rules depends on four
+constants of kernel/chainparams.h that stay empty until the initial key
+anchor is on the chain. These checks hold in both states, so the suite
+says which one a build is in.
+
+The unit case ark0 also compares DescribeBlockKeyRules() with the
+statement assembled from the constants and two literals recorded outside
+Core, the SHA256 of the cold key and the anchor script. The literals are
+empty exactly while the anchor is unset, which a static_assert ties to
+ARK0_BLOCK_KEYS_DECIDED.
+
+The test framework gets ARK0_BLOCK_KEYS_ANCHOR0 beside the Ark-0
+challenge, None while unset.
+
+feature_signet_blockkeys_ark0.py starts one node on the Ark-0 challenge
+with an empty data directory and no peers, and reads the height of the
+rules from getdeploymentinfo. Unset, getblockkeyinfo fails with "The
+signet block key rules are not enabled on this network" and no startup
+line names the rules. Set, the startup line is compared word for word,
+getblockkeyinfo reports the anchor, the cold key SHA256, the anchor
+script, the delays and the two bits, with the anchor missing on the
+fresh chain, and the framework's anchor script and SHA256 of the cold key
+equal the recorded values. When the node and the framework disagree
+about the state, the test fails and says so.
+---
+ src/test/signet_blockkeys_tests.cpp           | 10 +++
+ .../feature_signet_blockkeys_ark0.py          | 74 +++++++++++++++++++
+ test/functional/test_framework/signet_keys.py |  3 +
+ test/functional/test_runner.py                |  1 +
+ 4 files changed, 88 insertions(+)
+ create mode 100644 test/functional/feature_signet_blockkeys_ark0.py
+
+diff --git a/src/test/signet_blockkeys_tests.cpp b/src/test/signet_blockkeys_tests.cpp
+index 14ad67c..40c5e68 100644
+--- a/src/test/signet_blockkeys_tests.cpp
++++ b/src/test/signet_blockkeys_tests.cpp
+@@ -1818,6 +1818,11 @@ BOOST_AUTO_TEST_CASE(mockable)
+ // The constants of the Ark-0 signet, and the two version bits on every signet.
+ BOOST_AUTO_TEST_CASE(ark0)
+ {
++    // Recorded outside Core; filled only once the initial key anchor is set.
++    constexpr std::string_view COLD_SHA256{""};
++    constexpr std::string_view ANCHOR_SCRIPT{""};
++    static_assert(COLD_SHA256.empty() == !ARK0_BLOCK_KEYS_DECIDED);
++    static_assert(ANCHOR_SCRIPT.empty() == !ARK0_BLOCK_KEYS_DECIDED);
+     static_assert(ARK0_BLOCK_KEYS_HEIGHT == ARK0_H5);
+     static_assert(ARK0_BLOCK_KEYS_HEIGHT > ARK0_H4T);
+     BOOST_CHECK_EQUAL(ARK0_BLOCK_KEYS_HEIGHT, ARK0_H5);
+@@ -1843,6 +1848,11 @@ BOOST_AUTO_TEST_CASE(ark0)
+         BOOST_CHECK_EQUAL(rule.anchor0.hash.GetHex(), std::string{ARK0_BLOCK_KEYS_ANCHOR0_TXID});
+         BOOST_CHECK_EQUAL(rule.anchor0.n, ARK0_BLOCK_KEYS_ANCHOR0_VOUT);
+         BOOST_CHECK_EQUAL(HexStr(rule.cold_pubkey), std::string{ARK0_BLOCK_KEYS_COLD_PUBKEY});
++        BOOST_CHECK_EQUAL(DescribeBlockKeyRules(consensus),
++                          strprintf("block keys follow a key anchor from height %d: anchor %s:%u, cold key SHA256 %s, anchor script %s, "
++                                    "change delay 1920 to 20160 blocks, announce bit 6, landing bit 5",
++                                    ARK0_BLOCK_KEYS_HEIGHT, std::string{ARK0_BLOCK_KEYS_ANCHOR0_TXID}, ARK0_BLOCK_KEYS_ANCHOR0_VOUT,
++                                    std::string{COLD_SHA256}, std::string{ANCHOR_SCRIPT}));
+         // A0 was created where OP_CHECKSLHDSA128S runs and below H5.
+         BOOST_REQUIRE(ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT.has_value());
+         BOOST_CHECK_GE(*ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT, ARK0_SLHDSA128S_HEIGHT);
+diff --git a/test/functional/feature_signet_blockkeys_ark0.py b/test/functional/feature_signet_blockkeys_ark0.py
+new file mode 100644
+index 0000000..ec46b5b
+--- /dev/null
++++ b/test/functional/feature_signet_blockkeys_ark0.py
+@@ -0,0 +1,74 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 The Bitcoin Core developers
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Check Ark-0's fixed block key parameters and startup statement, before and after A0 is set."""
++
++import hashlib
++
++from test_framework.authproxy import JSONRPCException
++from test_framework.signet_keys import (
++    ARK0_BLOCK_KEYS_ANCHOR0,
++    ARK0_SIGNET_CHALLENGE,
++    signet_key_anchor_script,
++)
++from test_framework.test_framework import BitcoinTestFramework
++from test_framework.util import assert_equal
++
++
++class SignetBlockKeysArk0Test(BitcoinTestFramework):
++    def set_test_params(self):
++        self.chain = "signet"
++        self.num_nodes = 1
++        self.setup_clean_chain = True
++        self.extra_args = [[f"-signetchallenge={ARK0_SIGNET_CHALLENGE.hex()}", "-connect=0"]]
++
++    def setup_network(self):
++        self.setup_nodes()
++
++    def run_test(self):
++        node = self.nodes[0]
++        assert_equal(node.getblockcount(), 0)
++        assert_equal(node.getconnectioncount(), 0)
++        height = node.getdeploymentinfo()["deployments"]["p2mr_standing"]["height"]
++        start = "Signet block keys follow a key anchor from height "
++        lines = [line[line.index(start):] for line in node.debug_log_path.read_text().splitlines() if start in line]
++        anchor = ARK0_BLOCK_KEYS_ANCHOR0
++        mismatch = "The framework and chainparams.h disagree about Ark-0's initial key anchor"
++        try:
++            info = node.getblockkeyinfo()
++        except JSONRPCException as error:
++            if error.error["code"] != -1 or error.error["message"] != "The signet block key rules are not enabled on this network":
++                raise
++            assert anchor is None, mismatch
++            assert_equal(lines, [])
++            return
++        assert anchor is not None, mismatch
++
++        cold_pubkey = bytes.fromhex(anchor["cold_pubkey"])
++        assert_equal(hashlib.sha256(cold_pubkey).hexdigest(), anchor["cold_key_sha256"])
++        assert_equal(signet_key_anchor_script(cold_pubkey).hex(), anchor["anchor_script"])
++        # The creation height is recorded outside Core; a fresh chain has no anchor to report.
++        assert 32000 <= anchor["creation_height"] < height
++        expected = {
++            "height": height,
++            "initial_anchor": anchor["outpoint"],
++            "cold_key_sha256": anchor["cold_key_sha256"],
++            "anchor_script": anchor["anchor_script"],
++            "min_delay": 1920,
++            "max_delay": 20160,
++            "intent_bit": 6,
++            "land_bit": 5,
++        }
++        assert_equal({key: info[key] for key in expected}, expected)
++        assert_equal(info["anchor"]["outpoint"], anchor["outpoint"])
++        assert_equal(info["anchor"]["state"], "missing")
++        assert_equal(info["anchor"]["created_height"], None)
++        assert_equal(lines, [
++            f"{start}{height}: anchor {anchor['outpoint']}, cold key SHA256 {anchor['cold_key_sha256']}, "
++            f"anchor script {anchor['anchor_script']}, change delay 1920 to 20160 blocks, announce bit 6, landing bit 5",
++        ])
++
++
++if __name__ == '__main__':
++    SignetBlockKeysArk0Test(__file__).main()
+diff --git a/test/functional/test_framework/signet_keys.py b/test/functional/test_framework/signet_keys.py
+index 1210ff2..0e685c8 100644
+--- a/test/functional/test_framework/signet_keys.py
++++ b/test/functional/test_framework/signet_keys.py
+@@ -107,6 +107,9 @@ SIGNET_KEY_CHANGE_SEQUENCE = 0xfffffffe
+ 
+ # The signet challenge of Ark-0 (ARK0_SIGNET_CHALLENGE in src/kernel/chainparams.cpp).
+ ARK0_SIGNET_CHALLENGE = bytes.fromhex("5121026fc5d8e79a9fbc8bc3dea07d82641d16717ce0b000c13c512d8e8c1788c6e5da51ae")
++# Initial anchor recorded outside Core: a dict with outpoint (txid:vout), creation_height,
++# cold_pubkey, cold_key_sha256 and anchor_script (the last three as hex strings).
++ARK0_BLOCK_KEYS_ANCHOR0 = None
+ 
+ assert SIGNET_KEY_SET_SIZE == 1351
+ assert SIGNET_KEYREF_PREFIX.hex() == "6a2950514131" and SIGNET_KEYREF_SCRIPT_SIZE == 43
+diff --git a/test/functional/test_runner.py b/test/functional/test_runner.py
+index a2a560e..04d1c6a 100755
+--- a/test/functional/test_runner.py
++++ b/test/functional/test_runner.py
+@@ -308,6 +308,7 @@ BASE_SCRIPTS = [
+     'feature_p2mr_lattice_tripwire_storage.py',
+     'feature_p2mr_standing.py',
+     'feature_p2mr_standing_signet.py',
++    'feature_signet_blockkeys_ark0.py',
+     'feature_p2mr_standing_storage.py',
+     'feature_p2mr_mldsa44.py',
+     'feature_p2mr_signet.py',
+-- 
+2.49.0.windows.1
+

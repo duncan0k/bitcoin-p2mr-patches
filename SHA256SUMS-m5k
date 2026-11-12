@@ -41,3 +41,4 @@ b2eb462669fee0c043f4e3927ca005140c319ea219df09a1a4dd727bd5b42c84 *0165-validatio
 08173da0296c58631d3f33122f57931247e7d89a9bd3ad5e41844cb9a7f545b1 *0166-doc-name-the-RPCs-that-signetmockable-allows.patch
 334ca47a94e477df7ea3e7090b289c62d090bdb1325930d09aeb182a17a17f5c *0167-validation-record-nothing-about-a-block-before-its-b.patch
 17004602565195782ca6dac7bd17188b251d1b23e155a8c56b0976ee991ed90d *0168-test-only-a-wrong-coinbase-height-in-the-signed-coun.patch
+25140a9ef5cee02c3c99b342549ca0a875de4f04ad15f5540a386f9654c6875d *0169-test-check-Ark-0-s-block-key-rules-before-and-after-.patch
