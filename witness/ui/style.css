@@ -51,6 +51,7 @@ p { margin: 6px 0; }
 .verdict.warn { border-left-color: var(--warn); }
 .verdict.bad { border-left-color: var(--bad); }
 .good { color: var(--good); font-weight: 600; }
+.notice { color: var(--warn); font-weight: 600; }
 .bad { color: var(--bad); }
 .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 8px 0; }
 .bar div { height: 100%; width: 0; background: var(--accent); }

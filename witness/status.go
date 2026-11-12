@@ -31,21 +31,22 @@ type tripwire struct {
 
 // status is what the page shows: the node's own answers, nothing the program assumes.
 type status struct {
-	Version   string `json:"version"`
-	Now       string `json:"now"` // UTC
-	DataDir   string `json:"dataDir"`
-	Node      string `json:"node"` // "starting", "running", "noanswer" (running, but no answer this time) or "stopped"
-	NodeError string `json:"nodeError"`
-	Warmup    string `json:"warmup"` // the node's message while it loads
-	Blocks    int64  `json:"blocks"`
-	Headers   int64  `json:"headers"`
-	IBD       bool   `json:"ibd"`
-	TipHash   string `json:"tipHash"`
-	Peers     int    `json:"peers"`
-	Ark0      string `json:"ark0"` // "pending", "ok" or "mismatch"
-	H3        int64  `json:"h3"`
-	ReachedH3 bool   `json:"reachedH3"` // the newest tip the node reported is at or past H3
-	BlockH3   string `json:"blockH3"`   // the hash of block H3, once read
+	FirstCheck bool   `json:"firstCheck"`
+	Version    string `json:"version"`
+	Now        string `json:"now"` // UTC
+	DataDir    string `json:"dataDir"`
+	Node       string `json:"node"` // "starting", "running", "noanswer" (running, but no answer this time) or "stopped"
+	NodeError  string `json:"nodeError"`
+	Warmup     string `json:"warmup"` // the node's message while it loads
+	Blocks     int64  `json:"blocks"`
+	Headers    int64  `json:"headers"`
+	IBD        bool   `json:"ibd"`
+	TipHash    string `json:"tipHash"`
+	Peers      int    `json:"peers"`
+	Ark0       string `json:"ark0"` // "pending", "ok" or "mismatch"
+	H3         int64  `json:"h3"`
+	ReachedH3  bool   `json:"reachedH3"` // the newest tip the node reported is at or past H3
+	BlockH3    string `json:"blockH3"`   // the hash of block H3, once read
 	// What gettripwireinfo gave: "ok", "unknown" (no answer this time) or "absent" (the node has no such call, so
 	// it is not M3). The fields after it hold only with "ok", and are of block TripwireTip.
 	TripwireInfo        string     `json:"tripwireInfo"`
@@ -110,6 +111,14 @@ func (c *collector) collect() status {
 			s.Node = "noanswer"
 		}
 		return s
+	}
+	var keys struct {
+		Migration *struct {
+			Validated *bool `json:"validated"`
+		} `json:"migration"`
+	}
+	if rpc.call("getblockkeyinfo", nil, &keys) == nil && keys.Migration != nil && keys.Migration.Validated != nil {
+		s.FirstCheck = !*keys.Migration.Validated
 	}
 	c.node.markRunning()
 	s.Node = "running"
