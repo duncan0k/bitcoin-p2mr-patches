@@ -1,4 +1,4 @@
-From e88c97d163b7b66a809c23f0fca07f7fb7c3be49 Mon Sep 17 00:00:00 2001
+From 57d0168f9d961446e42fe4d2d73b512b4af8d8f4 Mon Sep 17 00:00:00 2001
 From: duncan0k <duncan0k@ark0.si>
 Date: Thu, 12 Nov 2026 00:16:12 -0700
 Subject: [PATCH 169/169] test: check Ark-0's block key rules before and after
@@ -34,7 +34,7 @@ about the state, the test fails and says so.
  test/functional/test_framework/signet_keys.py |  3 +
  test/functional/test_runner.py                |  1 +
  4 files changed, 88 insertions(+)
- create mode 100644 test/functional/feature_signet_blockkeys_ark0.py
+ create mode 100755 test/functional/feature_signet_blockkeys_ark0.py
 
 diff --git a/src/test/signet_blockkeys_tests.cpp b/src/test/signet_blockkeys_tests.cpp
 index 14ad67c..40c5e68 100644
@@ -65,7 +65,7 @@ index 14ad67c..40c5e68 100644
          BOOST_REQUIRE(ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT.has_value());
          BOOST_CHECK_GE(*ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT, ARK0_SLHDSA128S_HEIGHT);
 diff --git a/test/functional/feature_signet_blockkeys_ark0.py b/test/functional/feature_signet_blockkeys_ark0.py
-new file mode 100644
+new file mode 100755
 index 0000000..ec46b5b
 --- /dev/null
 +++ b/test/functional/feature_signet_blockkeys_ark0.py
