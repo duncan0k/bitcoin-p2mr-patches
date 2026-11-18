@@ -68,6 +68,76 @@ def unit_module(src, directory):
                       "ARK0_PRODUCER_STATE_DIR": os.path.join(directory, "state")})
 
 
+def test_rpc_command_override_unit(m):
+    original_prefix = ["fixture-cli", "-signet", "-fixture"]
+    prefix = original_prefix.copy()
+
+    def command(wallet, node, /):
+        return prefix
+
+    response = subprocess.CompletedProcess([], 0, b'{"height": 2}\n', b"")
+    with patch.object(m, "_cmd", command), patch.object(m.subprocess, "run", return_value=response) as calls:
+        results = [
+            m.cli("getblockcount"),
+            m.cli_json("getblockchaininfo", wallet=False),
+            m.cli_try("validateaddress", "fixture", wallet=False),
+            m.block_key_info(),
+            m.block_key_info(rpcwait=True),
+        ]
+    check(results == ['{"height": 2}', {"height": 2}, (0, '{"height": 2}', ""), {"height": 2}, {"height": 2}],
+          "RPC helpers work with a two-argument command override")
+    check([call.args[0] for call in calls.call_args_list] == [
+        original_prefix + ["getblockcount"],
+        original_prefix + ["getblockchaininfo"],
+        original_prefix + ["-stdin", "validateaddress"],
+        original_prefix + ["-stdin", "getblockkeyinfo"],
+        original_prefix + ["-rpcwait", "-rpcwaittimeout=15", "-stdin", "getblockkeyinfo"],
+    ], "RPC helpers preserve the override prefix and put wait flags before -stdin")
+    check(prefix == original_prefix, "RPC helpers do not mutate the override's shared prefix")
+
+
+def test_trial_rpc_wait_unit(m):
+    import io
+    from contextlib import redirect_stderr
+    from unittest import TestCase
+
+    rpc = [f"{m.BIN}/bitcoin-cli", f"-datadir={m.NODE_A}", "-signet"]
+    refused = subprocess.CompletedProcess([], 1, b"", b"connection refused")
+    no_method = subprocess.CompletedProcess([], 1, b"", b"Method not found")
+    ready = subprocess.CompletedProcess([], 0, b'{"pending": null}', b"")
+    stderr = io.StringIO()
+    with patch.object(m, "BLOCK_KEYS_REQUIRED", False), \
+            patch.object(m.subprocess, "run", side_effect=[refused, no_method, ready, ready]) as calls, \
+            patch.object(m.time, "sleep", side_effect=[None, None, None, KeyboardInterrupt]) as sleep, \
+            redirect_stderr(stderr), TestCase().assertRaises(KeyboardInterrupt):
+        m.cmd_trial(SimpleNamespace(once=False, poll_interval=5))
+    trial_command = rpc + ["-rpcwait", "-rpcwaittimeout=15", "-stdin", "getblockkeyinfo"]
+    check([call.args[0] for call in calls.call_args_list] == [
+        trial_command, trial_command, trial_command, rpc + ["-stdin", "getblockkeyinfo"],
+    ], "trial keeps waiting after Method not found and stops waiting after the first valid result")
+    check(stderr.getvalue().splitlines() == [
+        "ALERT: trial signing failed: getblockkeyinfo failed: connection refused",
+        "ALERT: trial signing failed: trial signing needs getblockkeyinfo",
+    ] and [call.args for call in sleep.call_args_list] == [(5,), (5,), (5,), (5,)],
+          "trial alerts on a connection error and retries on the next poll")
+
+    with patch.object(m.subprocess, "run", return_value=ready) as calls:
+        result = m.cmd_trial(SimpleNamespace(once=True, poll_interval=5))
+    check(result == 0 and [call.args[0] for call in calls.call_args_list] == [trial_command],
+          "single-run trial waits on its getblockkeyinfo call")
+
+    tmpl = subprocess.CompletedProcess([], 0, json.dumps(template()).encode(), b"")
+    with patch.object(m.subprocess, "run", side_effect=[tmpl, refused]) as calls, \
+            patch.object(m, "alert") as alert:
+        check(raises(m.mine_block, "getblockkeyinfo failed: connection refused"),
+              "mining propagates getblockkeyinfo connection errors")
+    alert.assert_called_once_with("getblockkeyinfo failed: connection refused")
+    check([call.args[0] for call in calls.call_args_list] == [
+        rpc + ["getblocktemplate", '{"rules":["signet","segwit"]}'],
+        rpc + ["-stdin", "getblockkeyinfo"],
+    ], "mining retains the original getblocktemplate and getblockkeyinfo commands")
+
+
 def unit_checks(src):
     from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut
     from test_framework.signet_keys import (
@@ -194,6 +264,8 @@ def unit_checks(src):
         test_boundary_unit(m, keys, following)
         test_recovery_unit(src, keys, following)
         test_recovery_approval_unit(src, keys, following)
+        test_rpc_command_override_unit(m)
+        test_trial_rpc_wait_unit(m)
         test_trial_unit(m, keys)
         test_legacy_parity_unit(m)
     print("unit checks passed", flush=True)
