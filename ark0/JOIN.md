@@ -7,22 +7,23 @@ node yourself, connect it, and check the P2MR rules against your own copy of the
 Before you start:
 
 - **One party produces every block.** The signet challenge is a 1-of-1 multisig and only the
-  operator holds the key, and it alone holds the ML-DSA-44 block key that M2 requires from height
-  20000 and the SLH-DSA block key that M4-B requires from height 55000. Your node verifies every
-  block but cannot produce one. Ark-0 is not a decentralized network.
+  operator holds that key and the ML-DSA-44 and SLH-DSA block keys. The initial block keys
+  come from M2 and M4-B. From height 73000 the operator can replace them with a separate cold
+  key under M5-K. Your node verifies the blocks.
 - **It is a test network for trying things out.** It may be reset at any time.
 - **The explorer and the faucet are the operator's too.** A block explorer at
   <https://explorer.ark0.si> shows blocks and transactions, with P2MR spends taken
   apart, and a faucet at <https://faucet.ark0.si> gives out coins to try P2MR with
   (section 4). You need neither of them to follow the chain or to check its P2MR rules.
-- **Rule changes are announced in this repository before they apply.** The latest ones, milestones M4-T
-  and M4-B, apply from height 55000 ("Rule change at height 55000 (M4-T and M4-B)" in `NETWORK.md`),
-  expected around 2026-11-19 12:00 UTC and not before 2026-11-18 09:00 UTC. From there nodes run P2MR
-  leaves of version `0xe2`, whose ML-DSA-44 signature checks stop working once one of three designated
-  outputs is spent, and require an SLH-DSA signature on every block. Both are soft forks: a node built
-  with `patches-m4r/` but without `patches-m4t/` and `patches-m4b/` keeps following the chain but checks
-  neither rule. The one before, M4-R, applies from height 51000 ("Rule change at height 51000 (M4-R)"),
-  expected around 2026-11-15 05:00 UTC and not before 2026-11-14 00:00 UTC. From there, in P2MR leaves of
+- **Upgrade for the rules at height 73000.** Complete the upgrade and chain state rebuild in
+  section 1 before that height to check M5-W and M5-K from the start. The rules add standing P2MR
+  leaves of version `0xe4` and select the block keys from a key anchor. An M4-T and M4-B node
+  follows the chain past height 73000 without checking either rule. It stops at the parent of
+  the first block signed with new keys, planned for height 80000. See "Rule change at height
+  73000 (M5-W and M5-K)" in [`NETWORK.md`](NETWORK.md).
+- **Earlier rule changes.** M4-T and M4-B apply from height 55000. They add leaves of version
+  `0xe2` and require an SLH-DSA signature on every block. Both are soft forks relative to M4-R.
+  M4-R applies from height 51000 ("Rule change at height 51000 (M4-R)"). In P2MR leaves of
   version `0xe0`, nodes accept a zero-knowledge proof that the spender knows the seed behind a key in
   place of an elliptic curve signature. **It is a hard fork:** a node built with `patches-m3/` but
   without `patches-m4r/` stops following the chain at the first block that uses it, so upgrade before
@@ -42,34 +43,36 @@ Before you start:
 
 A stock Bitcoin Core cannot follow Ark-0. It does not enforce the P2MR rules, and it rejects the block at
 height 8064, because from that height Ark-0 retargets its difficulty against 90 seconds per block (see
-"Parameters" in `NETWORK.md`). The node this guide describes is Bitcoin Core v31.1 with ten patch sets:
-the consensus series in `patches/`, the wallet series in `patches-m05/` (section 4 uses it), the retarget
-patch in `patches-spacing/`, the M1 series in `patches-m1/`, the M2 series in `patches-m2/`, the M3
-series in `patches-m3/`, the M4-S series in `patches-m4/`, the M4-R series in `patches-m4r/`, the M4-T
-series in `patches-m4t/` and the M4-B series in `patches-m4b/`, applied in that order. Since 2026-10-30
-the operator's nodes have run the first eight; they move to all ten after height 51000. You can take the
-build with all ten prebuilt, as binaries or as a container image, or build it yourself; the rest of this
-guide works the same with either.
+"Parameters" in `NETWORK.md`). The node this guide describes is Bitcoin Core v31.1 with twelve patch
+sets: the consensus series in `patches/`, the wallet series in `patches-m05/` (section 4 uses it), the
+retarget patch in `patches-spacing/`, the M1 series in `patches-m1/`, the M2 series in `patches-m2/`, the
+M3 series in `patches-m3/`, the M4-S series in `patches-m4/`, the M4-R series in `patches-m4r/`, the
+M4-T series in `patches-m4t/`, the M4-B series in `patches-m4b/`, the M5-W series in `patches-m5w/` and
+the M5-K series in `patches-m5k/`, applied in that order. You can take the build prebuilt, as binaries
+or as a container image, or build it yourself. The checks below work with either.
 
-On Windows, macOS and Linux there is a way without commands: the witness program of the release
-[`ark0-witness-0.4.0`](https://github.com/duncan0k/bitcoin-p2mr-patches/releases/tag/ark0-witness-0.4.0)
-runs a build of the node with all ten patch sets, up to `patches-m4b/`, and shows what that node reports
-(`witness/README.md`). Release 0.3.0 runs a build with the eight patch sets up to `patches-m4r/`, which
-keeps following Ark-0 past height 55000 but checks neither M4-T nor M4-B. Earlier releases run a build
-with the six patch sets up to `patches-m3/`, which stops following Ark-0 at the first block with a rescue
-spend, from height 51000 on. This guide does not cover the witness program.
+On Windows, macOS and Linux there is also the witness program (`witness/README.md`). For M5-W
+and M5-K, use the release with all twelve patch sets, `<witness release>` (released
+`<witness release date>`). Release 0.4.0 runs the M4-T and M4-B build, with the limits described
+above. Release 0.3.0 runs the first eight patch sets and checks neither M4-T nor M4-B. Earlier
+releases run the first six and stop at the first block with a rescue spend.
+<!-- M5K-TBD: Confirm the witness release, date and download link after publication. -->
 
 ### Prebuilt binaries or image
 
-The release [`ark0-node-m4tb`](https://github.com/duncan0k/bitcoin-p2mr-patches/releases/tag/ark0-node-m4tb)
-has the binaries for x86_64 Linux, built from all ten patch sets, `SHA256SUMS` and its signature `SHA256SUMS.asc`. Download the
-three into an empty directory, with the release key from this repository, and check the signature:
+The release [`ark0-node-m5`][m5-release] has the binaries for x86_64 Linux, built from all
+twelve patch sets, `SHA256SUMS` and its signature `SHA256SUMS.asc`. Download these files
+and the release key to an empty directory and check the signature.
+
+[m5-release]: https://github.com/duncan0k/bitcoin-p2mr-patches/releases/tag/ark0-node-m5
 
 ```bash
 R=https://github.com/duncan0k/bitcoin-p2mr-patches
-curl -fsSL --remote-name-all $R/releases/download/ark0-node-m4tb/ark0-node-m4tb-x86_64-linux-gnu.tar.gz \
-  $R/releases/download/ark0-node-m4tb/SHA256SUMS $R/releases/download/ark0-node-m4tb/SHA256SUMS.asc \
-  https://raw.githubusercontent.com/duncan0k/bitcoin-p2mr-patches/ark0-node-m4tb/ark0/release-signing-key.asc
+M5="$R/releases/download/ark0-node-m5"
+KEY=https://raw.githubusercontent.com/duncan0k/bitcoin-p2mr-patches
+curl -fsSL --remote-name-all "$M5/ark0-node-m5-x86_64-linux-gnu.tar.gz" \
+  "$M5/SHA256SUMS" "$M5/SHA256SUMS.asc" \
+  "$KEY/ark0-node-m5/ark0/release-signing-key.asc"
 gpg --import release-signing-key.asc
 gpg --verify SHA256SUMS.asc SHA256SUMS
 ```
@@ -88,24 +91,33 @@ succeeded:
 
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS &&
-  tar -xzf ark0-node-m4tb-x86_64-linux-gnu.tar.gz &&
+  tar -xzf ark0-node-m5-x86_64-linux-gnu.tar.gz &&
   sha256sum --ignore-missing -c SHA256SUMS
 ```
 
-The binaries are linked against the system's C and C++ runtimes, libevent and SQLite. They need
-glibc 2.39 or later (2.34 for `bitcoin-cli`) and the C++ runtime of GCC 13.2 or later: Ubuntu 24.04 and Debian 13 have
-both, Ubuntu 22.04 and Debian 12 do not. On Ubuntu 24.04 or Debian 13, install the libraries with
-`sudo apt-get install libevent-core-2.1-7t64 libevent-extra-2.1-7t64 libevent-pthreads-2.1-7t64 libsqlite3-0`.
-Wherever this guide says `./build/bin/`, use `ark0-node-m4tb/bin/` instead. The release before,
-`ark0-node-m4r`, has the build with the first eight patch sets: it keeps following Ark-0 past height
-55000, but checks neither M4-T nor M4-B.
-
-The image is `ghcr.io/duncan0k/ark0-node:m4tb`, also for x86_64, with the libraries in it. Pull it by
-its digest, the hash on the line of `SHA256SUMS` that names `ark0-node-m4tb-image-manifest.json`, so
-that what you run is what the signature covers:
+The binaries link dynamically against the system's C and C++ runtimes, libevent and SQLite.
+They need glibc 2.39 or later and the C++ runtime of GCC 13.2 or later. Ubuntu 24.04 and Debian 13
+have both. Ubuntu 22.04 and Debian 12 need the container image or a build from source. On
+Ubuntu 24.04 or Debian 13, install the libraries with
 
 ```bash
-docker pull ghcr.io/duncan0k/ark0-node@sha256:<that hash>
+sudo apt-get install libevent-core-2.1-7t64 libevent-extra-2.1-7t64 libevent-pthreads-2.1-7t64 libsqlite3-0
+```
+
+Wherever this guide says `./build/bin/`, use `ark0-node-m5/bin/` instead. The archive's
+`PROVENANCE.txt` lists the patch sets, toolchain, tests and binary hashes. `bitcoind -version`
+reports `v31.1.0`. Use the logs and RPCs in section 3 to check the rules. The previous release,
+`ark0-node-m4tb`, carries the first ten patch sets and has the limits described above.
+
+The x86_64 image is `ghcr.io/duncan0k/ark0-node`. Pull it by the digest on the signed
+`SHA256SUMS` line for `ark0-node-m5-image-manifest.json`. In the directory where you verified
+`SHA256SUMS`, run
+
+```bash
+M5_MANIFEST=ark0-node-m5-image-manifest.json
+M5_DIGEST=$(awk -v name="$M5_MANIFEST" '$2 == name || $2 == "*" name { print $1 }' SHA256SUMS)
+M5_IMAGE="ghcr.io/duncan0k/ark0-node@sha256:$M5_DIGEST"
+test -n "$M5_DIGEST" && docker pull "$M5_IMAGE"
 ```
 
 The image runs `bitcoind` and has `bitcoin-cli` too. Give it a directory of your own as `/data`,
@@ -115,7 +127,7 @@ there stay yours:
 ```bash
 mkdir ark0-data        # put the bitcoin.conf of section 2 in it first
 docker run -d --name ark0 --user "$(id -u):$(id -g)" -v "$PWD/ark0-data:/data" \
-  ghcr.io/duncan0k/ark0-node@sha256:<that hash> -datadir=/data -printtoconsole
+  "$M5_IMAGE" -datadir=/data -printtoconsole
 docker exec ark0 bitcoin-cli -datadir=/data getblockchaininfo    # a few seconds later, once it has started
 ```
 
@@ -140,12 +152,15 @@ git clone --branch v31.1 --depth 1 https://github.com/bitcoin/bitcoin.git
 (cd bitcoin-p2mr-patches/patches-m4r && sha256sum -c ../SHA256SUMS-m4r)
 (cd bitcoin-p2mr-patches/patches-m4t && sha256sum -c ../SHA256SUMS-m4t)
 (cd bitcoin-p2mr-patches/patches-m4b && sha256sum -c ../SHA256SUMS-m4b)
+(cd bitcoin-p2mr-patches/patches-m5w && sha256sum -c ../SHA256SUMS-m5w)
+(cd bitcoin-p2mr-patches/patches-m5k && sha256sum -c ../SHA256SUMS-m5k)
 cd bitcoin
 git am ../bitcoin-p2mr-patches/patches/*.patch ../bitcoin-p2mr-patches/patches-m05/*.patch \
        ../bitcoin-p2mr-patches/patches-spacing/*.patch ../bitcoin-p2mr-patches/patches-m1/*.patch \
        ../bitcoin-p2mr-patches/patches-m2/*.patch ../bitcoin-p2mr-patches/patches-m3/*.patch \
        ../bitcoin-p2mr-patches/patches-m4/*.patch ../bitcoin-p2mr-patches/patches-m4r/*.patch \
-       ../bitcoin-p2mr-patches/patches-m4t/*.patch ../bitcoin-p2mr-patches/patches-m4b/*.patch
+       ../bitcoin-p2mr-patches/patches-m4t/*.patch ../bitcoin-p2mr-patches/patches-m4b/*.patch \
+       ../bitcoin-p2mr-patches/patches-m5w/*.patch ../bitcoin-p2mr-patches/patches-m5k/*.patch
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DENABLE_WALLET=ON -DBUILD_GUI=OFF -DWITH_ZMQ=OFF -DENABLE_IPC=OFF
 cmake --build build -j"$(nproc)"
 ```
@@ -171,7 +186,42 @@ rescue spend, below), but does not check `OP_CHECKSLHDSA128S` from height 32000 
 can come from height 51000 on (section 5). One built without `patches-m4t/` and `patches-m4b/`, as this
 guide described before M4-T and M4-B, follows it too, but from height 55000 on it does not run leaves of
 version `0xe2` or check the SLH-DSA block signature. `patches-m4b/` applies only right after
-`patches-m4t/`.
+`patches-m4t/`. Apply `patches-m5w/` after `patches-m4b/`, then `patches-m5k/`.
+A build with just the first ten patch sets has the older-node limits described under "Before you
+start".
+
+### Upgrading a node that already follows Ark-0
+
+Stop the node with `./build/bin/bitcoin-cli stop` and wait until it has exited. Put the new build in
+place, prebuilt or built as above, and start it again with the same data directory and `bitcoin.conf`.
+With the image, remove the stopped container with `docker rm ark0` and start the new image with the same
+`docker run` line after setting `M5_IMAGE` from the signed manifest above. The chain stays in
+`ark0-data`.
+
+When a build with `patches-m5k/` first starts on a data directory that an earlier build used, it
+rebuilds the node's chain state from the blocks on disk, from the genesis block, whatever the node's
+height. `debug.log` then has this line
+
+```
+Signet block keys: this chain state was not built under the M5-K rules from the genesis block; rebuilding it from the blocks on disk, as -reindex-chainstate does
+```
+
+While it rebuilds, `getblockchaininfo` shows `blocks` counting up from 0 and `initialblockdownload`
+true. Let it finish. Once the node catches up, it records the completed rebuild and logs
+
+```
+Signet block keys: the chain state is now built under the M5-K rules from the genesis block
+```
+
+From then on `./build/bin/bitcoin-cli getblockkeyinfo` reports `migration` with `validated` true and
+`since` equal to the height at which that was recorded, and later starts are as quick as before. If the
+node is stopped before that line is logged, the next start rebuilds from the beginning again. The
+rebuild checks every block under all the rules of the build, so a separate `-reindex-chainstate` is not
+needed, whichever build the node ran before (unlike the earlier upgrades in section 5).
+
+A pruned node that has deleted block files cannot rebuild from its disk. At its first start it stops,
+with an error that asks for `-reindex`. Start it once with `-reindex`: it fetches the whole chain again
+from its peers and checks it as a new node does.
 
 ## 2. Configure it
 
@@ -218,15 +268,21 @@ The chain is small, so the first sync takes minutes rather than hours.
   ```
   Signet P2MR tripwire rules from height 30000 in leaf version 0xe0; tripwire outputs 4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1 (BIP-341 NUMS) and 8991bb83673474b7c324f303365479c093d0b34f5e7d7ddf0648bcfdb1d42495:0 (drill key SHA256 077556bdd8807450ae70c372505543fdce8f6e97b51cc827a576a17233839cc2)
   Signet P2MR lattice tripwire rules from height 55000 in leaf version 0xe2; tripwire outputs aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0 (NUMS ML-DSA-44, pk SHA256 591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805), aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:1 (destroyed key, pk SHA256 c7a02f1f92cb9b73dc324dab81e85737b43cbc06acf8c3d959e68153eaa1df44), aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:2 (drill key, pk SHA256 5237bdf62ebe594076000f2231b7fcf741e01a7482ffa64f50cc3ce14c28b495)
+  Signet P2MR standing tripwire rules from height 73000 in leaf version 0xe4...
   Signet difficulty retargets against 90 s per block from height 8064
   Signet blocks need an ML-DSA-44 block signature from height 20000, by the key whose SHA256 is eee8548f51f25492de3ae430b7ce7ec549edfaa663b8f577f026ce0498fdd6ad
   Signet SLH-DSA block signature required from height 55000, public key SHA256 a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569
+  Signet block keys follow a key anchor from height 73000...
   Signet derived magic (message start): 40e8e404
   P2MR consensus rules active from height 1
   P2MR ML-DSA-44 rules active from height 8600
-  P2MR SLH-DSA-SHA2-128s rules active from height 32000 (leaf versions 0xc0, 0xe0, 0xe2)
+  P2MR SLH-DSA-SHA2-128s rules active from height 32000 (leaf versions 0xc0, 0xe0, 0xe2, 0xe4)
   Signet P2MR rescue lane from height 51000 for elliptic curve checks disabled by the tripwire (VOLEitH v0.2, statement 0x01); network id afd1fcbb77d445f14e06eb1a7dff52807c71d7765c311e6181e698734337b38e
   ```
+
+  The leaf versions in the SLH-DSA line have their own activation heights. The block signature lines
+  show the initial keys. The two M5 lines above give prefixes. See the queries below for current
+  values.
 
 - `./build/bin/bitcoin-cli getblockhash 1264` returns
   `00000036e6e81d9884217ca9918e38b9683617b41195a6d4ccc4c4696b31e9d4`, the last block of the
@@ -234,9 +290,10 @@ The chain is small, so the first sync takes minutes rather than hours.
 - `./build/bin/bitcoin-cli getdeploymentinfo` lists `p2mr` as a buried deployment, active
   from height 1, `p2mr_mldsa44` as one active from height 8600, `p2mr_tripwire` as one with
   height 30000, `p2mr_slhdsa128s` as one with height 32000, `p2mr_rescue` as one with height
-  51000 and `p2mr_lattice_tripwire` as one with height 55000, and `P2MR` and `P2MR_MLDSA44` among
-  the script flags (`P2MR_TRIPWIRE` too, from height 30000, `P2MR_SLHDSA128S` from height 32000,
-  `P2MR_NO_RESCUE` below height 51000, and `P2MR_LATTICE_TRIPWIRE` from height 55000).
+  51000, `p2mr_lattice_tripwire` as one with height 55000 and `p2mr_standing` as one with height
+  73000. The script flags include `P2MR` and `P2MR_MLDSA44`, plus `P2MR_TRIPWIRE` from height
+  30000, `P2MR_SLHDSA128S` from height 32000, `P2MR_NO_RESCUE` below height 51000,
+  `P2MR_LATTICE_TRIPWIRE` from height 55000 and `P2MR_STANDING` from height 73000.
 - `./build/bin/bitcoin-cli gettripwireinfo` reports `height` 30000, `leaf_version` `e0`, the two tripwire
   outputs of "Rule change at height 30000 (M3)" in `NETWORK.md`, each `unspent`, and
   `ec_disabled_next_block` false. After the drill described there, the drill output is `missing` and
@@ -248,6 +305,17 @@ The chain is small, so the first sync takes minutes rather than hours.
   next block is at height 55000 or above. A node not yet synced past height 15748, where both tripwire
   outputs were created, reports both as `missing`, and one not yet past height 39971 reports the three
   lattice tripwire outputs as `missing` and logs that at startup; both are expected.
+  Its `standing` object reports `height` 73000, `leaf_version` `e4` and the state of each output
+  in `ec_tripwires` and `mldsa_tripwires`. The fields `ec_disabled_next_block` and
+  `mldsa_disabled_next_block` say which checks are disabled for the next block.
+- `./build/bin/bitcoin-cli getblockkeyinfo` reports `height` 73000, `initial_anchor`,
+  `cold_key_sha256` and `anchor_script`. The `anchor` object gives the current outpoint, creation
+  height and state. Before the initial anchor's creation block has synced, its state is `missing`
+  and `next_block` is null. Otherwise `next_block` gives the key fingerprints for the next block.
+  For a pending change, `pending.effective_height` gives its landing height. At the preceding
+  height, `pending.intent` tells whether the block announced the change. Once the landing height
+  is reached, `last_change` can report `landed` or `lapsed` for the current anchor's record.
+  Check `migration.validated` as in section 1. Use `getblockcount` for the node's current height.
 - `./build/bin/bitcoin-cli getpeerinfo` lists `node.ark0.si`, `node2.ark0.si` or both, and once `getblockchaininfo`
   shows `blocks` equal to `headers` and `initialblockdownload` false, your node has caught up.
 
@@ -265,10 +333,11 @@ include. A node built from `patches/` and `patches-spacing/` alone, as this guid
 lacks it. Rebuild such a node in the `bitcoin/` clone from section 1: update your clone of this
 repository with `git -C ../bitcoin-p2mr-patches pull`, run `git am --abort` if an earlier `git am`
 stopped halfway, then `git reset --hard v31.1` (it discards any change of your own in that clone),
-check all ten sets from there as section 1 does, with `../bitcoin-p2mr-patches/` in place of
+check all twelve sets from there as section 1 does, with `../bitcoin-p2mr-patches/` in place of
 `bitcoin-p2mr-patches/`, and run its `git am` line and `cmake --build build -j"$(nproc)"`. Then stop
 the node with `./build/bin/bitcoin-cli stop`, wait until it has exited, and start it again with
-`./build/bin/bitcoind -daemonwait` (both with your `-datadir`, if you use one); it keeps its chain.
+`./build/bin/bitcoind -daemonwait` (both with your `-datadir`, if you use one); it keeps its blocks,
+and rebuilds its chain state from them on this first start, as section 1 describes.
 
 BIP 360 defines no descriptor, so the wallet series adds a provisional one, `tmr()`: the tree
 syntax of `tr()` without an internal key (`doc/p2mr.md` in the patched tree has the details). The
@@ -336,10 +405,22 @@ not build them yet. Pay nothing to such leaves before height 32000: until then t
 `OP_SUCCESS241`, and anyone who knows the leaf and its path in the tree can spend the output
 through it.
 
-Nor does the node's wallet make or sign leaves of version `0xe2` (M4-T), and no wallet offers pq2 outputs
-yet (`NETWORK.md`, "Rule change at height 55000 (M4-T and M4-B)", says when one does). Do not pay to such
-leaves before height 55000: until then they are not executed, so anyone who knows a leaf and its path in
-the tree can spend the output through it.
+Bitcoin Core's wallet does not make or sign leaves of version `0xe2` or `0xe4`. For the M4-T
+drill and the older pq2 wallet description, see "Rule change at height 55000 (M4-T and M4-B)" in
+[`NETWORK.md`](NETWORK.md). Wait until height 55000 before using an `0xe2` leaf.
+
+Wait until height 73000 before paying to a standing `0xe4` leaf and use depth one or more.
+A spend through the leaf skips script execution below that height or at depth zero at any height.
+For standing outputs, look for `e4-hybrid3` support in the web wallet `<web wallet release>`
+or the desktop wallet `<desktop standing release>`. The planned default is `c0-pq2` until at
+least height 73006. The switch to `e4-hybrid3` also requires passing the wallet's chain tip and
+data source checks.
+<!-- M5K-TBD: Confirm <web wallet release date>, <desktop standing release date> and the default. -->
+
+Upgrade an older desktop wallet before the first planned key change at height 80000. Use
+`<desktop key change release>` or a later release that recognizes the new block signing key.
+An older version can leave an outgoing payment marked unsettled at five confirmations.
+<!-- M5K-TBD: Confirm <desktop key change release date> and support for the new block key. -->
 
 Nor does the node's wallet make rescue spends (M4-R). The proofs are made off the node, with the
 prover of [ark0-rescue](https://github.com/duncan0k/ark0-rescue), and a rescue gives away the key it
@@ -387,10 +468,25 @@ do first.
   required` line, `getdeploymentinfo` does not list `p2mr_lattice_tripwire`, or `gettripwireinfo` has no
   `lattice` object:** the node was built without `patches-m4t/` and `patches-m4b/`, or still runs the
   binary from before (the `ark0-node-m4r` release, say). It follows the chain but does not run leaves of
-  version `0xe2` or check the SLH-DSA block signature; rebuild it (section 1) and restart it. If it
-  accepted blocks at or above height 55000 before upgrading, start it once with `-reindex-chainstate`
-  (`-reindex` on a pruned node) so that it checks them.
+  version `0xe2` or check the SLH-DSA block signature. When upgrading to an M4-T and M4-B build
+  specifically, use one start with `-reindex-chainstate` (`-reindex` on a pruned node) if the
+  old build already accepted blocks at or above height 55000. For M5, follow section 1.
+- **The startup log lacks an M5 rule or an M5 RPC field is missing.** Check the two M5 log
+  lines and `p2mr_standing`, `standing` and `getblockkeyinfo` as in section 3. If the rules
+  are disabled on this network, check the signet challenge and the build. The release binaries
+  carry all twelve patch sets.
+- **An older node stops at the parent of the first block signed with new keys.** At the
+  planned landing this is height 79999. The log can show `bad-signet-pqblk` and the headers
+  can be ahead of the blocks. Upgrade as in section 1 and wait for the automatic rebuild.
+- **The upgraded node asks for `-reindex`.** A pruned data directory may lack blocks needed
+  for the automatic rebuild. Follow the pruned-node instructions in section 1.
+- **`getblockkeyinfo` reports a block in `blocked_on_intent`.** A block that announced new
+  keys is missing on the best header branch. The node asks for the later blocks only after
+  it has stored the announcing block. If the report persists, check the connections to
+  the public nodes with `getpeerinfo`.
 - **`git am` stops in `patches-m4b/`:** apply `patches-m4t/` right before it, as section 1 does.
+- **`git am` stops in an M5 patch set.** Apply `patches-m5w/` after `patches-m4b/` and
+  `patches-m5k/` immediately after `patches-m5w/`, as in section 1.
 - **A prebuilt binary does not start**, saying that `GLIBC_2.39` or `GLIBCXX_3.4.32` is not found or
   that `libevent_core-2.1.so.7` cannot be opened: the system is older than the binaries need, or the
   libraries are missing (section 1). Install them, or use the image or a build from source.

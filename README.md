@@ -16,9 +16,10 @@ Patch series implementing the BIP-360 Pay-to-Merkle-Root (P2MR) spending rules o
     height 8600 and on regtest by default, and never on the default signet, a testnet or mainnet.
     Another custom signet gets it only if it sets `-signetmldsa44`, an option `patches-m3/` adds.
     See "Experimental M1 series" below.
-  - The M2 series in `patches-m2/` requires an ML-DSA-44 signature by a fixed key on every block
-    from a height on, next to the signet solution: on Ark-0 from height 20000, and on another custom
-    signet only if it sets `-signetpqblock`. See "Experimental M2 series" below.
+  - The M2 series in `patches-m2/` requires an ML-DSA-44 signature on every block
+    from a height on, next to the signet solution. On Ark-0 M2 sets the initial key from height 20000,
+    and M5-K selects it from height 73000. Another custom signet gets M2 with `-signetpqblock`.
+    See "Experimental M2 series" below.
   - The M3 series in `patches-m3/` adds a P2MR leaf version, `0xe0`, whose elliptic curve signature
     checks stop working once one of a few designated outputs is spent. On Ark-0 this applies from
     height 30000, and the operator holds the key of one of its two such outputs and spent it in a
@@ -37,10 +38,13 @@ Patch series implementing the BIP-360 Pay-to-Merkle-Root (P2MR) spending rules o
   - The M4-T series in `patches-m4t/` adds a P2MR leaf version, `0xe2`, whose ML-DSA-44 signature checks
     stop working once one of three designated outputs is spent; its elliptic curve checks follow the
     tripwire of `0xe0`, and its SLH-DSA checks always work. The M4-B series in `patches-m4b/` requires an
-    SLH-DSA-SHA2-128s signature by a fixed key on every block from a height on, next to M2's. On Ark-0 both
-    apply from height 55000; patch 113 sets that height, the three outputs and the key. Another custom
-    signet gets them only if it sets `-signetlatticetripwire` and `-signetslhblock`. See "Experimental M4-T
-    series" and "Experimental M4-B series" below.
+    SLH-DSA-SHA2-128s signature on every block, next to M2's. Both apply on Ark-0 from height 55000.
+    Patch 113 sets that height, the three outputs and the initial SLH-DSA key. Another custom signet gets
+    them with `-signetlatticetripwire` and `-signetslhblock`. See "Experimental M4-T series" and
+    "Experimental M4-B series" below.
+  - The M5-W series in `patches-m5w/` adds standing P2MR leaves of version `0xe4`. The M5-K series in
+    `patches-m5k/` selects the two post-quantum block signing keys by following a key anchor. Both
+    rules apply in the Ark-0 M5 release build from height 73000. See the M5 sections below.
 
 ## Layout
 
@@ -59,6 +63,7 @@ patches-m4r-killswitch/ 1 patch on top of patches-m4r/: the rescue lane's kill s
 patches-m4t/        10 further patches on top of patches-m4r/, the experimental M4-T series (leaf version 0xe2), on Ark-0 from height 55000 (see below)
 patches-m4b/        8 further patches on top of patches-m4t/, the experimental M4-B series (an SLH-DSA block signature) and the Ark-0 values of both, on Ark-0 from height 55000 (see below)
 patches-m5w/        12 further patches on top of patches-m4b/, the experimental standing leaf version 0xe4 (see below)
+patches-m5k/        44 further patches on top of patches-m5w/, the experimental M5-K series, block keys that follow a key anchor (see below)
 SHA256SUMS          checksums of the patches
 SHA256SUMS-m05      checksums of the M0.5 patches
 SHA256SUMS-spacing  checksum of the retarget spacing patch
@@ -70,11 +75,12 @@ SHA256SUMS-m4r      checksums of the M4-R patches; SHA256SUMS-m4r-killswitch for
 SHA256SUMS-m4t      checksums of the M4-T patches
 SHA256SUMS-m4b      checksums of the M4-B patches
 SHA256SUMS-m5w      checksums of the patches of leaf version 0xe4
+SHA256SUMS-m5k      checksums of the M5-K patches
 apply.sh            clone v31.1, verify, apply the consensus series (or the sets SERIES names, in order), build, run the core tests
 ark0/               evidence pack and joining guide for the experimental custom signet (see below)
 contrib/k3s/        build, test and run the series inside a k3s cluster
-contrib/cross/      cross-compile the node with all ten patch sets for macOS and Linux, as the witness program ships it
-contrib/windows/    cross-compile the node with all ten patch sets for 64-bit Windows, as the witness program ships it
+contrib/cross/      cross-compile the M4-T and M4-B node for macOS and Linux, as shipped in witness 0.4.0
+contrib/windows/    cross-compile the M4-T and M4-B node for 64-bit Windows, as shipped in witness 0.4.0
 contrib/m4-measure/ the measurement-only builds and scripts of the M4-S validation weight; never part of a node (see below)
 contrib/m4-crosscheck/ a known-answer check of the vendored SLH-DSA verifier across architectures and against BoringSSL (see below)
 contrib/m4r-measure/ the measurement-only kit of the M4-R validation weight; never part of a node
@@ -86,8 +92,9 @@ witness/            Ark0Witness, a small program for watching Ark-0 and its M3 a
 
 ```bash
 bash apply.sh            # clone, patch, build and test in ./bitcoin
-# every set up to M4-T and M4-B, in this order (M4-B only right after M4-T):
-SERIES="patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 patches-m4r patches-m4t patches-m4b" bash apply.sh
+# all twelve patch sets in release order:
+SERIES="patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 \
+patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k" bash apply.sh
 # or by hand:
 git clone --branch v31.1 --depth 1 https://github.com/bitcoin/bitcoin.git && cd bitcoin
 git am ../bitcoin-p2mr-patches/patches/*.patch
@@ -192,6 +199,8 @@ validation only after activation.
   signet from height 55000, next to M2's ML-DSA-44 one". It is not part of BIP 325, it is not a
   proposal for Bitcoin, and it does not make Ark-0 a quantum-resistant network: blocks still need the
   classical signet solution and proof of work, and one party holds all three block keys.
+- Describe M5-K as "block keys that follow a key anchor on the Ark-0 test signet." The M5-K
+  section below gives the activation and compatibility rules.
 - Show only `tb1z` (signet) / `bcrt1z` (regtest) addresses. Do not generate single-leaf (m = 0) outputs
   from tooling: consensus accepts them per the BIP, and they are anyone-can-spend.
 
@@ -669,9 +678,10 @@ Regtest has the lane from the final tripwire height, and another custom signet f
 (patch 90).
 
 The proof system is that of [ark0-rescue](https://github.com/duncan0k/ark0-rescue) `SPEC.md` v0.2 (version
-byte `0x02`, statement `0x01`; revision 3 changes only the wording of revision 2), whose Rust crate the
-series vendors, unmodified, from commit `3c90cd4` (the reviewed crate, republished from `f5a2bc0` with
-the same tree) with its dependencies in `src/rescue/`, and builds into a static library with Rust 1.97.0:
+byte `0x02`, statement `0x01`; revisions 3 and 4 change only the wording of revision 2), whose Rust
+crate the series vendors, unmodified, from commit `3c90cd4` (the reviewed crate, republished from
+`f5a2bc0` with the same tree) with its dependencies in `src/rescue/`, and builds into a static library
+with Rust 1.97.0:
 building the node now needs `cargo` and `rustc` 1.97.0. Its security rests on an argument in the classical
 random oracle model; it has had no external review. It is an experiment of the Ark-0 test signet; it is not
 part of BIP-360 or BIP-361, and it is not proposed for Bitcoin. `doc/p2mr-rescue.md`, added by the series,
@@ -1001,25 +1011,25 @@ Their SHA-256:
 
 ## Prebuilt node
 
-The release `ark0-node-m4tb` of this repository carries the build with all ten patch sets, to which the
-Ark-0 nodes move after height 51000: the five binaries for x86_64 Linux in an archive,
-`ark0-node-m4tb-x86_64-linux-gnu.tar.gz`, and the same build as a container image,
-`ghcr.io/duncan0k/ark0-node:m4tb`. Its `SHA256SUMS` lists the archive, the binaries in it and the image
-manifest, whose SHA-256 is the image digest, and `SHA256SUMS.asc` signs that file with the release key in
-`ark0/release-signing-key.asc`. `ark0/JOIN.md`, section 1, says how to check both and what the binaries need
-from the system.
+The release `ark0-node-m5` carries the build with all twelve patch sets. The archive
+`ark0-node-m5-x86_64-linux-gnu.tar.gz` contains five binaries for x86_64 Linux. The same build is
+available as the image `ghcr.io/duncan0k/ark0-node` at the digest in `SHA256SUMS` for
+`ark0-node-m5-image-manifest.json`. The signed `SHA256SUMS` also lists the archive and binary hashes.
+The archive's `PROVENANCE.txt` describes the build and tests. See section 1 of [`ark0/JOIN.md`](ark0/JOIN.md)
+for verification, system requirements and upgrade instructions.
 
-The release before, `ark0-node-m4r`, carries the build with the first eight patch sets, which the Ark-0
-nodes run until then. It keeps following Ark-0 past height 55000, but checks neither M4-T nor M4-B. It was
+The preceding release, `ark0-node-m4tb`, carries the first ten patch sets. It follows Ark-0 past
+height 73000 until the first block signed with new keys. The earlier release `ark0-node-m4r` carries
+the first eight and skips the M4-T and M4-B rules from height 55000. It was
 first published on 2026-10-30 with a build that set the lane's height at 63000, and replaced the same day,
 under the same tag, with a build that sets it at 51000; a node that runs the first build has to be replaced
 as well (`ark0/NETWORK.md`, "Rule change at height 51000 (M4-R)").
 
-The binaries are reproducible, on two conditions. In the build image that `contrib/k3s` uses, the
-release build and a second build from a fresh clone, with an empty compiler cache and the files in
-`patches-m4r/` as published, produced the same five binaries byte for byte; for `ark0-node-m4tb`, with
-the ten sets as published, the same five binaries and the same `signet-slh-sign`, which is not in the
-release (see the verification record at the end of "Experimental M4-B series"). That image comes from
+The M4-R and M4-T/M4-B release builds have the following reproducibility records. In the build
+image that `contrib/k3s` uses, a second build from a fresh clone with an empty compiler cache and
+the published `patches-m4r/` files matched the release's five binaries byte for byte. For `ark0-node-m4tb`, with
+the ten sets as published, the rebuild matched the five binaries and `signet-slh-sign` (see the
+verification record at the end of "Experimental M4-B series"). That builder image comes from
 `contrib/k3s/Dockerfile.builder`, which pins its Ubuntu 24.04 base by digest but not its package
 versions: the archive's `BUILDER-PACKAGES.txt` lists the version of every package it had, and
 `PROVENANCE.txt` the toolchain, so an image built later matches only if it installs those versions
@@ -1033,9 +1043,10 @@ archives and without the wallet, GUI, ZMQ, IPC and USDT: `bitcoind.exe` for 64-b
 Intel, and `bitcoind` for 64-bit Linux with glibc 2.35 or later, on x86_64 and on aarch64. Up to
 `ark0-witness-0.2.0` each build is the M3 node, Bitcoin Core v31.1 with the six patch sets at the tag
 `ark0-node-m3`; in `ark0-witness-0.3.0`, the M4-R node, with the eight patch sets at the tag
-`ark0-node-m4r`; from `ark0-witness-0.4.0` on, the node with all ten patch sets at the tag
-`ark0-node-m4tb`, for now. Each is cross-compiled with Core's own depends system by a script that stops unless Core
-and this repository are at the commits it names. For the rescue verifier of `patches-m4r/`,
+`ark0-node-m4r`; in `ark0-witness-0.4.0`, the node with all ten patch sets at the tag
+`ark0-node-m4tb`. For the witness release with all twelve patch sets, see section 1 of
+[`ark0/JOIN.md`](ark0/JOIN.md). Each of these earlier builds is cross-compiled with Core's own depends
+system by a script that checks the Core and patch repository commits. For the rescue verifier of `patches-m4r/`,
 `contrib/windows/build.sh` and `contrib/cross/build.sh` install Rust 1.97.0 from static.rust-lang.org,
 each component checked against its hash in the channel manifest that the Rust release key signs.
 
@@ -1065,14 +1076,28 @@ list the packages of the published builds.
 
 ## Experimental leaf version 0xe4 (`patches-m5w/`)
 
-Twelve patches, 0114 to 0125, applied right after `patches-m4b/` (`apply.sh` refuses any other order). They
-add P2MR leaf version `0xe4` (`p2mr_standing`, a soft fork): from a height `H5` its leaves at depth one or
-more execute as `0xc0` does, and their elliptic curve checks, and separately their `OP_CHECKMLDSA44` checks,
-fail in every block whose parent leaves its own tripwire output missing. On Ark-0 these are the BIP-341 NUMS
-output of M3 and the NUMS output of M4-T, already on the chain, one in each group; the drill outputs are in
-neither. `H5` is 73000 in these patches and not final: the release fixes it. `doc/p2mr-standing.md` in the
-patched tree describes the rules; another custom signet gets them with `-signetstanding`. Exported with
-`git format-patch --start-number 114` and checked with `(cd patches-m5w && sha256sum -b *.patch) > SHA256SUMS-m5w`.
+Twelve patches, 0114 to 0125, applied right after `patches-m4b/`. They add P2MR leaf version
+`0xe4` (`p2mr_standing`, a soft fork). On Ark-0 the rule applies from height 73000. See
+"Rule change at height 73000 (M5-W and M5-K)" in [`ark0/NETWORK.md`](ark0/NETWORK.md). Another
+custom signet gets the rule with `-signetstanding`. See `doc/p2mr-standing.md` in the patched tree.
+The export starts at 0114 and its checksums are in `SHA256SUMS-m5w`.
+
+## Experimental M5-K series (`patches-m5k/`)
+
+The current series has 44 patches, 0126 to 0169. Apply it right after `patches-m5w/`.
+The rules apply on Ark-0 from height 73000 when the build pins the initial anchor and cold key.
+The M5 release build includes those values. Builds without them skip M5-K on Ark-0.
+Another custom signet gets the rule with `-signetblockkeys`, alongside M2 and M4-B.
+
+The node checks its two post-quantum block signatures against the keys in force under the anchor.
+A cold-key spend proposes a delayed change, which lands through two consecutive blocks. The first
+block signed with new keys is a hard fork for the M4-T and M4-B build. The series also limits
+repeated requests for whole blocks per peer from the M5-K height, or from the M5-W height on a
+chain where only M5-W is configured. See `doc/signet-blockkeys.md` in the patched tree for the rule and
+[`ark0/JOIN.md`](ark0/JOIN.md) for the first-start chain state rebuild and verification.
+
+The export starts at 0126 and its checksums are in `SHA256SUMS-m5k`. Patches exported separately,
+such as 0169, show the size of their own export in the subject's `[PATCH n/m]`.
 
 ## Witness program (`witness/`)
 
@@ -1082,8 +1107,10 @@ reports: how far it has synced, whether it is on Ark-0, block 30000 and the two 
 elliptic curve signatures in leaves of version `0xe0` are still accepted; from release 0.4.0 on also block
 55000 and the three lattice tripwires of M4-T, and, once the next block is under M4-T, whether ML-DSA-44
 signatures in leaves of version `0xe2` are still accepted. It can also have the node judge a raw
-transaction with `testmempoolaccept`; the transaction is never broadcast. The release
-`ark0-witness-0.4.0` runs the build with all ten patch sets, which checks M4-T and M4-B from height 55000.
+transaction with `testmempoolaccept`; the transaction is never broadcast. For the witness build that
+checks both M5 rules from height 73000, see section 1 of [`ark0/JOIN.md`](ark0/JOIN.md).
+`ark0-witness-0.4.0` checks M4-T and M4-B. It stops at the parent of the first block signed with
+new keys.
 The M4-R build of `ark0-witness-0.3.0` follows Ark-0 past heights 51000 and 55000 but checks neither M4-T
 nor M4-B from 55000; the M3 build of `ark0-witness-0.2.0` and earlier stops at the first block with a
 rescue spend. Releases 0.2.0, 0.3.0 and 0.4.0 each have a zip for Windows, a zip for macOS and a tarball
