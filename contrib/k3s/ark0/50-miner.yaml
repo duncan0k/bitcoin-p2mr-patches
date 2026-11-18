@@ -42,11 +42,15 @@ spec:
       # socket restriction that forces this cluster on to the
       # ../overlays/root-sockets/ variant is written out in full. fsGroup is what
       # lets uid 10000 read the credentials Secret, which is mounted 0440.
+      # OnRootMismatch stops the kubelet adding group permissions to the files
+      # of the producer state volume each time the Pod is recreated: that state
+      # is meant to stay private to uid 10000.
       securityContext:
         runAsNonRoot: true
         runAsUser: 10000
         runAsGroup: 10000
         fsGroup: 10000
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       initContainers:
