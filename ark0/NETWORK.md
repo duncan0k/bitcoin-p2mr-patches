@@ -18,11 +18,18 @@ the M4-S series in `patches-m4/`, which from height 32000 adds an SLH-DSA
 signature check to P2MR leaves; see "Rule change at height 32000 (M4-S)". Since
 2026-10-30 they also carry the M4-R series in `patches-m4r/`, which from height
 51000 opens a rescue lane in P2MR leaves of version `0xe0`, a hard fork; see
-"Rule change at height 51000 (M4-R)". The next build carried the M4-T series
-in `patches-m4t/` and the M4-B series in `patches-m4b/`, whose rules apply
-from height 55000. See "Rule change at height 55000 (M4-T and M4-B)".
-The M5 build adds `patches-m5w/` and `patches-m5k/` for the standing leaves
-and replaceable block keys. See "Rule change at height 73000 (M5-W and M5-K)".
+"Rule change at height 51000 (M4-R)". After height 51000, and before height
+55000, they move to a build that also carries the M4-T series in `patches-m4t/`
+and the M4-B series in `patches-m4b/`, which from height 55000 run P2MR leaves
+of version `0xe2`, whose ML-DSA-44 signature checks stop working once one of
+three designated outputs is spent, and require an SLH-DSA signature on every
+block; see "Rule change at height 55000 (M4-T and M4-B)". Before height 73000
+they move to a build that also carries the M5-W series in `patches-m5w/` and
+the M5-K series in `patches-m5k/`, which from height 73000 run P2MR leaves of
+version `0xe4`, whose elliptic curve and ML-DSA-44 signature checks each stop
+working once a designated output is spent, and take the two post-quantum block
+keys from the chain, where the operator can replace them; see "Rule change at
+height 73000 (M5-W and M5-K)".
 
 It exists to answer one question with evidence rather than assertion: *do these
 rules actually hold on a running chain?* The material in this directory lets
@@ -50,12 +57,13 @@ describes how to follow the live chain with a node of your own.
   deployment never activates there and `getdeploymentinfo` does not list it.
 - **Not an open network in the usual sense.** Anyone can run a node and follow
   it (`JOIN.md`), but every block is produced by one party, the operator, who
-  holds the key of the 1-of-1 challenge and the block signing keys. The
-  initial ML-DSA-44 and SLH-DSA block keys come from M2 and M4-B. From height
-  73000 the operator can replace them through a transaction signed by a
-  separate cold key, which it also holds. There are two public nodes, and a
-  block explorer, a faucet and a web wallet, all run by the operator. It is
-  a test network for trying things out, and it may be reset at any time.
+  holds the key of the 1-of-1 challenge, the ML-DSA-44 block key that M2
+  requires from height 20000 and the SLH-DSA block key that M4-B requires
+  from height 55000, and also the cold key that, from height 73000, signs the
+  transactions by which M5-K replaces those two block keys. There are two
+  public nodes, and a block explorer, a faucet and a web wallet, all run by
+  the operator. It is a test network for trying things out, and it may be
+  reset at any time.
 - **Not post-quantum.** Milestone M0 implements the P2MR *spending rules* only.
   The leaves in the demo tree are ordinary `OP_CHECKSIG` tapscript leaves
   signed with Schnorr over secp256k1. No post-quantum signature scheme is
@@ -66,12 +74,13 @@ describes how to follow the live chain with a node of your own.
   Outputs that do not opt in are unchanged. See "Rule change at height 8600
   (M1)" below.
 - **A second one from height 20000 (M2).** From that height the nodes built
-  with `patches-m2/` also require an ML-DSA-44 signature by the initial key
-  on every block, next to the solution of the classical signet challenge. The
-  proof-of-work rules and the rules for spending outputs are unchanged. See
-  "Rule change at height 20000 (M2)" below. From height 73000 the operator
-  can replace the ML-DSA-44 and SLH-DSA block keys (M5-K); the elliptic
-  curve key of the classical challenge cannot be replaced.
+  with `patches-m2/` also require an ML-DSA-44 signature by one fixed key on
+  every block, next to the solution of the classical signet challenge. The
+  proof-of-work rules and the rules for spending outputs are unchanged. From
+  height 73000 the key is no longer fixed: the operator can replace the
+  ML-DSA-44 and SLH-DSA block keys (M5-K); the elliptic curve key of the
+  classical challenge cannot be replaced. See "Rule change at height 20000
+  (M2)" below.
 - **Not evidence that any elliptic curve key is broken (M3).** From height
   30000 the nodes built with `patches-m3/` also run P2MR leaves of an
   experimental leaf version, `0xe0`, and refuse elliptic curve signatures in
@@ -99,15 +108,19 @@ describes how to follow the live chain with a node of your own.
   run P2MR leaves of an experimental version, `0xe2`, and refuse ML-DSA-44
   signatures in them from the block after any of three designated outputs is
   missing; the operator holds the key of one of them, for a drill. From the
-  same height they also require an SLH-DSA-SHA2-128s signature on every
-  block, next to M2's. M4-B fixes the key through height 72999. M5-K selects
-  it from height 73000. Outputs without leaves of version `0xe2` are
-  unchanged. See "Rule change at height 55000 (M4-T and M4-B)" below.
-- **Standing tripwires and replaceable block keys (M5-W and M5-K).** From
-  height 73000 the M5 build runs standing leaves of version `0xe4` and
-  follows a key anchor for the two post-quantum block keys. Outputs without
-  leaves of version `0xe4` are unchanged by M5-W. The same operator produces
-  every block. See "Rule change at height 73000 (M5-W and M5-K)" below.
+  same height they also require an SLH-DSA-SHA2-128s signature by one fixed key
+  on every block, next to M2's; from height 73000 that key can be replaced
+  under M5-K. Outputs without leaves of version `0xe2` are unchanged. See
+  "Rule change at height 55000 (M4-T and M4-B)" below.
+- **Not a change in who produces blocks (M5-W and M5-K).** From height 73000
+  the nodes built with `patches-m5w/` and `patches-m5k/` also run P2MR leaves
+  of an experimental version, `0xe4`, whose elliptic curve and ML-DSA-44
+  signature checks each stop working once a designated output is spent, and
+  they take the two post-quantum block keys from the chain, where a
+  transaction signed with a separate cold key, the operator's too, can replace
+  them. The operator still produces every block and holds every key. Outputs
+  without leaves of version `0xe4` are unchanged. See "Rule change at height
+  73000 (M5-W and M5-K)" below.
 
 ### What the evidence does not prove
 
@@ -214,7 +227,10 @@ the node to the chain it followed.
 ## Rule change at height 20000 (M2)
 
 From height 20000 every block on Ark-0 also needs an ML-DSA-44 (FIPS 204)
-signature next to the solution that the classical signet challenge requires. This experimental rule is called milestone M2 here.
+signature, next to the solution that the classical signet challenge requires:
+by one fixed public key up to height 72999, and from height 73000 by the key
+that M5-K reads from the chain. This experimental rule is called milestone M2
+here.
 The nodes built with `patches-m2/` enforce it, the operator's among them, and
 `doc/signet-pqblock.md` in the patched tree specifies it.
 
@@ -241,10 +257,11 @@ The nodes built with `patches-m2/` enforce it, the operator's among them, and
   Signet blocks need an ML-DSA-44 block signature from height 20000, by the key whose SHA256 is eee8548f51f25492de3ae430b7ce7ec549edfaa663b8f577f026ce0498fdd6ad
   ```
 
-  Before the M5 release, this item said that the key and the height were
-  fixed in the code. From height 73000, M5-K reads the signing key from the
-  chain instead. The key above is the initial key and the height 20000 still
-  applies. See "Rule change at height 73000 (M5-W and M5-K)".
+  Until the M5 release this item said that the key and the height are fixed
+  in the code. The height still is. The key above is now the first key in
+  force: from height 73000 a node reads the key from the chain, where the
+  operator can replace it (see "Rule change at height 73000 (M5-W and
+  M5-K)").
 
 - **Below height 20000, M2 rejects no block.** The operator's block producer
   signs every block from height 18000 on, and a node started with
@@ -914,8 +931,9 @@ byte `01` and the 7,856-byte signature. A block without it, or with a wrong one,
 - **Three signatures, one party.** From height 55000 a node with the rule
   accepts a block only if the signet solution under the challenge's elliptic
   curve key, the ML-DSA-44 block signature and the SLH-DSA block signature
-  all hold. The operator holds all three keys. From height 73000 M5-K selects
-  the two post-quantum keys under the chain's key anchor.
+  all hold. The operator holds all three keys. From height 73000 the two
+  post-quantum keys are the ones that M5-K reads from the chain; the operator
+  holds those too.
 - **Below height 55000, M4-B rejects no block.** The operator announced that
   its block producer would put the SLH output in every block from a height of
   at most 53080 on, at least 1,920 blocks before height 55000 (48 hours at its
@@ -939,9 +957,11 @@ byte `01` and the 7,856-byte signature. A block without it, or with a wrong one,
   Signet SLH-DSA block signature required from height 55000, public key SHA256 a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569
   ```
 
-  In the M5 build the M4-S line reads `P2MR SLH-DSA-SHA2-128s rules active
-  from height 32000 (leaf versions 0xc0, 0xe0, 0xe2, 0xe4)`. Each leaf
-  version has its own activation height. The node also
+  The M4-S line names the new leaf version too: `P2MR SLH-DSA-SHA2-128s rules
+  active from height 32000 (leaf versions 0xc0, 0xe0, 0xe2)`. It lists the
+  leaf versions that have the check, not when each starts: leaves of version
+  `0xe2` run only from height 55000. The M5 build's line adds `0xe4`, which
+  runs only from height 73000. The node also
   logs the state of the three outputs at startup and when the chain reaches
   height 55000, and each spend of one of them once the block that spends it
   is in its active chain:
@@ -970,17 +990,18 @@ byte `01` and the 7,856-byte signature. A block without it, or with a wrong one,
   and does not relay spends of `0xe2` leaves at depth one or more. A node that
   accepted blocks at or above height 55000 before upgrading has not checked
   them; one start with `-reindex-chainstate` (`-reindex` on a pruned node),
-  after removing any `-assumevalid` setting, checks them. An M4-R build follows
-  the chain only until the first M5-K key change lands. See "M5-K: block keys
-  follow a key anchor" below. For an upgrade to M5, see "Upgrading a node that
-  already follows Ark-0" in `JOIN.md`.
+  after removing any `-assumevalid` setting, checks them. Under M5-K such a
+  node follows the chain only until the first key change lands ("M5-K: block
+  keys follow a key anchor" below), and the M5 build has an upgrade procedure
+  of its own (`JOIN.md`, "Upgrading a node that already follows Ark-0").
 - **They are not part of BIP-360 or BIP 325**, and they are not a proposal
   for Bitcoin.
 - **The height and the three outputs are rules of this network and will not
   change; from height 73000 the SLH-DSA key can be replaced under M5-K.**
-  Before the M5 release this item also said that the key would not change.
-  M5-K withdraws that promise for the key, taking the key above as its
-  initial SLH-DSA key. The series are in `patches-m4t/` and `patches-m4b/`
+  Until the M5 release this item said that the key, too, will not change.
+  M5-K withdraws that for the key: the key above is the first SLH-DSA key in
+  force, and a key change can replace it. The series are in `patches-m4t/` and
+  `patches-m4b/`
   (`README.md`, "Experimental M4-T series" and "Experimental M4-B series").
 
 ### What the chain shows
@@ -1011,73 +1032,81 @@ block below height 55000 that it validates.
 ## Rule change at height 73000 (M5-W and M5-K)
 
 From height 73000 Ark-0 has two more experimental rules, called milestones
-M5-W and M5-K here. The nodes built with `patches-m5w/` and `patches-m5k/`
-enforce them, the operator's among them, and `doc/p2mr-standing.md` and
-`doc/signet-blockkeys.md` in the patched tree specify them. The height was
-announced on `<release date>`, with the release of the build.
-<!-- M5K-TBD: Fill the announcement date from the public node release. -->
-From height `<R>` at `<HH:MM>` UTC that day, at the rate of the two weeks before,
-about `<N>` blocks a day, the chain reaches height 73000 around `<estimated date and time>` UTC.
-<!-- M5K-TBD: Fill <R> from the release-day tip. -->
-<!-- M5K-TBD: Fill <HH:MM> from the UTC time of the tip reading. -->
-<!-- M5K-TBD: Fill <N> from the average blocks per day over the prior two weeks. -->
-<!-- M5K-TBD: Estimate the activation time from the remaining blocks and that rate. -->
-It cannot do so before `<earliest date and time>` UTC, even if blocks came
-every 90 seconds, the producer's configured pause.
-<!-- M5K-TBD: Calculate the earliest activation time from the release-day reading. -->
-The operator's nodes and block producer move to the new build before height
-73000; this section will give the date. [`JOIN.md`](JOIN.md) shows how to get,
-verify and upgrade to the build and how to check your node's height.
+M5-W and M5-K here. They start at the same block. M5-W is a soft fork. M5-K is
+one too until its first key change lands, and that block, planned for height
+80000, is a hard fork: a node without the series stops at its parent. The
+nodes built with `patches-m5w/` and `patches-m5k/` enforce the rules, and
+`doc/p2mr-standing.md` and `doc/signet-blockkeys.md` in the patched tree
+specify them. The height was announced on `<release date>`, with the release
+of the build. From height `<R>` at `<HH:MM>` UTC that day, at the rate of the
+two weeks before, about `<N>` blocks a day, the chain reaches height 73000
+around `<estimated date and time>` UTC. It cannot do so before `<earliest date
+and time>` UTC, even if blocks came every 90 seconds, the producer's configured
+pause. The operator's nodes and block producer move to the new build before
+height 73000; this section will give the date. `JOIN.md`, section 1, says how
+to get the build, check it and move a node to it.
+<!-- M5K-TBD: on the release day fill in the date, the tip height and its time, the rate of the two weeks before, the estimate and the earliest time. -->
 
 ### M5-W: leaf version `0xe4` and the standing tripwires
 
-From height 73000 a P2MR leaf of version `0xe4` at depth one or more executes
-like a `0xc0` leaf, with two differences. Its elliptic curve and ML-DSA-44
-signature checks each depend on a designated output in the parent block's
-UTXO set. If that output is missing, the corresponding check is disabled.
+From height 73000 a P2MR leaf of version `0xe4` at depth one or more runs as
+a leaf of version `0xc0` does, with one difference: its elliptic curve
+signature checks, and separately its ML-DSA-44 signature checks, each depend
+on a designated output, and are disabled in every block whose parent leaves
+that output spent. These are called standing leaves here, because the two
+outputs are not there for a drill.
 
-- **The two outputs.** Ark-0 uses the BIP-341 NUMS output of M3,
-  `4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1`, for elliptic curve checks, and
-  the NUMS ML-DSA-44 output of M4-T,
-  `aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0`, for ML-DSA-44 checks.
-  Both are already on the chain. The standing rules have no drill.
-- **What a disabled check does.** A disabled check given a non-empty
-  signature fails the script. SLH-DSA signature checks stay available.
-  The M4-R rescue lane applies to `0xe0` only.
-- **When a spend takes effect.** A tripwire spend in block `N` disables its
-  check from block `N + 1` on that branch, or from height 73000 if later.
-- **Where the leaf executes.** Pay nothing to such leaves before height
-  73000, or to such a leaf at depth zero at any height: the leaf is not
-  executed, and anyone who knows a leaf and its path in the tree can spend
-  the output through it.
-- **What the node reports.** See section 3 of [`JOIN.md`](JOIN.md) for the
-  startup log, deployment and tripwire queries.
-- **It is a soft fork.** With respect to M5-W, a node without these rules
-  accepts every block a node with them accepts, but does not execute leaves
-  of version `0xe4` or relay spends through them at depth one or more. A node
-  that accepted blocks at or above height 73000 before upgrading has not
-  checked them under these rules. For an upgrade that adds M5-W alone, remove
-  any `-assumevalid` setting and start once with `-reindex-chainstate`
-  (`-reindex` on a pruned node). The Ark-0 M5 release rebuilds the chain
-  state automatically as described in `JOIN.md`.
+- **The two outputs.** For elliptic curve checks, the BIP-341 NUMS output of
+  M3, `4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1`;
+  for ML-DSA-44 checks, the NUMS ML-DSA-44 output of M4-T,
+  `aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0`. Both
+  are on the chain already, created at heights 15748 and 39971, and nobody
+  knows a private key of either; the sections above say what each is and what
+  a spend of it would and would not show. The drill outputs of M3 and M4-T are
+  in neither group, so the drills, the one that took place and the one that is
+  scheduled, do not touch leaves of version `0xe4`.
+- **What a spend does.** A spend of one of the two in block `N` disables the
+  checks of its kind from block `N + 1` on, on the branch that holds it, or
+  from height 73000 if that is later. A disabled check that is given a
+  non-empty signature fails the script. SLH-DSA checks are never disabled.
+  There is no rescue in these leaves: the lane of M4-R is for leaves of
+  version `0xe0` only.
+- **Below height 73000, and at depth zero, the leaf is not executed.** A spend
+  through it succeeds without running it, so anyone who knows a leaf and its
+  path in the tree can spend the output. Pay nothing to leaves of version
+  `0xe4` before the chain is past height 73000, and nothing at any height to
+  a single leaf, which sits at depth zero.
+- **M5-W is a soft fork.** A node without `patches-m5w/` accepts every block a
+  node with it accepts, but does not run leaves of version `0xe4` and does not
+  relay spends of them at depth one or more. Whether it keeps following the
+  chain is a matter of M5-K, below. A node that accepted blocks at or above
+  height 73000 before upgrading has not checked them; the M5 build checks its
+  whole chain again when it first starts (`JOIN.md`, "Upgrading a node that
+  already follows Ark-0").
+- **What a node logs and reports.** `JOIN.md`, section 3, has the line a node
+  logs when it starts and what `getdeploymentinfo` and `gettripwireinfo`
+  report.
 - **It is not part of BIP-360 or BIP 325**, and it is not a proposal for
   Bitcoin.
-- **The height and the two outputs are fixed in the code.** Changing any
-  of them takes a new release.
+- **The height and the two outputs are fixed in the code; changing either
+  takes a new release.** The series is in `patches-m5w/` (`README.md`,
+  "Experimental leaf version 0xe4").
 
 ### M5-K: block keys follow a key anchor
 
-Each block from height 73000 refers to the key anchor in its coinbase.
-The two post-quantum signatures keep their old format and cover the same
-fields. The node verifies them against the keys in force on that block's
-branch. A separate cold key controls the anchor. See
-`doc/signet-blockkeys.md` in the patched tree for the rule.
+From height 73000 the two post-quantum block keys are no longer fixed in the
+code. The chain names them: an output called the key anchor stands for the
+keys in force, and a transaction that spends it, signed by a separate cold
+key, replaces them after a delay. The two block signatures keep their format
+and cover the same fields as before; what changes is which keys a node checks
+them against. `doc/signet-blockkeys.md` in the patched tree specifies the
+rule.
 
 - **The anchor.** A P2MR output of two leaves of version `0xc0` at depth one:
   `<cold key> OP_CHECKSLHDSA128S` (SLH1), and `OP_RETURN` followed by a push
   of the 16 bytes `Ark-0 block keys`, which fails whenever it runs. Its
   scriptPubKey is `<anchor script>`. The initial anchor is `<txid:vout>`,
-  created at height <h0>, and stands for the two keys of M2 and M4-B. The cold
+  created at height `<h0>`, and stands for the two keys of M2 and M4-B. The cold
   key's SHA256 is `<hex>`. The operator keeps the cold key on a machine that
   stays off every network, with three copies encrypted under a passphrase kept
   on paper, at least two of them on offline media.
@@ -1088,9 +1117,12 @@ branch. A separate cold key controls the anchor. See
   the anchor the block is checked under, 52 bytes (208 weight units) in all.
   Both block signatures and the signet solution cover it. From height 73000 a
   block without it, or naming any other output, is invalid
-  (`bad-signet-keyref`). The block producer adds it from height 71080
-  on, and a node started with `-debug=validation` logs, for each block from
-  71080 to 72999, whether it names the anchor.
+  (`bad-signet-keyref`). The operator's block producer will add it from a
+  height of at most 71080 on, 1,920 blocks before height 73000, and a node
+  started with `-debug=validation` logs, for each block from 71080 to 72999
+  that joins its active chain, whether the reference is valid, invalid or
+  absent. So the references can be checked on the chain before they are
+  required.
 - **A key change.** A transaction that spends the anchor, as its one input,
   through the SLH1 leaf, with a signature that commits to all of the
   transaction (no explicit hash type). It has exactly two outputs: a new
@@ -1128,16 +1160,18 @@ branch. A separate cold key controls the anchor. See
 - **One key per scheme.** The record has room for several keys per signature
   scheme and a threshold for each, but the rule accepts exactly one ML-DSA-44
   key and one SLH-DSA key, each with a threshold of one.
-- **The first key change to land is a hard fork.** A build with
-  `patches-m2/` and without `patches-m5k/` keeps following the chain up to
-  the first block signed with a new key, without checking M5-K. It rejects
-  that block and stops at its parent. For the first planned ML-DSA-44
-  change the error is `bad-signet-pqblk`. The old node keeps asking the public
-  nodes for the same blocks. Upgrade it as described in `JOIN.md`, or stop
-  it. A change that lapses or keeps the same keys does not split the chain.
-  This revises what this document previously said: the block keys are no
-  longer fixed under M5-K, and the M4-R build no longer keeps following
-  the chain once the first key change lands.
+- **It is a soft fork until the first key change lands; that block is a hard
+  fork.** A node built with `patches-m2/` but without `patches-m5k/` (the
+  M4-T and M4-B build and the M4-R build, among others) accepts every block a
+  node with the series accepts for as long as blocks are signed by the keys of
+  M2 and M4-B, and checks nothing of this rule. It refuses the first block
+  signed by a new key (`bad-signet-pqblk` when the ML-DSA-44 key is the new
+  one) and stays at that block's parent, asking the public nodes for the same
+  blocks again and again: upgrade it (`JOIN.md`, section 1) or stop it. A
+  change that lapses, or that names the keys in force again, splits nothing.
+  Until the M5 release this document said that the block keys are fixed and
+  that an M4-R build keeps following the chain. From the first key change
+  that lands, neither holds.
 - **Checks before storing.** A node with this rule checks both block
   signatures of every block from height 73000 before it stores or relays it,
   under the keys that the block's own ancestors name: the keys of M2 and M4-B,
@@ -1154,11 +1188,14 @@ branch. A separate cold key controls the anchor. See
   that pays to it or spends from it out of its mempool, and from height 73000 a
   block that pays to it outside a key change is invalid. Pay nothing to it.
 - **The first change.** The operator plans to replace the ML-DSA-44 block key
-  at height 80000, with the announcement at height 79999. The SLH-DSA key
-  stays in force. The first change can be postponed if the operator's nodes
-  or the witness program are still being upgraded. To check the actual
-  landing height and result, see `getblockkeyinfo` in section 3 of
-  [`JOIN.md`](JOIN.md). For desktop wallet upgrades, see section 4.
+  with a change that lands at height 80000, announced by block 79999; the
+  SLH-DSA key stays. It may postpone the change, for example while its own
+  nodes or the witness program are still being upgraded, and this section
+  will say when the change has landed. `getblockkeyinfo` shows a pending
+  change and how the last one ended (`JOIN.md`, section 3), and `JOIN.md`,
+  section 4, says which desktop wallet versions need an upgrade before the
+  first change.
+  <!-- M5K-TBD (owner): whether to announce here the change that names the keys in force again, planned to land at height 78000 before the first replacement. -->
 - **What it does not change.** Who produces blocks: the operator, who holds
   the cold key and every block key. The classical signet challenge and its
   elliptic curve key cannot be replaced, by this rule or any other: the
@@ -1222,8 +1259,9 @@ it for timeouts and estimates. The retarget target spacing is what the
 difficulty adjustment measures each period against: the same 600 s on every
 signet, and on this one 90 s from the retarget at 8064 on. That change, made
 by the patch in `patches-spacing/`, is one of ten consensus changes on this
-network besides P2MR. The others are M1, M2, M3, M4-S, M4-R, M4-T, M4-B,
-M5-W and M5-K. Producing blocks faster than ten minutes is
+network besides P2MR; the others are M1, M2, M3, M4-S, M4-R, M4-T, M4-B, M5-W
+and M5-K (the seven "Rule change" sections above). Producing blocks faster
+than ten minutes is
 what a signet is for: the signet solution decides who may produce a block,
 while proof of work still paces how fast, as the next paragraphs record.
 
