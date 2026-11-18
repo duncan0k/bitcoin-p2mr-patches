@@ -21,17 +21,19 @@ Before you start:
   `NETWORK.md`, which also says when the chain is expected there). From there nodes run P2MR leaves
   of version `0xe4`, whose elliptic curve and ML-DSA-44 signature checks each stop working once a
   designated output is spent, and take the two post-quantum block keys from the chain, where the
-  operator can replace them. M5-W is a soft fork, and so is M5-K until its first key change lands,
-  planned for height 80000. **That block is a hard fork:** a node built with `patches-m2/` but
-  without `patches-m5k/`, as this guide described until M5, stops following the chain at its
-  parent, so upgrade before then, and before height 73000 to check both rules from their first
-  block (section 1). The ones before, milestones M4-T and M4-B, apply from height 55000 ("Rule
-  change at height 55000 (M4-T and M4-B)" in `NETWORK.md`),
+  operator can replace them. M5-W is a soft fork, and so is M5-K until the first block signed by a
+  new key, planned for height 80000, where a new ML-DSA-44 key comes into force. **That block is a
+  hard fork:** a node built with `patches-m2/` but without `patches-m5k/`, such as the M4-R build
+  and the M4-T and M4-B build that this guide described before M5, stops following the chain at
+  that block's parent, so upgrade before then, and before height 73000 to check both rules from
+  their first block (section 1). The ones before, milestones M4-T and M4-B, apply from height 55000
+  ("Rule change at height 55000 (M4-T and M4-B)" in `NETWORK.md`),
   expected around 2026-11-19 12:00 UTC and not before 2026-11-18 09:00 UTC. From there nodes run P2MR
   leaves of version `0xe2`, whose ML-DSA-44 signature checks stop working once one of three designated
   outputs is spent, and require an SLH-DSA signature on every block. Both are soft forks: a node built
-  with `patches-m4r/` but without `patches-m4t/` and `patches-m4b/` keeps following the chain but checks
-  neither rule. The one before, M4-R, applies from height 51000 ("Rule change at height 51000 (M4-R)"),
+  with `patches-m4r/` but without `patches-m4t/` and `patches-m4b/` keeps following the chain, up to the
+  first block signed by a new key, but checks neither rule. The one before, M4-R, applies from height
+  51000 ("Rule change at height 51000 (M4-R)"),
   expected around 2026-11-15 05:00 UTC and not before 2026-11-14 00:00 UTC. From there, in P2MR leaves of
   version `0xe0`, nodes accept a zero-knowledge proof that the spender knows the seed behind a key in
   place of an elliptic curve signature. **It is a hard fork:** a node built with `patches-m3/` but
@@ -65,8 +67,9 @@ On Windows, macOS and Linux there is a way without commands: the witness program
 `<witness release>` (released `<witness release date>`) runs a build of the node with all twelve
 patch sets and shows what that node reports (`witness/README.md`). Release 0.4.0 runs a build with
 the ten patch sets up to `patches-m4b/`. Release 0.3.0 runs a build with the eight patch sets up to
-`patches-m4r/`, which checks neither M4-T nor M4-B. Both follow Ark-0 only up to the first block
-signed by a new key. Earlier releases run a build with the six patch sets up to `patches-m3/`, which
+`patches-m4r/`, which checks neither M4-T nor M4-B. Neither release checks M5-W or M5-K, and both
+follow Ark-0 only up to the first block signed by a new key. Earlier releases run a build with the
+six patch sets up to `patches-m3/`, which
 stops following Ark-0 at the first block with a rescue spend, from height 51000 on. This guide does
 not cover the witness program.
 <!-- M5K-TBD: Confirm the witness release, date and download link after publication. -->
@@ -198,7 +201,8 @@ can come from height 51000 on (section 5). One built without `patches-m4t/` and 
 guide described before M4-T and M4-B, follows it too, but from height 55000 on it does not run leaves of
 version `0xe2` or check the SLH-DSA block signature. `patches-m4b/` applies only right after
 `patches-m4t/`. One built without `patches-m5w/` and `patches-m5k/`, as this guide described until
-M5, follows it too, up to the first block signed by a new key, and checks neither rule.
+M5, follows it too and checks neither rule, but if it has `patches-m2/` only up to the first block
+signed by a new key: there every such build stops, whatever else this paragraph says of it.
 `patches-m5w/` applies only right after `patches-m4b/`, and `patches-m5k/` only right after
 `patches-m5w/`.
 
@@ -207,7 +211,7 @@ M5, follows it too, up to the first block signed by a new key, and checks neithe
 Stop the node with `./build/bin/bitcoin-cli stop` and wait until it has exited. Put the new build in
 place, prebuilt or built as above, and start it again with the same data directory and `bitcoin.conf`.
 With the image, remove the stopped container with `docker rm ark0` and start the new image with the same
-`docker run` line after setting `M5_IMAGE` from the signed manifest above. The chain stays in
+`docker run` line after setting `M5_IMAGE` from the signed `SHA256SUMS` as above. The chain stays in
 `ark0-data`.
 
 When a build with `patches-m5k/` first starts on a data directory that an earlier build used, it
@@ -219,7 +223,8 @@ Signet block keys: this chain state was not built under the M5-K rules from the 
 ```
 
 While it rebuilds, `getblockchaininfo` shows `blocks` counting up from 0 and `initialblockdownload`
-true. Let it finish. Once the node catches up, it records the completed rebuild and logs
+true. Let it finish. Once the node is out of initial block download again and has written its chain
+state to disk, it records that the rebuild is complete and logs
 
 ```
 Signet block keys: the chain state is now built under the M5-K rules from the genesis block
@@ -228,8 +233,11 @@ Signet block keys: the chain state is now built under the M5-K rules from the ge
 From then on `./build/bin/bitcoin-cli getblockkeyinfo` reports `migration` with `validated` true and
 `since` equal to the height at which that was recorded, and later starts are as quick as before. If the
 node is stopped before that line is logged, the next start rebuilds from the beginning again. The
-rebuild checks every block under all the rules of the build, so a separate `-reindex-chainstate` is not
-needed, whichever build the node ran before (unlike the earlier upgrades in section 5).
+rebuild checks every block again under the rules of the new build, as `-reindex-chainstate` would, so
+none of the single starts with `-reindex-chainstate` that section 5 names is needed on the way to this
+build, whichever build the node ran before: those are for upgrades to the earlier builds. If you have
+set `-assumevalid`, remove it first, or the script checks below that block are skipped, as at any
+start.
 
 A pruned node that has deleted block files cannot rebuild from its disk. At its first start it stops,
 with an error that asks for `-reindex`. Start it once with `-reindex`: it fetches the whole chain again
@@ -321,13 +329,15 @@ The chain is small, so the first sync takes minutes rather than hours.
   in `ec_tripwires` and `mldsa_tripwires`. The fields `ec_disabled_next_block` and
   `mldsa_disabled_next_block` say which checks are disabled for the next block.
 - `./build/bin/bitcoin-cli getblockkeyinfo` reports `height` 73000, `initial_anchor`,
-  `cold_key_sha256` and `anchor_script`. The `anchor` object gives the current outpoint, creation
-  height and state. Before the initial anchor's creation block has synced, its state is `missing`
-  and `next_block` is null. Otherwise `next_block` gives the key fingerprints for the next block.
-  For a pending change, `pending.effective_height` gives its landing height. At the preceding
-  height, `pending.intent` tells whether the block announced the change. Once the landing height
-  is reached, `last_change` can report `landed` or `lapsed` for the current anchor's record.
-  Check `migration.validated` as in section 1. Use `getblockcount` for the node's current height.
+  `cold_key_sha256` and `anchor_script`. Its `anchor` object gives the current anchor's outpoint, the
+  height it was created at and its `state`. A node not yet synced past the block that created the
+  initial anchor reports that state as `missing` and `next_block` as null. Otherwise `next_block`
+  gives the SHA256 of each key for a next block that does not set the landing bit; when the next
+  block can land a change, `next_block.step` is `land` and `next_block.landing` gives the keys for a
+  block that sets it. While a change is pending, `pending.effective_height` is its landing height,
+  and once the block right below that height is in the chain, `pending.intent` says whether it
+  announced the change. After a landing height has passed, `last_change.result` is `landed` or
+  `lapsed`. `migration.validated` is the check of section 1.
 - `./build/bin/bitcoin-cli getpeerinfo` lists `node.ark0.si`, `node2.ark0.si` or both, and once `getblockchaininfo`
   shows `blocks` equal to `headers` and `initialblockdownload` false, your node has caught up.
 
@@ -429,10 +439,11 @@ The Ark-0 wallets that offer such outputs (`<web wallet release>`, `<desktop sta
 say so in their release notes.
 <!-- M5K-TBD: name the wallet releases that offer leaves of version 0xe4 once they are published; drop the sentence for one that is not. -->
 
-Ark-0 Wallet for the desktop, up to version 0.2.0, settles a payment by checking blocks against the
-ML-DSA-44 block key of M2. Once another key is in force it can go on showing a payment as unsettled
-at five confirmations. Version `<desktop key change release>` knows the new key: upgrade to it
-before the first key change, planned for height 80000.
+Ark-0 Wallet for the desktop, up to version 0.2.0, counts a payment as settled only when the blocks
+that confirm it pass its check against the ML-DSA-44 block key of M2, which is fixed in the wallet.
+Once another key is in force, it goes on showing payments confirmed under that key as unsettled,
+even after five confirmations. Version `<desktop key change release>` knows the new key: upgrade to
+it before the first block signed by a new key, planned for height 80000.
 <!-- M5K-TBD: name the desktop release that knows the new block key once it is published. -->
 
 Nor does the node's wallet make rescue spends (M4-R). The proofs are made off the node, with the
@@ -484,29 +495,33 @@ do first.
   version `0xe2` or check the SLH-DSA block signature; rebuild it (section 1) and restart it. If it
   accepted blocks at or above height 55000 before upgrading, start it once with `-reindex-chainstate`
   (`-reindex` on a pruned node) so that it checks them.
-- **`debug.log` has no `Signet P2MR standing tripwire rules` or no `Signet block keys follow a key
-  anchor` line, `getdeploymentinfo` does not list `p2mr_standing`, or `getblockkeyinfo` answers
-  `Method not found`:** the node was built without `patches-m5w/` and `patches-m5k/`, or still runs the
-  binary from before (the `ark0-node-m4tb` release, say). It follows the chain up to the first block
-  signed by a new key, but does not run leaves of version `0xe4` or take the block keys from the chain;
-  rebuild it, or take the release, and restart it (section 1). On its first start the new build checks
-  the whole chain again by itself.
-- **The node stays at the block before the first key change (height 79999, if the change lands as
-  planned), with `AcceptBlock FAILED (bad-signet-pqblk` in `debug.log`:** it lacks `patches-m5k/`,
-  whatever else its build has. Until it is upgraded it keeps asking the public nodes for the same
-  blocks, so upgrade it (section 1) or stop it. After the upgrade, once its chain state is rebuilt, it
-  continues by itself.
-- **After the upgrade, `getchaintips` lists the block of the first key change as `invalid`:** the old
-  build marked it so, which it does when it reads the block from a file (`-loadblock` or `-reindex`)
-  rather than from a peer. Run `./build/bin/bitcoin-cli reconsiderblock <hash of that block>`, then let
-  the node download the block again, or import it again.
+- **`debug.log` has no `Signet P2MR standing tripwire rules` line, or `getdeploymentinfo` does not list
+  `p2mr_standing`:** the node was built without `patches-m5w/`, or still runs the binary from before
+  (the `ark0-node-m4tb` release, say). It does not run leaves of version `0xe4`; rebuild it, or take
+  the release, and restart it (section 1).
+- **`debug.log` has no `Signet block keys follow a key anchor` line:** if `getblockkeyinfo` answers
+  `Method not found`, the node was built without `patches-m5k/`, or still runs the binary from before;
+  if it answers that the signet block key rules are not enabled on this network, the build has the
+  series but not the patch that sets Ark-0's initial anchor and cold key. Either way it checks blocks
+  against the fixed keys of M2 and M4-B, and follows the chain only up to the first block signed by a
+  new key. Rebuild it, or take the release, and restart it (section 1); on its first start the new
+  build checks the whole chain again by itself.
+- **The node stays at the block before the first one signed by a new key (height 79999, if the change
+  lands as planned), with `AcceptBlock FAILED (bad-signet-pqblk` in `debug.log`:** it lacks
+  `patches-m5k/` and still checks blocks against the ML-DSA-44 key of M2. Until it is upgraded it can
+  go on asking its peers for the block it refused, so upgrade it (section 1) or stop it. After the
+  upgrade, once its chain state is rebuilt, it continues by itself.
+- **After the upgrade, `getchaintips` lists that block as `invalid`:** the old build marked it so, which
+  it does when it reads the block from a file (`-loadblock` or `-reindex`) rather than from a peer, and
+  the rebuild does not clear the mark. Run `./build/bin/bitcoin-cli reconsiderblock <hash of that
+  block>`, then let the node download the block again, or import it again.
 - **Starting the upgraded node takes longer than usual:** it is rebuilding its chain state from the
   blocks on disk; let it finish, and check `migration.validated` as in section 1. A pruned node that no
   longer has the blocks stops and logs `restart with -reindex`; do that, and it fetches the blocks
   again.
 - **`getblockkeyinfo` reports a block in `blocked_on_intent`:** on the best header branch, the node
-  lacks a block that announced new keys, and it asks for the blocks after it only once it has stored
-  that one. If this lasts, check the connections to the public nodes with `getpeerinfo`.
+  lacks a block that announced new keys, and it asks for the blocks after that block only once it has
+  stored it. If this lasts, check the connections to the public nodes with `getpeerinfo`.
 - **`git am` stops in `patches-m4b/`:** apply `patches-m4t/` right before it, as section 1 does.
 - **`git am` stops in `patches-m5w/` or `patches-m5k/`:** apply `patches-m5w/` right after
   `patches-m4b/`, and `patches-m5k/` right after it, as section 1 does.

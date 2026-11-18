@@ -41,13 +41,14 @@ Patch series implementing the BIP-360 Pay-to-Merkle-Root (P2MR) spending rules o
     apply from height 55000; patch 113 sets that height, the three outputs and the key. Another custom
     signet gets them only if it sets `-signetlatticetripwire` and `-signetslhblock`. See "Experimental M4-T
     series" and "Experimental M4-B series" below.
-  - The M5-W series in `patches-m5w/` adds a P2MR leaf version, `0xe4`, whose elliptic curve signature
-    checks, and separately its ML-DSA-44 signature checks, stop working once a designated output is
-    spent; neither output is there for a drill. The M5-K series in `patches-m5k/` takes the block keys of
-    M2 and M4-B from the chain instead of the code, where a transaction signed with a cold key can
-    replace them after a delay. On Ark-0 both apply from height 73000, and the first block signed by a
-    new key is a hard fork. Another custom signet gets them only if it sets `-signetstanding` and
-    `-signetblockkeys`. See "Experimental leaf version 0xe4" and "Experimental M5-K series" below.
+  - The M5-W series in `patches-m5w/` adds a P2MR leaf version, `0xe4`, whose elliptic curve and
+    ML-DSA-44 signature checks each stop working once their own designated output is spent; on Ark-0
+    neither of the two outputs is there for a drill. The M5-K series in `patches-m5k/` takes the block
+    keys of M2 and M4-B from the chain, where a transaction signed with a cold key can replace them
+    after a delay, instead of from the code. On Ark-0 both apply from height 73000, and the first block
+    signed by a new key is a hard fork. Another custom signet gets them only if it sets
+    `-signetstanding` and `-signetblockkeys`, each with the options its document names. See
+    "Experimental leaf version 0xe4" and "Experimental M5-K series" below.
 
 ## Layout
 
@@ -386,7 +387,9 @@ Six patches, applied on top of `patches/`, `patches-m05/`, `patches-spacing/` an
 that order: five that make the rule, and a test added later. From a height on, they require every block of a signet to carry an ML-DSA-44 (FIPS 204)
 signature by a fixed public key, in the coinbase output that holds the witness commitment, next to the
 signet solution: on a custom signet as `-signetpqblock=<pubkey>@<height>` gives them, and on Ark-0
-from height 20000 by a key fixed in the code, where the option is refused. It is an experiment of the
+from height 20000 by a key fixed in the code, where the option is refused. With `patches-m5k/` that key
+is only the first one in force, from the height of that series ("Experimental M5-K series" below). It is
+an experiment of the
 Ark-0 test signet, a test network for trying things out that may be reset at any time. It is not part
 of BIP 325, which defines the signet solution and no other
 signature, and it is not proposed for Bitcoin. `doc/signet-pqblock.md`, added by the series, is its
@@ -926,7 +929,8 @@ there too (one constant, `ARK0_H4T`, holds it for both), by the key
 `012b50fafe6e265ce48cb16b0c28cfe25957c6b9410e353bcb88733b9a841b5e` (`PK.seed || PK.root`), SHA256
 `a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569`, which an Ark-0 node logs at startup;
 0106 to 0112 leave `ARK0_SLH_BLOCK_HEIGHT` never and `ARK0_SLH_BLOCK_PUBKEY` unset, and 0113 sets
-them. The producer starts putting the SLH output in its blocks at 53080 at the latest. Another custom signet gets it
+them. With `patches-m5k/` that key is only the first one in force, from the height of that series. The
+producer starts putting the SLH output in its blocks at 53080 at the latest. Another custom signet gets it
 from `-signetslhblock=<pubkey>@<height>`, which needs `-signetpqblock` at or below its height. The series
 also builds `signet-slh-sign`, the producer's signer: a static, non-PIE C program over the vendored
 SLH-DSA library, which no node binary links.
@@ -1057,7 +1061,7 @@ archives and without the wallet, GUI, ZMQ, IPC and USDT: `bitcoind.exe` for 64-b
 Intel, and `bitcoind` for 64-bit Linux with glibc 2.35 or later, on x86_64 and on aarch64. Up to
 `ark0-witness-0.2.0` each build is the M3 node, Bitcoin Core v31.1 with the six patch sets at the tag
 `ark0-node-m3`; in `ark0-witness-0.3.0`, the M4-R node, with the eight patch sets at the tag
-`ark0-node-m4r`; in `ark0-witness-0.4.0`, the node with all ten patch sets at the tag
+`ark0-node-m4r`; in `ark0-witness-0.4.0`, the node with the first ten patch sets at the tag
 `ark0-node-m4tb`; `ark0/JOIN.md`, section 1, names the release with all twelve. Each is cross-compiled
 with Core's own depends system by a script that stops unless Core and this repository are at the commits
 it names. For the rescue verifier of `patches-m4r/`,
@@ -1102,28 +1106,32 @@ neither. On Ark-0 `H5` is 73000 (`ark0/NETWORK.md`, "Rule change at height 73000
 
 ## Experimental M5-K series (`patches-m5k/`)
 
-Forty-four patches, 0126 to 0169, applied right after `patches-m5w/` (`apply.sh` refuses any other order).
+Forty-four patches, 0126 to 0169, applied right after `patches-m5w/` (`apply.sh` refuses to apply them
+after any other set).
 <!-- M5K-TBD: the count, here and under "Layout", and the range change when the patch with Ark-0's initial anchor joins the series. -->
 From a height they take the two post-quantum block keys, those of M2 and M4-B, from the chain instead of
-the code: an output, the key anchor, stands for the keys in force, and a transaction
-that spends it through a leaf signed by a cold key names the keys that replace them, which land after a
-delay, through two blocks that announce and confirm the change. The rule is a soft fork until the first
-block signed by a new key, which is a hard fork: a node built with `patches-m2/` but without this series
-stops at that block's parent. On Ark-0 the height is 73000, and patch `<n>` sets it, the initial anchor
-and the cold key; without that patch the rule is off on Ark-0.
+from the code: an output, the key anchor, stands for the keys in force, and a transaction that spends it
+with a signature by a cold key names the keys that replace them; the new keys land after a delay, when
+two blocks announce and confirm the change. The rule is a soft fork until the first block signed by a
+new key, which is a hard fork: a node without this series that checks that signature (one built with
+`patches-m2/` for a new ML-DSA-44 key, or with `patches-m4b/` for a new SLH-DSA key) stops at that
+block's parent. On Ark-0 the height is 73000, and patch `<n>` sets the initial anchor and the cold key,
+which turns the rule on at that height; without that patch the rule is off on Ark-0.
 <!-- M5K-TBD: the number of that patch. -->
 `ark0/NETWORK.md`, "Rule change at height 73000 (M5-W and M5-K)", describes the rule on Ark-0, and
 `doc/signet-blockkeys.md` in the patched tree specifies it; another custom signet gets it with
-`-signetblockkeys`, next to `-signetpqblock` and `-signetslhblock`.
+`-signetblockkeys`, which needs `-signetpqblock`, `-signetslhblock` and `-signetslhdsa128s` as well.
 
-The series also limits how often one peer may ask a node again for whole blocks it has already sent,
-from the height of this rule, or from the height of `0xe4` on a chain that has only that one. And a node
-that first starts on a data directory from an earlier build rebuilds its chain state from the blocks on
-disk (`ark0/JOIN.md`, "Upgrading a node that already follows Ark-0").
+The series also limits how often a node answers repeated requests for a whole block that it has already
+sent on the same connection, for blocks at or above the height of this rule (or of M5-W, on a chain that
+has only M5-W); a connection with the `download` permission is exempt. And where the rule is on, a node
+that first starts on a chain state built by an earlier build rebuilds it from the blocks on disk
+(`ark0/JOIN.md`, "Upgrading a node that already follows Ark-0").
 
 Exported with `git format-patch --start-number 126` and checked with
-`(cd patches-m5k && sha256sum -b *.patch) > SHA256SUMS-m5k`. A patch exported on its own, as 0169 was,
-carries the count of its own export in its subject's `[PATCH n/m]`.
+`(cd patches-m5k && sha256sum -b *.patch) > SHA256SUMS-m5k`. In the subject of each patch, `[PATCH n/m]`
+ends at the last number of the export it came from: 168 for 0126 to 0168, and 169 for 0169, which was
+exported on its own.
 
 ## Witness program (`witness/`)
 
@@ -1136,7 +1144,8 @@ signatures in leaves of version `0xe2` are still accepted. It can also have the 
 transaction with `testmempoolaccept`; the transaction is never broadcast. `ark0/JOIN.md`, section 1,
 names the release that runs the build with all twelve patch sets, which checks M5-W and M5-K from height
 73000. The release
-`ark0-witness-0.4.0` runs the build with all ten patch sets, which checks M4-T and M4-B from height 55000.
+`ark0-witness-0.4.0` runs the build with the first ten patch sets, which checks M4-T and M4-B from height
+55000.
 The M4-R build of `ark0-witness-0.3.0` follows Ark-0 past heights 51000 and 55000 but checks neither M4-T
 nor M4-B from 55000. Both stop at the first block signed by a new key under M5-K. The M3 build of
 `ark0-witness-0.2.0` and earlier stops at the first block with a rescue spend.

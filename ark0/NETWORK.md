@@ -74,13 +74,13 @@ describes how to follow the live chain with a node of your own.
   Outputs that do not opt in are unchanged. See "Rule change at height 8600
   (M1)" below.
 - **A second one from height 20000 (M2).** From that height the nodes built
-  with `patches-m2/` also require an ML-DSA-44 signature by one fixed key on
-  every block, next to the solution of the classical signet challenge. The
-  proof-of-work rules and the rules for spending outputs are unchanged. From
-  height 73000 the key is no longer fixed: the operator can replace the
-  ML-DSA-44 and SLH-DSA block keys (M5-K); the elliptic curve key of the
-  classical challenge cannot be replaced. See "Rule change at height 20000
-  (M2)" below.
+  with `patches-m2/` also require an ML-DSA-44 signature on every block, next
+  to the solution of the classical signet challenge: by one key fixed in the
+  code up to height 72999, and from height 73000 by a key that the operator
+  can replace, as it can the SLH-DSA block key (M5-K). The elliptic curve key
+  of the classical challenge cannot be replaced. The proof-of-work rules and
+  the rules for spending outputs are unchanged. See "Rule change at height
+  20000 (M2)" below.
 - **Not evidence that any elliptic curve key is broken (M3).** From height
   30000 the nodes built with `patches-m3/` also run P2MR leaves of an
   experimental leaf version, `0xe0`, and refuse elliptic curve signatures in
@@ -88,8 +88,8 @@ describes how to follow the live chain with a node of your own.
   operator holds the key of one of these outputs and spent it on
   2026-10-30, at the announced time, as a drill. Leaves of version `0xc0`
   are unchanged, and so are outputs with no leaf of version `0xe0` or, from
-  height 55000, of version `0xe2` or, from height 73000, of version `0xe4`.
-  See "Rule change at height 30000 (M3)" below.
+  height 55000, of version `0xe2`. See "Rule change at height 30000 (M3)"
+  below.
 - **A third exception from height 32000 (M4-S).** From that height the nodes
   built with `patches-m4/` also check a second post-quantum signature scheme,
   SLH-DSA-SHA2-128s, in outputs that opt into it. Outputs that do not opt in
@@ -108,19 +108,21 @@ describes how to follow the live chain with a node of your own.
   run P2MR leaves of an experimental version, `0xe2`, and refuse ML-DSA-44
   signatures in them from the block after any of three designated outputs is
   missing; the operator holds the key of one of them, for a drill. From the
-  same height they also require an SLH-DSA-SHA2-128s signature by one fixed key
-  on every block, next to M2's; from height 73000 that key can be replaced
-  under M5-K. Outputs without leaves of version `0xe2` are unchanged. See
-  "Rule change at height 55000 (M4-T and M4-B)" below.
+  same height they also require an SLH-DSA-SHA2-128s signature on every block,
+  next to M2's, by one key fixed in the code up to height 72999 and by one that
+  the operator can replace from height 73000 (M5-K). Outputs without leaves of
+  version `0xe2` are unchanged. See "Rule change at height 55000 (M4-T and
+  M4-B)" below.
 - **Not a change in who produces blocks (M5-W and M5-K).** From height 73000
   the nodes built with `patches-m5w/` and `patches-m5k/` also run P2MR leaves
   of an experimental version, `0xe4`, whose elliptic curve and ML-DSA-44
-  signature checks each stop working once a designated output is spent, and
-  they take the two post-quantum block keys from the chain, where a
+  signature checks each stop working once their own designated output is
+  spent, and they take the two post-quantum block keys from the chain, where a
   transaction signed with a separate cold key, the operator's too, can replace
-  them. The operator still produces every block and holds every key. Outputs
-  without leaves of version `0xe4` are unchanged. See "Rule change at height
-  73000 (M5-W and M5-K)" below.
+  them. The operator still produces every block, and holds every block key and
+  the cold key. M5-W changes nothing for outputs without leaves of version
+  `0xe4`, and M5-K nothing for outputs other than the key anchor. See "Rule
+  change at height 73000 (M5-W and M5-K)" below.
 
 ### What the evidence does not prove
 
@@ -257,11 +259,11 @@ The nodes built with `patches-m2/` enforce it, the operator's among them, and
   Signet blocks need an ML-DSA-44 block signature from height 20000, by the key whose SHA256 is eee8548f51f25492de3ae430b7ce7ec549edfaa663b8f577f026ce0498fdd6ad
   ```
 
-  Until the M5 release this item said that the key and the height are fixed
-  in the code. The height still is. The key above is now the first key in
-  force: from height 73000 a node reads the key from the chain, where the
-  operator can replace it (see "Rule change at height 73000 (M5-W and
-  M5-K)").
+  Until the M5 release this item said only that the key and the height are
+  fixed in the code. They still are, but the key above is now no more than
+  the first key in force: from height 73000 a node reads the key in force
+  from the chain, where the operator can replace it (see "Rule change at
+  height 73000 (M5-W and M5-K)").
 
 - **Below height 20000, M2 rejects no block.** The operator's block producer
   signs every block from height 18000 on, and a node started with
@@ -339,11 +341,12 @@ Each answer is `bad-signet-pqblk`. For each hash in the table,
 `bitcoin-cli getblockheader <hash>` then still answers `Block not found`, and
 `bitcoin-cli getchaintips` lists none of them. These blocks are below height
 73000, so a node built with `patches-m5k/` answers the same. From that height
-such a node still refuses a missing or malformed push before it keeps
-anything, but it verifies the signature only after it has accepted the
-block's header. A block whose signature fails there leaves that header
-behind: `getchaintips` lists it as `headers-only`, and the node does not mark
-the block invalid (see "Rule change at height 73000 (M5-W and M5-K)").
+such a node still refuses a block with a missing or malformed push before it
+stores the block, but it verifies the signature only after it has accepted
+the block's header. A new block whose signature fails there leaves at most
+that header behind, which `getchaintips` lists as `headers-only` if it is the
+tip of a branch, and the node does not mark the block invalid (see "Rule
+change at height 73000 (M5-W and M5-K)").
 
 ## Rule change at height 30000 (M3)
 
@@ -913,9 +916,12 @@ library alone.
 
 From height 55000 every block must carry, besides M2's ML-DSA-44 block
 signature, an SLH-DSA-SHA2-128s
-([FIPS 205](https://doi.org/10.6028/NIST.FIPS.205)) signature by the key
+([FIPS 205](https://doi.org/10.6028/NIST.FIPS.205)) signature: up to height
+72999 by the key
 `012b50fafe6e265ce48cb16b0c28cfe25957c6b9410e353bcb88733b9a841b5e`, whose
-SHA256 is `a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569`.
+SHA256 is `a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569`,
+and from height 73000 by the SLH-DSA key that M5-K reads from the chain, which
+is this one until a key change replaces it.
 It sits in a coinbase output right before the witness commitment output, with
 amount 0: `OP_RETURN` and one push of 7,861 bytes, the tag `PQH1`, a version
 byte `01` and the 7,856-byte signature. A block without it, or with a wrong one, is invalid
@@ -991,9 +997,10 @@ byte `01` and the 7,856-byte signature. A block without it, or with a wrong one,
   accepted blocks at or above height 55000 before upgrading has not checked
   them; one start with `-reindex-chainstate` (`-reindex` on a pruned node),
   after removing any `-assumevalid` setting, checks them. Under M5-K such a
-  node follows the chain only until the first key change lands ("M5-K: block
-  keys follow a key anchor" below), and the M5 build has an upgrade procedure
-  of its own (`JOIN.md`, "Upgrading a node that already follows Ark-0").
+  node follows the chain only up to the first block signed by a new key
+  ("M5-K: block keys follow a key anchor" below), and the M5 build has an
+  upgrade procedure of its own (`JOIN.md`, "Upgrading a node that already
+  follows Ark-0").
 - **They are not part of BIP-360 or BIP 325**, and they are not a proposal
   for Bitcoin.
 - **The height and the three outputs are rules of this network and will not
@@ -1033,16 +1040,18 @@ block below height 55000 that it validates.
 
 From height 73000 Ark-0 has two more experimental rules, called milestones
 M5-W and M5-K here. They start at the same block. M5-W is a soft fork. M5-K is
-one too until its first key change lands, and that block, planned for height
-80000, is a hard fork: a node without the series stops at its parent. The
-nodes built with `patches-m5w/` and `patches-m5k/` enforce the rules, and
+one too until the first block signed by a new key, planned for height 80000,
+which is a hard fork: a node that still checks blocks against the fixed keys,
+as the M4-T and M4-B build and the M4-R build do, stops at that block's
+parent. The nodes built with `patches-m5w/` and `patches-m5k/` enforce the
+rules, and
 `doc/p2mr-standing.md` and `doc/signet-blockkeys.md` in the patched tree
 specify them. The height was announced on `<release date>`, with the release
 of the build. From height `<R>` at `<HH:MM>` UTC that day, at the rate of the
 two weeks before, about `<N>` blocks a day, the chain reaches height 73000
-around `<estimated date and time>` UTC. It cannot do so before `<earliest date
-and time>` UTC, even if blocks came every 90 seconds, the producer's configured
-pause. The operator's nodes and block producer move to the new build before
+around `<estimated date and time>` UTC. At the producer's configured pause of
+90 seconds between blocks it does not get there before `<earliest date and
+time>` UTC. The operator's nodes and block producer move to the new build before
 height 73000; this section will give the date. `JOIN.md`, section 1, says how
 to get the build, check it and move a node to it.
 <!-- M5K-TBD: on the release day fill in the date, the tip height and its time, the rate of the two weeks before, the estimate and the earliest time. -->
@@ -1068,18 +1077,19 @@ outputs are not there for a drill.
 - **What a spend does.** A spend of one of the two in block `N` disables the
   checks of its kind from block `N + 1` on, on the branch that holds it, or
   from height 73000 if that is later. A disabled check that is given a
-  non-empty signature fails the script. SLH-DSA checks are never disabled.
-  There is no rescue in these leaves: the lane of M4-R is for leaves of
-  version `0xe0` only.
+  signature fails the script; `doc/p2mr-standing.md` has the exact conditions.
+  SLH-DSA checks are never disabled, and there is no rescue in leaves of
+  version `0xe4`.
 - **Below height 73000, and at depth zero, the leaf is not executed.** A spend
   through it succeeds without running it, so anyone who knows a leaf and its
   path in the tree can spend the output. Pay nothing to leaves of version
   `0xe4` before the chain is past height 73000, and nothing at any height to
   a single leaf, which sits at depth zero.
-- **M5-W is a soft fork.** A node without `patches-m5w/` accepts every block a
-  node with it accepts, but does not run leaves of version `0xe4` and does not
-  relay spends of them at depth one or more. Whether it keeps following the
-  chain is a matter of M5-K, below. A node that accepted blocks at or above
+- **M5-W is a soft fork.** Taken alone, with the other rules the same, a node
+  without `patches-m5w/` accepts every block a node with it accepts, but does
+  not run leaves of version `0xe4` and does not relay spends of them at depth
+  one or more. Whether it keeps following the chain is a matter of M5-K,
+  below. A node that accepted blocks at or above
   height 73000 before upgrading has not checked them; the M5 build checks its
   whole chain again when it first starts (`JOIN.md`, "Upgrading a node that
   already follows Ark-0").
@@ -1112,20 +1122,22 @@ rule.
   on paper, at least two of them on offline media.
   <!-- M5K-TBD: keep the last sentence only once the cold key ceremony and its three backups are done. -->
 - **Every block refers to the anchor from height 73000.** Its coinbase has one
-  more output, right before M4-B's SLH output, with amount 0: `OP_RETURN` and
-  one 41-byte push of the tag `PQA1`, a version byte `01` and the outpoint of
-  the anchor the block is checked under, 52 bytes (208 weight units) in all.
-  Both block signatures and the signet solution cover it. From height 73000 a
-  block without it, or naming any other output, is invalid
-  (`bad-signet-keyref`). The operator's block producer will add it from a
-  height of at most 71080 on, 1,920 blocks before height 73000, and a node
-  started with `-debug=validation` logs, for each block from 71080 to 72999
-  that joins its active chain, whether the reference is valid, invalid or
-  absent. So the references can be checked on the chain before they are
-  required.
+  more output, right before M4-B's SLH output, with amount 0 and 52 bytes (208
+  weight units) in all: `OP_RETURN` and one 41-byte push that holds the tag
+  `PQA1`, a version byte `01` and the outpoint of the anchor the block is
+  checked under. Both block signatures and the signet solution cover it. From
+  height 73000 a block without it, with it in another place or form, with more
+  than one, or naming any other output, is invalid (`bad-signet-keyref`). The
+  operator's block producer will add it from a height of at most 71080 on, at
+  least 1,920 blocks before height 73000, and a node started with
+  `-debug=validation` logs, for each block from 71080 to 72999 that joins its
+  active chain, whether the reference is valid, invalid, or absent or not in
+  the required form. So the references can be checked on the chain before
+  they are required.
 - **A key change.** A transaction that spends the anchor, as its one input,
-  through the SLH1 leaf, with a signature that commits to all of the
-  transaction (no explicit hash type). It has exactly two outputs: a new
+  through the SLH1 leaf, with a signature of the default hash type (no
+  explicit hash type byte), which covers both outputs. It has exactly two
+  outputs: a new
   anchor with the same script and the same amount, and a record with amount
   0, a script of 2,747 bytes that names this network (the SHA256 of its
   challenge), the keys in force, the keys that are to replace them and the
@@ -1135,58 +1147,68 @@ rule.
   A block holds at most one key change. From height 73000, a block that spends
   the anchor in any other way, or creates an output to the anchor's script in
   any other way, is invalid. Nodes with this build do not relay key changes,
-  so the block producer puts them into blocks itself. The operator signs each
-  key change with a lock time at or above 73000 and the height planned for it,
-  so that no node accepts it in an earlier block.
+  so the block producer puts them into blocks itself. The operator gives each
+  key change a height-based lock time, never below 73000, and a non-final
+  input sequence, so that no node accepts it in a block at or below that
+  height.
 - **Landing.** The landing height is at least 1,920 and at most 20,160 blocks
   above the block that holds the change. Below it, blocks are checked under the
   keys in force before. Two blocks decide. The block just below the landing
   height is signed by the keys in force; it may announce the change by setting
   bit 6 of its version (`0x00000040`) and adding to its coinbase, right before
-  the reference, one more output with amount 0: `OP_RETURN` and one push of
-  the tag `PQN1`, a version byte `01` and the new keys as the record has them,
-  1,371 bytes in all. A block that announces a change may not hold a key
-  change. The block at the landing height may set bit 5 of its version
+  the reference, one more output with amount 0 and 1,371 bytes in all:
+  `OP_RETURN` and one push that holds the tag `PQN1`, a version byte `01` and
+  the new keys as the record has them. A block that announces a change may not
+  hold a key change. The block at the landing height may set bit 5 of its
+  version
   (`0x00000020`) if its parent announced the change. If it sets the bit, the
   change lands: this block and every block after it are checked under the keys
   its parent announced, until a later change lands. Otherwise this block is
   checked under the keys in force before, and the change lapses. From height
-  73000, no other block may set either bit (`bad-signet-keyland`) or carry that
-  output (`bad-signet-keynext`), and the keys announced must be those of the
-  record. No version bits deployment on Ark-0 uses the two bits. At most one
-  change is pending at any time: a key change in a block below the landing
-  height replaces the pending change, and a key change that names the keys in
-  force as their own replacement cancels it, from the next block on.
+  73000, no other block may set either bit or carry that output, and the keys
+  announced must be those of the record (the reject reasons are
+  `bad-signet-keyland` and `bad-signet-keynext`; `doc/signet-blockkeys.md`
+  lists the cases). No version bits deployment on Ark-0 uses the two bits. At
+  most one change is pending at any time: a key change in a block below the
+  landing height replaces the pending change, and a key change that names the
+  keys in force as their own replacement cancels it and leaves none pending,
+  from the next block on.
 - **One key per scheme.** The record has room for several keys per signature
   scheme and a threshold for each, but the rule accepts exactly one ML-DSA-44
   key and one SLH-DSA key, each with a threshold of one.
-- **It is a soft fork until the first key change lands; that block is a hard
-  fork.** A node built with `patches-m2/` but without `patches-m5k/` (the
-  M4-T and M4-B build and the M4-R build, among others) accepts every block a
-  node with the series accepts for as long as blocks are signed by the keys of
-  M2 and M4-B, and checks nothing of this rule. It refuses the first block
-  signed by a new key (`bad-signet-pqblk` when the ML-DSA-44 key is the new
-  one) and stays at that block's parent, asking the public nodes for the same
-  blocks again and again: upgrade it (`JOIN.md`, section 1) or stop it. A
-  change that lapses, or that names the keys in force again, splits nothing.
-  Until the M5 release this document said that the block keys are fixed and
-  that an M4-R build keeps following the chain. From the first key change
-  that lands, neither holds.
+- **It is a soft fork until the first block signed by a new key; that block
+  is a hard fork.** A node whose build checks blocks against the fixed keys,
+  one built with `patches-m2/` but without `patches-m5k/` such as the M4-T and
+  M4-B build or the M4-R build, accepts every block a node with the series
+  accepts for as long as blocks are signed by the keys of M2 and M4-B, and
+  checks nothing of this rule. It refuses the first block signed by a key it
+  does not have, and stays at that block's parent: with `bad-signet-pqblk` for
+  a new ML-DSA-44 key, as in the first change planned; a new SLH-DSA key alone
+  would stop the M4-T and M4-B build, with `bad-signet-slhblk`, and not the
+  M4-R build, which does not check that signature. Such a node can go on
+  asking its peers for the block it refused: upgrade it (`JOIN.md`, section 1)
+  or stop it. A change that lapses puts no new key in force, and a key change
+  that names the keys in force again only cancels a pending one; an older node
+  follows the chain through both. Until the M5 release this document said that
+  the block keys are fixed and that an M4-R build keeps following the chain.
+  From the first block signed by a new key, neither holds.
 - **Checks before storing.** A node with this rule checks both block
   signatures of every block from height 73000 before it stores or relays it,
   under the keys that the block's own ancestors name: the keys of M2 and M4-B,
-  or the keys announced by the parent of the last landing block among them. It
-  needs neither its UTXO set nor any order of connecting blocks for this. A
-  block whose signatures fail, or that sets bit 5 under a parent that did not
-  announce a change, is not marked invalid: the node keeps at most its header,
-  which `getchaintips` lists as `headers-only`, and checks the block again if
-  it is given again. A block whose signatures verify and that then breaks
-  another rule is marked invalid. The node neither asks for nor stores a block
-  whose announcing ancestor it has not stored yet.
+  or the keys announced by the parent of the last ancestor in which a change
+  landed. It needs neither its UTXO set nor any order of connecting blocks for
+  this. A new block whose signatures fail, or that sets bit 5 under a parent
+  that did not announce a change, is not marked invalid: the node keeps at
+  most its header, which `getchaintips` lists as `headers-only` if it is the
+  tip of a branch, and checks the block again if it is given again. A block
+  whose signatures verify and that then breaks another rule is marked invalid.
+  The node does not store a block before it has the block that announced that
+  block's keys, and its block download waits for that one.
 - **The anchor's address.** The anchor's `tb1z` address is an ordinary P2MR
-  address, but at any height a node with this build keeps every transaction
-  that pays to it or spends from it out of its mempool, and from height 73000 a
-  block that pays to it outside a key change is invalid. Pay nothing to it.
+  address, but at any height a node with this build keeps out of its mempool
+  every transaction that pays to it and every spend of a key anchor, and from
+  height 73000 a block that pays to it outside a key change is invalid. Pay
+  nothing to it.
 - **The first change.** The operator plans to replace the ML-DSA-44 block key
   with a change that lands at height 80000, announced by block 79999; the
   SLH-DSA key stays. It may postpone the change, for example while its own
@@ -1195,7 +1217,7 @@ rule.
   change and how the last one ended (`JOIN.md`, section 3), and `JOIN.md`,
   section 4, says which desktop wallet versions need an upgrade before the
   first change.
-  <!-- M5K-TBD (owner): whether to announce here the change that names the keys in force again, planned to land at height 78000 before the first replacement. -->
+  <!-- M5K-TBD (owner): whether to announce here the key change that names the keys in force again, which replaces nothing and does not land, planned around height 78000 before the first replacement. -->
 - **What it does not change.** Who produces blocks: the operator, who holds
   the cold key and every block key. The classical signet challenge and its
   elliptic curve key cannot be replaced, by this rule or any other: the
@@ -1205,10 +1227,11 @@ rule.
 - **What it shows is narrow.** A node with the rule refuses a block whose
   signatures do not hold under the keys the chain names, and a key change
   without the cold key's signature or outside the bounds of its delay. It puts
-  no new keys in force that the keys in force did not announce or that have
-  not signed a block. Whoever holds both the challenge key and the block keys
-  in force can still outpace the operator's chain and override its
-  cancellations and lapses; recovering from that takes a new release. If the
+  new keys in force only when a block signed by the keys in force announces
+  them and the block at the landing height is signed by the new keys. Whoever
+  holds both the challenge key and the block keys in force can still outpace
+  the operator's chain, to keep a key change from landing or to undo a
+  cancellation or a lapse; recovering from that takes a new release. If the
   cold key is lost, the block keys cannot change again.
 - **What a node logs and reports.** The node logs key changes on the active
   chain, their announcements, and whether they land or lapse. Section 3 of
@@ -1248,7 +1271,7 @@ rule.
 | Leaf version `0xe2` (M4-T) | executed from height 55000, with the lattice tripwire outputs `aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0`, `:1` and `:2`, see "Rule change at height 55000 (M4-T and M4-B)" |
 | SLH-DSA block signature (M4-B) | from height 55000, by the key whose SHA256 is `a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569` until a key change under M5-K replaces it, see "Rule change at height 55000 (M4-T and M4-B)" |
 | Leaf version `0xe4` (M5-W) | executed at depth one or more from height 73000, with the standing tripwire outputs `4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1` and `aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0`, see "Rule change at height 73000 (M5-W and M5-K)" |
-| Block key anchor (M5-K) | from height 73000, anchor `<txid:vout>`, cold key SHA256 `<hex>`, changes land 1,920 to 20,160 blocks after the block that holds them, announced with bit 6 and a `PQN1` output by the block below the landing height, landing bit 5, see "Rule change at height 73000 (M5-W and M5-K)" |
+| Block key anchor (M5-K) | from height 73000, anchor `<txid:vout>`, cold key SHA256 `<hex>`, changes land 1,920 to 20,160 blocks after the block that holds them, announced with bit 6 and a `PQN1` output by the block below the landing height and confirmed with bit 5 by the block at it, see "Rule change at height 73000 (M5-W and M5-K)" |
 
 The cadence and the two target spacings are separate things, and it is worth
 not reading one for another. The cadence is an operational choice: the
