@@ -624,10 +624,8 @@ zero knowledge that they know the seed the key was derived from. The nodes
 built with `patches-m4r/` enforce it, the operator's among them, and
 `doc/p2mr-rescue.md` in the patched tree specifies it. The height was
 announced on 2026-10-30, with the release of the build, about two weeks
-ahead. Counted from height 37096, at 13:22 UTC that day, at about 890 blocks
-a day, the rate of the two weeks before, the chain reaches height 51000
-around 2026-11-15 05:00 UTC. It cannot do so before 2026-11-14 00:00 UTC,
-even if blocks came every 90 seconds, the producer's configured pause. A
+ahead. The chain reached height 51000 on 2026-11-14; block 51000 has the
+header time 19:21:48 UTC ("What the chain shows" below). A
 first build of the series, which set the lane's height at 63000, four weeks
 ahead, was published on 2026-10-30 and replaced the same day, before it was
 announced; a node that runs it stops at the first rescue spend from height
@@ -652,11 +650,12 @@ cannot be rescued.
   OP_CHECKSIG` has no valid witness under the earlier rules; the lane makes
   some valid. A node built with `patches-m3/` but without `patches-m4r/` (an
   M3 or M4-S build) refuses the first block that contains a rescue spend, marks
-  it invalid and stops following the chain there. Once upgraded, it continues
+  it invalid and stops following the chain there: block 52805 ("What the
+  chain shows" below). Once upgraded, it continues
   after `bitcoin-cli reconsiderblock <hash of that block>`. A build without
   `patches-m3/` does not run these leaves; it takes the block and keeps
   following, checking less. Every M3 or M4-S node that is to follow Ark-0 past
-  that block needs this build; upgrade before height 51000.
+  that block needs this build.
 - **Below height 51000, and outside such leaves, nothing changes.** Below the
   height a token is a signature like any other, which can never be valid, so
   a node with this build checks every block below it as an M4-S node does, and
@@ -713,19 +712,20 @@ cannot be rescued.
   one transaction; more than three need a transaction that the block
   producer includes directly. It never reuses the key, its secret key or the
   seed on another network or protocol. And it pays nothing more to the key.
-- **The rescue drill.** The operator holds two outputs of 100,000 sats, each
+- **The rescue drill.** The operator held two outputs of 100,000 sats, each
   with two leaves of version `0xe0`, `<R> OP_CHECKSIG` and `OP_RETURN`,
   created for it at height 30068
   (`12875980e1cd709e3bf930fce984089b580790683eed05d3d03112447f0f3753:0` and
   `:1`). The tripwire drill in block 36897 froze them. On 2026-10-30 the
   operator proved off the chain, for a public message, that it knows the
-  seed of `R`; `rescue-drill/README.md` has the proof, the operator's record
-  of it and how to check it. The proof's statement includes `y`, the secret
-  key of `R`, so `y` is now public: until the rescue, the two outputs are
-  safe only while the elliptic curve checks in their leaves stay disabled,
-  that is, while the block producer signs no branch that leaves out the
-  tripwire spend. After height 51000 the operator will rescue both in one
-  transaction, with a new proof.
+  seed of `R`. The proof's statement includes `y`, the secret key of `R`, so
+  `y` became public: until the rescue, the two outputs were safe only while
+  the elliptic curve checks in their leaves stayed disabled, that is, while
+  the block producer signed no branch that left out the tripwire spend. On
+  2026-11-16 the operator rescued both in one transaction, with a new proof
+  for each input, in block 52805 ("What the chain shows" below).
+  `rescue-drill/README.md` has the proofs, the operator's records of both
+  steps and how to check them.
 - **What a node logs and reports.** A node built with `patches-m4r/` logs
   this line when it starts:
 
@@ -750,6 +750,38 @@ cannot be rescued.
   for that case; rescues already in the chain stay valid. The series is in
   `patches-m4r/` (`README.md`, "Experimental M4-R series").
 
+### What the chain shows
+
+Block 51000,
+`000000c9abd1d74d745881b5af553e98d1aac563add104476f0c0e1367853fb2`, has the
+header time 2026-11-14 19:21:48 UTC. It holds no rescue spend, and nodes log
+nothing when the chain reaches the height. On each of the five nodes the
+operator runs, `bitcoin-cli getdeploymentinfo` at block 50999 reports
+`p2mr_rescue` as active, and at block 50998 it does not: `active` is for the
+next block.
+
+The rescue drill's last step took place on 2026-11-16. It had been announced
+for 2026-11-15 08:00 UTC and was moved to 2026-11-16 18:00 UTC; the operator
+sent the transaction at 18:40:43 UTC.
+
+| Height | Block | What happened |
+|---|---|---|
+| 52805 | `000000e57ab651bcf4d83328fbfa4011a4b37c7d57efc2cd5a21a885daff5eb0` | Transaction `b60bc54fe4a1e911bd1bef58c32e17d3f47de0e65674a497f6c320b45f2d46d4` spends both drill outputs through the lane, with a proof in each input's annex, and pays 193,468 sats to an SLH1 address of a new seed; header time 18:41:49 UTC. |
+
+Each of the five nodes logged both rescues at 18:41:51 or 18:41:53 UTC, when
+the block joined its active chain; for the first input:
+
+```
+P2MR rescue of 12875980e1cd709e3bf930fce984089b580790683eed05d3d03112447f0f3753:0 by b60bc54fe4a1e911bd1bef58c32e17d3f47de0e65674a497f6c320b45f2d46d4 in block 000000e57ab651bcf4d83328fbfa4011a4b37c7d57efc2cd5a21a885daff5eb0 (height 52805): statement 01, key 907f297a12351f4a15126bd44dfc810baae2d7485871415bf5066419de480dd0
+```
+
+A node of the M4-S release, which the operator ran for the drill, refused the
+block: it held 52805 as an `invalid` chain tip and stayed at 52804, with
+`block-script-verify-flag-failed (Elliptic curve signature checks are
+disabled in this leaf)` in its log. `rescue-drill/README.md` has the
+proofs, the messages they are bound to, the operator's record and how to
+check them.
+
 ## Rule change at height 55000 (M4-T and M4-B)
 
 From height 55000 Ark-0 has two more experimental rules, called milestones M4-T
@@ -761,9 +793,10 @@ build, at least seven days ahead. From height 40383 at 04:33 UTC that day, at
 the rate of the two weeks before, about 896 blocks a day, the chain reaches
 height 55000 around 2026-11-19 12:00 UTC. It cannot do so before 2026-11-18
 09:00 UTC, even if blocks came every 90 seconds, the producer's configured
-pause. The operator's nodes and block producer stay on the M4-R build until the
-chain is past height 51000, where M4-R's rescue lane opens, and move to the new
-build after that; this section will give the date.
+pause. The operator's nodes and block producer stayed on the M4-R build until
+the chain was past height 51000, where M4-R's rescue lane opens. They moved to
+the new build on 2026-11-16 (`contrib/k3s/ARK0-MIGRATION.md`, "Executed on
+2026-11-16 (M4-T and M4-B roll)").
 
 ### M4-T: leaf version `0xe2` and the lattice tripwires
 
@@ -864,13 +897,16 @@ byte `01` and the 7,856-byte signature. A block without it, or with a wrong one,
   accepts a block only if the signet solution under the challenge's elliptic
   curve key, the ML-DSA-44 block signature and the SLH-DSA block signature
   all hold. The operator holds all three keys.
-- **Below height 55000, M4-B rejects no block.** The operator's block producer
-  will put the SLH output in every block from a height of at most 53080 on, at
-  least 1,920 blocks before height 55000 (48 hours at its fastest rate of 960
-  blocks a day). With `-debug=validation`, a node logs for each block below
-  height 55000 that it validates, the genesis block aside, whether its SLH-DSA
-  signature is valid, invalid, or absent or not in the required form. So the
-  signatures can be checked on the chain before they are enforced.
+- **Below height 55000, M4-B rejects no block.** The operator announced that
+  its block producer would put the SLH output in every block from a height of
+  at most 53080 on, at least 1,920 blocks before height 55000 (48 hours at its
+  fastest rate of 960 blocks a day). At the roll on 2026-11-16 the operator set
+  the producer to put the SLH output in from height 52860 on, 220 blocks before
+  53080 and 2,140 blocks before 55000 ("What the chain shows" below). With
+  `-debug=validation`, a node logs for each block below height 55000 that it
+  validates, the genesis block aside, whether its SLH-DSA signature is valid,
+  invalid, or absent or not in the required form. So the signatures can be
+  checked on the chain before they are enforced.
 - **Cost:** 7,876 bytes more in every block (31,504 weight units), which a
   compact block carries too, as it carries the coinbase in full.
 
@@ -907,8 +943,9 @@ byte `01` and the 7,856-byte signature. A block without it, or with a wrong one,
   past height 39971 reports all three as `missing`; that is expected, and
   matters only from height 55000.
 - **Wallets.** Bitcoin Core's wallet does not make or sign leaves of version
-  `0xe2`, and no wallet offers pq2 outputs yet; this section will say when one
-  does.
+  `0xe2`. Ark-0 Wallet offers pq2 outputs from height 55006, in version 0.2.0
+  (released on 2026-11-17,
+  <https://github.com/duncan0k/ark0-wallet/releases/tag/v0.2.0>) and later.
 - **They are soft forks.** A node without these series (an M4-R build) accepts
   every block a node with them accepts and keeps following the chain, but does
   not run leaves of version `0xe2`, does not check the SLH-DSA block signature,
@@ -921,6 +958,31 @@ byte `01` and the 7,856-byte signature. A block without it, or with a wrong one,
 - **The height, the three outputs and the key are rules of this network and
   will not change.** The series are in `patches-m4t/` and `patches-m4b/`
   (`README.md`, "Experimental M4-T series" and "Experimental M4-B series").
+
+### What the chain shows
+
+The block producer is set to put the SLH output in every block from height
+52860 on. On 2026-11-16 the operator checked the first two, 52860 and 52861,
+on nodes A and B, the two it runs in its cluster. In each, the coinbase holds
+exactly one SLH output, with amount 0, right before the witness commitment
+output, and both nodes logged:
+
+```
+CheckSignetSLHBlock: block <hash> below height 55000, SLH-DSA block signature valid
+```
+
+| Height | Block |
+|---|---|
+| 52860 | `000002644ba9fc596ea41ea4a0eb07eb7b49e1c08ea3526071ec762a823b70cd` |
+| 52861 | `00000249c0569587e7d3730203d7d44657190cd62b4f66b97dc8353b1e07ae07` |
+
+To look at one of them, run `bitcoin-cli getblock <hash> 2`. Among the
+coinbase outputs, the witness commitment's script starts with `6a24aa21a9ed`.
+The output right before it is the SLH output, and its script starts with
+`6a4db51e5051483101`: `OP_RETURN`, a push of 7,861 bytes, the tag `PQH1` and
+the version byte `01`. A node with these series also checks the signature:
+started with `-debug=validation`, it logs a line like the one above for each
+block below height 55000 that it validates.
 
 ## Parameters
 
