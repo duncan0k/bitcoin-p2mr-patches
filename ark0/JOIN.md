@@ -7,23 +7,30 @@ node yourself, connect it, and check the P2MR rules against your own copy of the
 Before you start:
 
 - **One party produces every block.** The signet challenge is a 1-of-1 multisig and only the
-  operator holds that key and the ML-DSA-44 and SLH-DSA block keys. The initial block keys
-  come from M2 and M4-B. From height 73000 the operator can replace them with a separate cold
-  key under M5-K. Your node verifies the blocks.
+  operator holds the key, and it alone holds the ML-DSA-44 block key that M2 requires from height
+  20000 and the SLH-DSA block key that M4-B requires from height 55000. These are the initial block
+  keys. From height 73000 the operator can replace them through a transaction signed by a separate
+  cold key, which it also holds. Your node verifies every block but cannot produce one. Ark-0 is
+  not a decentralized network.
 - **It is a test network for trying things out.** It may be reset at any time.
 - **The explorer and the faucet are the operator's too.** A block explorer at
   <https://explorer.ark0.si> shows blocks and transactions, with P2MR spends taken
   apart, and a faucet at <https://faucet.ark0.si> gives out coins to try P2MR with
   (section 4). You need neither of them to follow the chain or to check its P2MR rules.
-- **Upgrade for the rules at height 73000.** Complete the upgrade and chain state rebuild in
-  section 1 before that height to check M5-W and M5-K from the start. The rules add standing P2MR
-  leaves of version `0xe4` and select the block keys from a key anchor. An M4-T and M4-B node
-  follows the chain past height 73000 without checking either rule. It stops at the parent of
-  the first block signed with new keys, planned for height 80000. See "Rule change at height
-  73000 (M5-W and M5-K)" in [`NETWORK.md`](NETWORK.md).
-- **Earlier rule changes.** M4-T and M4-B apply from height 55000. They add leaves of version
-  `0xe2` and require an SLH-DSA signature on every block. Both are soft forks relative to M4-R.
-  M4-R applies from height 51000 ("Rule change at height 51000 (M4-R)"). In P2MR leaves of
+- **Rule changes are announced in this repository before they apply.** The latest ones, milestones
+  M5-W and M5-K, apply from height 73000. They add standing P2MR leaves of version `0xe4` and select
+  the block keys from a key anchor. Complete the upgrade and chain state rebuild in section 1
+  before that height to check both rules from the start. The first key change is planned for
+  height 80000. See the [M5-K compatibility note](NETWORK.md#m5-k-block-keys-follow-a-key-anchor)
+  for which older builds stop there. The ones before M5, milestones M4-T and M4-B, apply from
+  height 55000 ("Rule change at height 55000 (M4-T and M4-B)" in `NETWORK.md`),
+  expected around 2026-11-19 12:00 UTC and not before 2026-11-18 09:00 UTC. From there nodes run P2MR
+  leaves of version `0xe2`, whose ML-DSA-44 signature checks stop working once one of three designated
+  outputs is spent, and require an SLH-DSA signature on every block. Both are soft forks: a node built
+  with `patches-m4r/` but without `patches-m4t/` and `patches-m4b/` keeps following the chain but checks
+  neither rule. The M5-K compatibility note also applies to that M4-R build. The one before,
+  M4-R, applies from height 51000 ("Rule change at height 51000 (M4-R)"),
+  expected around 2026-11-15 05:00 UTC and not before 2026-11-14 00:00 UTC. From there, in P2MR leaves of
   version `0xe0`, nodes accept a zero-knowledge proof that the spender knows the seed behind a key in
   place of an elliptic curve signature. **It is a hard fork:** a node built with `patches-m3/` but
   without `patches-m4r/` stops following the chain at the first block that uses it, so upgrade before
@@ -33,8 +40,9 @@ Before you start:
   whose elliptic curve signature checks stop working once one of two designated outputs is spent; the
   operator spent one of them in a drill on 2026-10-30. M2 and M1 have applied since heights 20000 and
   8600. Those four are soft forks: a node built without `patches-m4/` keeps following the chain (an M3
-  build only up to the first rescue spend of M4-R) but does not check the SLH-DSA signatures or relay the
-  spends that use them, a node without `patches-m3/` does not run those leaves or check their rule, a
+  build only up to the first rescue spend of M4-R; see also the M5-K compatibility note) but does not
+  check the SLH-DSA signatures or relay the spends that use them, a node without `patches-m3/` does not
+  run those leaves or check their rule, a
   node without `patches-m2/` does not check the block signatures, and a node without `patches-m1/` does
   not enforce M1 and does not relay the spends that use it. A new challenge would be a new network, and
   everyone would start again.
@@ -48,23 +56,26 @@ sets: the consensus series in `patches/`, the wallet series in `patches-m05/` (s
 retarget patch in `patches-spacing/`, the M1 series in `patches-m1/`, the M2 series in `patches-m2/`, the
 M3 series in `patches-m3/`, the M4-S series in `patches-m4/`, the M4-R series in `patches-m4r/`, the
 M4-T series in `patches-m4t/`, the M4-B series in `patches-m4b/`, the M5-W series in `patches-m5w/` and
-the M5-K series in `patches-m5k/`, applied in that order. You can take the build prebuilt, as binaries
-or as a container image, or build it yourself. The checks below work with either.
+the M5-K series in `patches-m5k/`, applied in that order. You can take the build with all twelve
+prebuilt, as binaries or as a container image, or build it yourself; the rest of this guide works
+the same with either.
 
-On Windows, macOS and Linux there is also the witness program (`witness/README.md`). For M5-W
-and M5-K, use the release with all twelve patch sets, `<witness release>` (released
-`<witness release date>`). Release 0.4.0 runs the M4-T and M4-B build, with the limits described
-above. Release 0.3.0 runs the first eight patch sets and checks neither M4-T nor M4-B. Earlier
-releases run the first six and stop at the first block with a rescue spend.
+On Windows, macOS and Linux there is a way without commands: the witness program of the release
+`<witness release>` (released `<witness release date>`) runs a build of the node with all twelve
+patch sets and shows what that node reports (`witness/README.md`). Release 0.4.0 runs a build with
+the ten patch sets up to `patches-m4b/`. Release 0.3.0 runs a build with the eight patch sets up to
+`patches-m4r/`, which checks neither M4-T nor M4-B. The M5-K compatibility note above applies to
+both releases. Earlier releases run a build with the six patch sets up to `patches-m3/`, which
+stops following Ark-0 at the first block with a rescue spend, from height 51000 on. This guide does
+not cover the witness program.
 <!-- M5K-TBD: Confirm the witness release, date and download link after publication. -->
 
 ### Prebuilt binaries or image
 
-The release [`ark0-node-m5`][m5-release] has the binaries for x86_64 Linux, built from all
-twelve patch sets, `SHA256SUMS` and its signature `SHA256SUMS.asc`. Download these files
-and the release key to an empty directory and check the signature.
-
-[m5-release]: https://github.com/duncan0k/bitcoin-p2mr-patches/releases/tag/ark0-node-m5
+The release [`ark0-node-m5`](https://github.com/duncan0k/bitcoin-p2mr-patches/releases/tag/ark0-node-m5)
+has the binaries for x86_64 Linux, built from all twelve patch sets, `SHA256SUMS` and its signature
+`SHA256SUMS.asc`. Download the three into an empty directory, with the release key from this
+repository, and check the signature:
 
 ```bash
 R=https://github.com/duncan0k/bitcoin-p2mr-patches
@@ -95,19 +106,17 @@ sha256sum --ignore-missing -c SHA256SUMS &&
   sha256sum --ignore-missing -c SHA256SUMS
 ```
 
-The binaries link dynamically against the system's C and C++ runtimes, libevent and SQLite.
-They need glibc 2.39 or later and the C++ runtime of GCC 13.2 or later. Ubuntu 24.04 and Debian 13
-have both. Ubuntu 22.04 and Debian 12 need the container image or a build from source. On
-Ubuntu 24.04 or Debian 13, install the libraries with
-
-```bash
-sudo apt-get install libevent-core-2.1-7t64 libevent-extra-2.1-7t64 libevent-pthreads-2.1-7t64 libsqlite3-0
-```
-
+The binaries are linked against the system's C and C++ runtimes, libevent and SQLite. They need
+glibc 2.39 or later (2.34 for `bitcoin-cli`) and the C++ runtime of GCC 13.2 or later: Ubuntu 24.04
+and Debian 13 have both, Ubuntu 22.04 and Debian 12 do not. On Ubuntu 24.04 or Debian 13, install the
+libraries with
+`sudo apt-get install libevent-core-2.1-7t64 libevent-extra-2.1-7t64 libevent-pthreads-2.1-7t64 libsqlite3-0`.
+<!-- M5K-TBD: Measure the runtime requirements again once the release build is available. -->
 Wherever this guide says `./build/bin/`, use `ark0-node-m5/bin/` instead. The archive's
 `PROVENANCE.txt` lists the patch sets, toolchain, tests and binary hashes. `bitcoind -version`
 reports `v31.1.0`. Use the logs and RPCs in section 3 to check the rules. The previous release,
-`ark0-node-m4tb`, carries the first ten patch sets and has the limits described above.
+`ark0-node-m4tb`, carries the first ten patch sets. The earlier `ark0-node-m4r` carries the first eight.
+See the M5-K compatibility note under "Before you start" for both releases.
 
 The x86_64 image is `ghcr.io/duncan0k/ark0-node`. Pull it by the digest on the signed
 `SHA256SUMS` line for `ark0-node-m5-image-manifest.json`. In the directory where you verified
@@ -187,8 +196,7 @@ can come from height 51000 on (section 5). One built without `patches-m4t/` and 
 guide described before M4-T and M4-B, follows it too, but from height 55000 on it does not run leaves of
 version `0xe2` or check the SLH-DSA block signature. `patches-m4b/` applies only right after
 `patches-m4t/`. Apply `patches-m5w/` after `patches-m4b/`, then `patches-m5k/`.
-A build with just the first ten patch sets has the older-node limits described under "Before you
-start".
+See the M5-K compatibility note under "Before you start" for pre-M5 builds.
 
 ### Upgrading a node that already follows Ark-0
 
@@ -268,11 +276,11 @@ The chain is small, so the first sync takes minutes rather than hours.
   ```
   Signet P2MR tripwire rules from height 30000 in leaf version 0xe0; tripwire outputs 4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1 (BIP-341 NUMS) and 8991bb83673474b7c324f303365479c093d0b34f5e7d7ddf0648bcfdb1d42495:0 (drill key SHA256 077556bdd8807450ae70c372505543fdce8f6e97b51cc827a576a17233839cc2)
   Signet P2MR lattice tripwire rules from height 55000 in leaf version 0xe2; tripwire outputs aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0 (NUMS ML-DSA-44, pk SHA256 591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805), aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:1 (destroyed key, pk SHA256 c7a02f1f92cb9b73dc324dab81e85737b43cbc06acf8c3d959e68153eaa1df44), aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:2 (drill key, pk SHA256 5237bdf62ebe594076000f2231b7fcf741e01a7482ffa64f50cc3ce14c28b495)
-  Signet P2MR standing tripwire rules from height 73000 in leaf version 0xe4...
+  Signet P2MR standing tripwire rules from height 73000 in leaf version 0xe4; elliptic curve tripwire 4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1 (BIP-341 NUMS); ML-DSA-44 tripwire aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0 (NUMS ML-DSA-44, pk SHA256 591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805)
   Signet difficulty retargets against 90 s per block from height 8064
   Signet blocks need an ML-DSA-44 block signature from height 20000, by the key whose SHA256 is eee8548f51f25492de3ae430b7ce7ec549edfaa663b8f577f026ce0498fdd6ad
   Signet SLH-DSA block signature required from height 55000, public key SHA256 a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569
-  Signet block keys follow a key anchor from height 73000...
+  Signet block keys follow a key anchor from height 73000: anchor <txid:vout>, cold key SHA256 <hex>, anchor script <hex>, change delay 1920 to 20160 blocks, announce bit 6, landing bit 5
   Signet derived magic (message start): 40e8e404
   P2MR consensus rules active from height 1
   P2MR ML-DSA-44 rules active from height 8600
@@ -281,8 +289,7 @@ The chain is small, so the first sync takes minutes rather than hours.
   ```
 
   The leaf versions in the SLH-DSA line have their own activation heights. The block signature lines
-  show the initial keys. The two M5 lines above give prefixes. See the queries below for current
-  values.
+  show the initial keys. See the queries below for current values.
 
 - `./build/bin/bitcoin-cli getblockhash 1264` returns
   `00000036e6e81d9884217ca9918e38b9683617b41195a6d4ccc4c4696b31e9d4`, the last block of the
@@ -405,17 +412,19 @@ not build them yet. Pay nothing to such leaves before height 32000: until then t
 `OP_SUCCESS241`, and anyone who knows the leaf and its path in the tree can spend the output
 through it.
 
-Bitcoin Core's wallet does not make or sign leaves of version `0xe2` or `0xe4`. For the M4-T
-drill and the older pq2 wallet description, see "Rule change at height 55000 (M4-T and M4-B)" in
-[`NETWORK.md`](NETWORK.md). Wait until height 55000 before using an `0xe2` leaf.
+Nor does the node's wallet make or sign leaves of version `0xe2` (M4-T), and no wallet offers pq2 outputs
+yet (`NETWORK.md`, "Rule change at height 55000 (M4-T and M4-B)", says when one does). Do not pay to such
+leaves before height 55000: until then they are not executed, so anyone who knows a leaf and its path in
+the tree can spend the output through it.
 
-Wait until height 73000 before paying to a standing `0xe4` leaf and use depth one or more.
-A spend through the leaf skips script execution below that height or at depth zero at any height.
-For standing outputs, look for `e4-hybrid3` support in the web wallet `<web wallet release>`
-or the desktop wallet `<desktop standing release>`. The planned default is `c0-pq2` until at
-least height 73006. The switch to `e4-hybrid3` also requires passing the wallet's chain tip and
-data source checks.
-<!-- M5K-TBD: Confirm <web wallet release date>, <desktop standing release date> and the default. -->
+<!-- M5K-TBD: Update this paragraph when the M4-T and M4-B public record is merged. -->
+
+Nor does the node's wallet make or sign leaves of version `0xe4` (M5-W). Pay nothing to such
+leaves before height 73000, or to a leaf at depth zero at any height: the leaf is not executed,
+and anyone who knows a leaf and its path in the tree can spend the output through it.
+For standing outputs, see the release notes for `<web wallet release>` or
+`<desktop standing release>` for `e4-hybrid3` support.
+<!-- M5K-TBD: Confirm <web wallet release date> and <desktop standing release date>. -->
 
 Upgrade an older desktop wallet before the first planned key change at height 80000. Use
 `<desktop key change release>` or a later release that recognizes the new block signing key.
@@ -445,14 +454,15 @@ do first.
   checks them (`-reindex` on a pruned node).
 - **`debug.log` has no `Signet P2MR tripwire rules` line, or `gettripwireinfo` answers
   `Method not found`:** the node was built without `patches-m3/`, or still runs the binary from
-  before. It follows the chain but does not run leaves of version `0xe0` or check their rule;
+  before. It follows the chain within the limits in the M5-K compatibility note above, but does
+  not run leaves of version `0xe0` or check their rule;
   rebuild it (section 1) and restart it. If it accepted blocks at or above height 30000 before it
   was upgraded, start it once with `-reindex-chainstate` so that it checks them (`-reindex` on a
   pruned node).
 - **`debug.log` has no `P2MR SLH-DSA-SHA2-128s rules` line, or `getdeploymentinfo` does not list
   `p2mr_slhdsa128s`:** the node was built without `patches-m4/`, or still runs the binary from
-  before. It follows the chain but does not check the SLH-DSA signatures; rebuild it (section 1)
-  and restart it. If it accepted blocks at or above height 32000 before it was upgraded, start it
+  before. It follows the chain within the limits in the M5-K compatibility note above, but does
+  not check the SLH-DSA signatures; rebuild it (section 1) and restart it. If it accepted blocks at or above height 32000 before it was upgraded, start it
   once with `-reindex-chainstate` so that it checks them (`-reindex` on a pruned node).
 - **`debug.log` has no `Signet P2MR rescue lane` line, or `getdeploymentinfo` does not list
   `p2mr_rescue`:** the node was built without `patches-m4r/`, or still runs the binary from before.
@@ -467,19 +477,28 @@ do first.
 - **`debug.log` has no `Signet P2MR lattice tripwire rules` or no `Signet SLH-DSA block signature
   required` line, `getdeploymentinfo` does not list `p2mr_lattice_tripwire`, or `gettripwireinfo` has no
   `lattice` object:** the node was built without `patches-m4t/` and `patches-m4b/`, or still runs the
-  binary from before (the `ark0-node-m4r` release, say). It follows the chain but does not run leaves of
-  version `0xe2` or check the SLH-DSA block signature. When upgrading to an M4-T and M4-B build
+  binary from before (the `ark0-node-m4r` release, say). It follows the chain within the limits in the
+  M5-K compatibility note above, but does not run leaves of version `0xe2` or check the SLH-DSA block
+  signature. When upgrading to an M4-T and M4-B build
   specifically, use one start with `-reindex-chainstate` (`-reindex` on a pruned node) if the
   old build already accepted blocks at or above height 55000. For M5, follow section 1.
 - **The startup log lacks an M5 rule or an M5 RPC field is missing.** Check the two M5 log
   lines and `p2mr_standing`, `standing` and `getblockkeyinfo` as in section 3. If the rules
   are disabled on this network, check the signet challenge and the build. The release binaries
   carry all twelve patch sets.
-- **An older node stops at the parent of the first block signed with new keys.** At the
-  planned landing this is height 79999. The log can show `bad-signet-pqblk` and the headers
-  can be ahead of the blocks. Upgrade as in section 1 and wait for the automatic rebuild.
-- **The upgraded node asks for `-reindex`.** A pruned data directory may lack blocks needed
-  for the automatic rebuild. Follow the pruned-node instructions in section 1.
+- **Stuck at height 79999 after the announced landing, with `AcceptBlock FAILED
+  (bad-signet-pqblk` in `debug.log`:** the node lacks `patches-m5k/`. It keeps asking the public
+  nodes for the same blocks; upgrade it as in section 1 or stop it. After the upgrade and chain state
+  rebuild it continues by itself if it received the block from a peer. If the landing is postponed,
+  the symptom appears at the parent of the actual landing block.
+- **`getchaintips` lists the landing block as `invalid` after the upgrade:** the old build can
+  mark it invalid when it reads the block from a file with `-loadblock` or `-reindex`. Run
+  `./build/bin/bitcoin-cli reconsiderblock <hash of the landing block>`, then let the node
+  download the block again or import it again.
+- **Starting the upgraded node takes longer than usual:** it is rebuilding its chain state from
+  the blocks on disk. Let it finish and check `migration.validated` as in section 1. A pruned
+  node that has lost the required blocks stops and logs `restart with -reindex`. Start it with
+  `-reindex` to fetch the blocks again.
 - **`getblockkeyinfo` reports a block in `blocked_on_intent`.** A block that announced new
   keys is missing on the best header branch. The node asks for the later blocks only after
   it has stored the announcing block. If the report persists, check the connections to

@@ -1015,21 +1015,22 @@ The release `ark0-node-m5` carries the build with all twelve patch sets. The arc
 `ark0-node-m5-x86_64-linux-gnu.tar.gz` contains five binaries for x86_64 Linux. The same build is
 available as the image `ghcr.io/duncan0k/ark0-node` at the digest in `SHA256SUMS` for
 `ark0-node-m5-image-manifest.json`. The signed `SHA256SUMS` also lists the archive and binary hashes.
-The archive's `PROVENANCE.txt` describes the build and tests. See section 1 of [`ark0/JOIN.md`](ark0/JOIN.md)
+`SHA256SUMS.asc` signs that file with the release key in `ark0/release-signing-key.asc`. The archive's
+`PROVENANCE.txt` describes the build and tests. See section 1 of [`ark0/JOIN.md`](ark0/JOIN.md)
 for verification, system requirements and upgrade instructions.
 
-The preceding release, `ark0-node-m4tb`, carries the first ten patch sets. It follows Ark-0 past
-height 73000 until the first block signed with new keys. The earlier release `ark0-node-m4r` carries
-the first eight and skips the M4-T and M4-B rules from height 55000. It was
-first published on 2026-10-30 with a build that set the lane's height at 63000, and replaced the same day,
+The preceding release, `ark0-node-m4tb`, carries the first ten patch sets. The earlier release,
+`ark0-node-m4r`, carries the first eight and checks neither M4-T nor M4-B from height 55000.
+The [M5-K compatibility note](ark0/NETWORK.md#m5-k-block-keys-follow-a-key-anchor) applies to both.
+The M4-R release was first published on 2026-10-30 with a build that set the lane's height at 63000, and replaced the same day,
 under the same tag, with a build that sets it at 51000; a node that runs the first build has to be replaced
 as well (`ark0/NETWORK.md`, "Rule change at height 51000 (M4-R)").
 
-The M4-R and M4-T/M4-B release builds have the following reproducibility records. In the build
-image that `contrib/k3s` uses, a second build from a fresh clone with an empty compiler cache and
-the published `patches-m4r/` files matched the release's five binaries byte for byte. For `ark0-node-m4tb`, with
-the ten sets as published, the rebuild matched the five binaries and `signet-slh-sign` (see the
-verification record at the end of "Experimental M4-B series"). That builder image comes from
+The M4-R and M4-T/M4-B binaries are reproducible, on two conditions. In the build image that `contrib/k3s` uses, the
+release build and a second build from a fresh clone, with an empty compiler cache and the files in
+`patches-m4r/` as published, produced the same five binaries byte for byte; for `ark0-node-m4tb`, with
+the ten sets as published, the same five binaries and the same `signet-slh-sign`, which is not in the
+release (see the verification record at the end of "Experimental M4-B series"). That image comes from
 `contrib/k3s/Dockerfile.builder`, which pins its Ubuntu 24.04 base by digest but not its package
 versions: the archive's `BUILDER-PACKAGES.txt` lists the version of every package it had, and
 `PROVENANCE.txt` the toolchain, so an image built later matches only if it installs those versions
@@ -1085,14 +1086,16 @@ The export starts at 0114 and its checksums are in `SHA256SUMS-m5w`.
 ## Experimental M5-K series (`patches-m5k/`)
 
 The current series has 44 patches, 0126 to 0169. Apply it right after `patches-m5w/`.
-The rules apply on Ark-0 from height 73000 when the build pins the initial anchor and cold key.
-The M5 release build includes those values. Builds without them skip M5-K on Ark-0.
+<!-- M5K-TBD: Update the count here and in Layout, and the range here, when the anchor patch joins. -->
+On Ark-0 the rule applies from height 73000. Patch `<n>` sets the initial anchor and the cold key.
+Without that patch the rule is disabled on Ark-0.
+<!-- M5K-TBD: Fill the patch number once the initial anchor patch joins the series. -->
 Another custom signet gets the rule with `-signetblockkeys`, alongside M2 and M4-B.
 
 The node checks its two post-quantum block signatures against the keys in force under the anchor.
-A cold-key spend proposes a delayed change, which lands through two consecutive blocks. The first
-block signed with new keys is a hard fork for the M4-T and M4-B build. The series also limits
-repeated requests for whole blocks per peer from the M5-K height, or from the M5-W height on a
+A cold-key spend proposes a delayed change, which lands through two consecutive blocks. See the
+[M5-K compatibility note](ark0/NETWORK.md#m5-k-block-keys-follow-a-key-anchor) for older builds.
+The series also limits repeated requests for whole blocks per peer from the M5-K height, or from the M5-W height on a
 chain where only M5-W is configured. See `doc/signet-blockkeys.md` in the patched tree for the rule and
 [`ark0/JOIN.md`](ark0/JOIN.md) for the first-start chain state rebuild and verification.
 
@@ -1109,11 +1112,11 @@ elliptic curve signatures in leaves of version `0xe0` are still accepted; from r
 signatures in leaves of version `0xe2` are still accepted. It can also have the node judge a raw
 transaction with `testmempoolaccept`; the transaction is never broadcast. For the witness build that
 checks both M5 rules from height 73000, see section 1 of [`ark0/JOIN.md`](ark0/JOIN.md).
-`ark0-witness-0.4.0` checks M4-T and M4-B. It stops at the parent of the first block signed with
-new keys.
-The M4-R build of `ark0-witness-0.3.0` follows Ark-0 past heights 51000 and 55000 but checks neither M4-T
-nor M4-B from 55000; the M3 build of `ark0-witness-0.2.0` and earlier stops at the first block with a
-rescue spend. Releases 0.2.0, 0.3.0 and 0.4.0 each have a zip for Windows, a zip for macOS and a tarball
+`ark0-witness-0.4.0` runs the build with all ten patch sets, which checks M4-T and M4-B from height 55000.
+The M4-R build of `ark0-witness-0.3.0` checks neither M4-T nor M4-B from height 55000. See the
+[M5-K compatibility note](ark0/NETWORK.md#m5-k-block-keys-follow-a-key-anchor) for both releases.
+The M3 build of `ark0-witness-0.2.0` and earlier stops at the first block with a rescue spend.
+Releases 0.2.0, 0.3.0 and 0.4.0 each have a zip for Windows, a zip for macOS and a tarball
 each for Linux on x86_64 and on aarch64, their `SHA256SUMS` and the signature of that file by the release
 key. None of the programs is code-signed, and the macOS ones are not notarized.
 `witness/README.md` says what it does and does not do, how it is built (Go and its standard library only,
