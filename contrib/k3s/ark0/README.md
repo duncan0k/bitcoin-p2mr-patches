@@ -437,6 +437,8 @@ against a local node of the M4-B build and checks that and every gate.
    ```
 
    Its container still has a read-only root filesystem and read-only mounts.
+   The trial signer uses `-rpcwait -rpcwaittimeout=15` for `getblockkeyinfo`
+   until the first successful call. Later polls omit these options.
    Every new tip with pending keys gets one result line, including when
    `next_block.step` is null. Missing keys, signing and verification failures
    emit `ALERT`. After updating its Secret, restart this Deployment to check

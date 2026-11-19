@@ -164,6 +164,7 @@ from test_framework.script import (  # noqa: E402
 
 # ----------------------------------------------------------------- RPC ----
 
+# External tools replace _cmd with a function taking two positional arguments. Add options at call sites.
 def _cmd(wallet, node):
     cmd = [f"{BIN}/bitcoin-cli", f"-datadir={node}", "-signet"]
     if wallet:
@@ -185,10 +186,11 @@ def cli_stdin(method, *args, wallet=True, node=NODE_A):
     return out.decode().strip()
 
 
-def cli_try(method, *args, wallet=True, node=NODE_A):
+def cli_try(method, *args, wallet=True, node=NODE_A, rpcwait=False):
     """Run a call that is expected to fail; return (rc, stdout, stderr)."""
     payload = ("\n".join(args) + "\n").encode()
-    p = subprocess.run(_cmd(wallet, node) + ["-stdin", method],
+    wait_args = ["-rpcwait", "-rpcwaittimeout=15"] if rpcwait else []
+    p = subprocess.run(_cmd(wallet, node) + wait_args + ["-stdin", method],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, input=payload)
     return p.returncode, p.stdout.decode().strip(), p.stderr.decode().strip()
 
@@ -387,9 +389,9 @@ def producer_lock():
         os.close(fd)
 
 
-def block_key_info():
+def block_key_info(*, rpcwait=False):
     """Discover the rules on any signet, including a private rehearsal chain."""
-    rc, out, err = cli_try("getblockkeyinfo", "true", wallet=False)
+    rc, out, err = cli_try("getblockkeyinfo", "true", wallet=False, rpcwait=rpcwait)
     if rc:
         # Only an absent RPC/rule permits the pre-M5 path. Transport failures
         # and other RPC errors must be retried by the next process.
@@ -965,10 +967,12 @@ def trial_key_block(tmpl, info):
 def cmd_trial(args):
     require(args.poll_interval > 0, "trial poll interval must be positive")
     last_tip = None
+    rpcwait = True
     while True:
         try:
-            info = block_key_info()
+            info = block_key_info(rpcwait=rpcwait)
             require(info is not None, "trial signing needs getblockkeyinfo")
+            rpcwait = False
             if info["pending"] is not None and info["tip_hash"] != last_tip:
                 tmpl = cli_json("getblocktemplate", '{"rules":["signet","segwit"]}', wallet=False)
                 last_tip = info["tip_hash"]
