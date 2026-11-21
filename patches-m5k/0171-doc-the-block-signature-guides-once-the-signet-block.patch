@@ -1,0 +1,224 @@
+From 66f12ce5fe6d4cc47858b4821625516b70279539 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Fri, 20 Nov 2026 23:01:15 -0700
+Subject: [PATCH 171/171] doc: the block signature guides once the signet block
+ key rules apply
+
+Once a signet has the block key rules, as Ark-0 has from height 73000,
+several sentences written for the two block signatures alone stop being
+the whole story, and a few of doc/signet-blockkeys.md were inexact.
+
+- doc/signet-blockkeys.md: the rules only narrow what is valid until the
+  first change lands, and the block that lands it stops a node without
+  them; a node starts whether or not the initial key anchor is there and
+  logs the state it finds; the initial key set of Ark-0 is the two keys
+  fixed in the code; the notes under the log lines of a connected block
+  say which line is logged when; a block that holds a key change must
+  not set the intent bit.
+- doc/signet-pqblock.md, doc/signet-slhblock.md: with the block key
+  rules, the configured key is the first key in force and from their
+  height the signature is by the key in force; every block also refers
+  to the key anchor; CheckBlock checks only the form of the signature
+  when the coinbase encodes a height at or above theirs; and a build
+  with the rules rebuilds an older chain state by itself, so "Nodes
+  that upgrade late" is about builds without them.
+- consensus/params.h: the comments of signet_pq_block and
+  signet_slh_block say the same of `pubkey`, and the first names Ark-0
+  as the second does.
+
+No change in behavior.
+---
+ doc/signet-blockkeys.md | 29 +++++++++++++++++++----------
+ doc/signet-pqblock.md   | 20 ++++++++++++++++++++
+ doc/signet-slhblock.md  | 20 ++++++++++++++++++++
+ src/consensus/params.h  |  9 +++++++--
+ 4 files changed, 66 insertions(+), 12 deletions(-)
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+index 6224777..5217207 100644
+--- a/doc/signet-blockkeys.md
++++ b/doc/signet-blockkeys.md
+@@ -13,8 +13,10 @@ at that height sets a landing bit and is signed with the new ones. Without both
+ lapses and the old keys stay in force. Every block from the height on refers to the current key
+ anchor in its coinbase.
+ 
+-The rules only narrow what is valid. A node without them checks both signatures against the keys
+-fixed in its configuration, as before, and follows the chain until the first change lands.
++Until the first change lands, the rules only narrow what is valid: a node without them checks
++both signatures against the keys fixed in its configuration, as before, and follows the chain.
++The block that lands a change is signed with the new keys, so that node rejects it and stays at
++the block before it.
+ 
+ This is an experiment of the Ark-0 test network (M5-K of its M5 design). It is not part of BIP 325
+ or any other BIP. On the Ark-0 signet the rules are fixed in the code and run from height 73000,
+@@ -46,8 +48,9 @@ key. See [What these rules do not do](#what-these-rules-do-not-do).
+ - `<txid>:<vout>`: the initial key anchor, `A0`, with the txid in hex as RPCs print it. The txid
+   must not be null. On the chain, `A0` must be an output to the anchor script of the cold key,
+   created at or above the height from which `OP_CHECKSLHDSA128S` executes and below `<height>`.
+-  The node does not check this at startup; if it does not hold, no block at `<height>` can refer
+-  to a valid key anchor.
++  The node does not require this to start: after loading the chain it logs the state of the
++  key anchor it finds. If `A0` is missing or invalid in the parent block's UTXO set, no block
++  at `<height>` can refer to a valid key anchor.
+ - `<cold pubkey>`: the 32-byte SLH-DSA-SHA2-128s public key of the cold key, `PK.seed || PK.root`,
+   in hex.
+ - `<min_delay>`, `<max_delay>`: both or neither; by default 1920 and 20160. They must satisfy
+@@ -245,7 +248,8 @@ reference has one possible target.
+ 
+ The keys in force for a block at height `h` whose reference resolves to the anchor `A`:
+ 
+-1. `A` is `A0`: the initial key set, the keys of `-signetpqblock` and `-signetslhblock`.
++1. `A` is `A0`: the initial key set, the two keys fixed in the code on Ark-0, which refuses
++   `-signetpqblock` and `-signetslhblock`, or the keys of those options on another custom signet.
+ 2. Otherwise, with `A`'s record `(E, P, N)`: if `N` equals `P`, or `h < E`: `P`.
+ 3. `h = E`: `N` if the block sets the landing bit, `P` if not.
+ 4. `h > E`: `N` if the block at height `E` on this block's branch set the landing bit, `P` if not.
+@@ -739,9 +743,13 @@ When a block is connected to the active chain (`ConnectTip`), at or above the he
+     Signet block key rules active from height <height>, reached by block <hash>: <state>
+ 
+ - In the first line each key reads `SHA256 <hex> unchanged` or `SHA256 <old> -> <new>`.
+-- The second line is logged for every change with `N` equal to `P`, whether or not a change was
+-  pending. Its `<E>` is that of the record it replaces, or its own when it replaces `A0`.
+-- The third to sixth lines are logged at `E - 1` and `E` of a record that can land.
++- A change with `N` equal to `P` logs `the pending change for height <E> is cancelled` if the old
++  record has `N` different from `P` and the block is below the old `E`. The line uses that `E`.
++  Otherwise it logs `no change was pending, keys unchanged`.
++- For a record that can land, the line at `E - 1` says `announced by block` if the block sets the
++  intent bit and `not announced by block` if it does not. The line at `E` says
++  `Signet block keys landed` if the block sets the landing bit and `Signet block key change lapsed`
++  if it does not.
+ - `<state>` in the last line is the state as in the startup line.
+ 
+ With `-debug=validation`:
+@@ -766,8 +774,9 @@ With `-debug=net`:
+ 1. Build the block from `getblocktemplate`, which sets neither bit and carries no `PQN1`.
+ 2. Add a key change, if one is due, as a transaction of the block: the mempool refuses it.
+ 3. For the block at `E - 1` of a record that can land, set the intent bit and insert `PQN1` with
+-   `next_block.announce`; for the block at `E` with `next_block.step` equal to `land`, set the
+-   landing bit if the change is to land.
++   `next_block.announce`, unless the block holds a key change: a block with one must not set the
++   intent bit. For the block at `E` with `next_block.step` equal to `land`, set the landing bit
++   if the change is to land.
+ 4. Insert the reference to the current anchor, and the SLH-DSA output as
+    [signet-slhblock.md](signet-slhblock.md) describes: the SLH-DSA output at `c - 1`, the reference
+    at `c - 2`, `PQN1` at `c - 3`.
+diff --git a/doc/signet-pqblock.md b/doc/signet-pqblock.md
+index 8f17378..b2c2c99 100644
+--- a/doc/signet-pqblock.md
++++ b/doc/signet-pqblock.md
+@@ -47,6 +47,14 @@ from height 20000 (`ARK0_PQ_BLOCK_HEIGHT`), by the key whose SHA256 is
+ `eee8548f51f25492de3ae430b7ce7ec549edfaa663b8f577f026ce0498fdd6ad`
+ (`ARK0_PQ_BLOCK_PUBKEY` in `src/kernel/chainparams.cpp`).
+ 
++On a signet with the block key rules of
++[signet-blockkeys.md](signet-blockkeys.md), which Ark-0 has from height 73000,
++the configured key (the key fixed in the code on Ark-0) is the first key in
++force. From the height of those rules the signature must be by the key in
++force, which a key change can replace. Every block from that height also
++refers to the key anchor in its coinbase, so a producer follows
++[Producing blocks](signet-blockkeys.md#producing-blocks) as well.
++
+ ## The block
+ 
+ At or above the height, the coinbase output that holds the witness commitment
+@@ -89,6 +97,12 @@ after the merkle root and the other context-free checks:
+   `getblocktemplate` keeps working at and above the height, as it does for
+   the signet solution.
+ 
++On a signet with the block key rules, when the coinbase encodes a height at
++or above the height of those rules, `CheckBlock` checks only the form of the
++signature. Which key is in force depends on the chain, so the signature
++itself is checked before the block is stored and when it is connected
++([signet-blockkeys.md](signet-blockkeys.md#where-it-is-checked)).
++
+ The height is the one the coinbase starts with (BIP34), in exactly the form
+ `CScript() << height`. A coinbase without it counts as having reached the
+ height; `ContextualCheckBlock` rejects such a block anyway.
+@@ -104,6 +118,12 @@ signatures can be checked before they are enforced.
+ 
+ ## Nodes that upgrade late
+ 
++The guidance below applies when the upgraded build has no block key rules
++for its network. A build with those rules automatically rebuilds a chain
++state built without them the first time it opens it. A pruned node without
++the blocks to rebuild stops and asks for `-reindex`. See
++[Migration](signet-blockkeys.md#migration).
++
+ A node that accepted blocks above the height before it had the rule does not
+ check them again on its own. On restart, `-checkblocks` (default 6) checks the
+ most recent ones and reports a corrupted block database if one fails. Run the
+diff --git a/doc/signet-slhblock.md b/doc/signet-slhblock.md
+index fe6c1e9..74cf771 100644
+--- a/doc/signet-slhblock.md
++++ b/doc/signet-slhblock.md
+@@ -13,6 +13,14 @@ lattice tripwire rules of [p2mr-lattice-tripwire.md](p2mr-lattice-tripwire.md)
+ apply there too, by the key fixed in the code (see [Ark-0](#ark-0)); an Ark-0
+ node refuses the option.
+ 
++On a signet with the block key rules of
++[signet-blockkeys.md](signet-blockkeys.md), which Ark-0 has from height 73000,
++the configured key (the key fixed in the code on Ark-0) is the first key in
++force. From the height of those rules the signature must be by the key in
++force, which a key change can replace. Every block from that height also
++refers to the key anchor in its coinbase, so a producer follows
++[Producing blocks](signet-blockkeys.md#producing-blocks) as well.
++
+ ## What it proves and what it does not
+ 
+ From the height on, a node with the rule accepts a block only if three
+@@ -263,6 +271,12 @@ At the end of `CheckBlock`, after the ML-DSA-44 block signature and before
+ - first the form, then `slh_merkle`, then the signature, about 1 ms;
+ - the reason is `bad-signet-slhblk`.
+ 
++On a signet with the block key rules, when the coinbase encodes a height at
++or above the height of those rules, `CheckBlock` checks only the form of the
++signature. Which key is in force depends on the chain, so the signature
++itself is checked before the block is stored and when it is connected
++([signet-blockkeys.md](signet-blockkeys.md#where-it-is-checked)).
++
+ Below the height nothing is rejected; with `-debug=validation` each block gets
+ one line, `CheckSignetSLHBlock: block <hash> below height <h>, SLH-DSA block
+ signature valid | invalid | absent or not in the required form`.
+@@ -282,6 +296,12 @@ is in (`feature_signet_slhblock.py` shows both).
+ 
+ ## Nodes that upgrade late
+ 
++The guidance below applies when the upgraded build has no block key rules
++for its network. A build with those rules automatically rebuilds a chain
++state built without them the first time it opens it. A pruned node without
++the blocks to rebuild stops and asks for `-reindex`. See
++[Migration](signet-blockkeys.md#migration).
++
+ A node accepts blocks once; it does not check them again when it gets the rule.
+ At startup `-checkblocks` (6 by default) checks the last blocks, and one
+ without a valid SLH signature at or above the height stops the node with
+diff --git a/src/consensus/params.h b/src/consensus/params.h
+index 942e6f4..a5650bf 100644
+--- a/src/consensus/params.h
++++ b/src/consensus/params.h
+@@ -264,7 +264,10 @@ struct Params {
+      * Signet only: from `height` on, every block must also carry an ML-DSA-44
+      * signature by `pubkey` in its witness commitment output
+      * (doc/signet-pqblock.md). Only set on a signet given -signetpqblock,
+-     * which requires -signetchallenge.
++     * which requires -signetchallenge, and on the Ark-0 signet from
++     * ARK0_PQ_BLOCK_HEIGHT, 20000, by the key the code fixes. Where
++     * `signet_block_keys` is set, from its height the signature is by the key
++     * in force (doc/signet-blockkeys.md), with `pubkey` as the initial key.
+      */
+     std::optional<SignetPQBlock> signet_pq_block{};
+     /**
+@@ -272,7 +275,9 @@ struct Params {
+      * by `pubkey` in the coinbase output right before the witness commitment output
+      * (doc/signet-slhblock.md). Only set on a signet given -signetslhblock, which requires
+      * -signetchallenge and -signetpqblock at or below its height, and on the Ark-0 signet from
+-     * ARK0_SLH_BLOCK_HEIGHT, 55000, by the key the code fixes.
++     * ARK0_SLH_BLOCK_HEIGHT, 55000, by the key the code fixes. Where `signet_block_keys` is set,
++     * from its height the signature is by the key in force (doc/signet-blockkeys.md), with
++     * `pubkey` as the initial key.
+      */
+     std::optional<SignetSLHBlock> signet_slh_block{};
+     /**
+-- 
+2.49.0.windows.1
+

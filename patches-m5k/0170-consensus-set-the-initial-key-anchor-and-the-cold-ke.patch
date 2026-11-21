@@ -1,0 +1,123 @@
+From 1b1d99633f37e583029ae6b9f8173c55dcd682fd Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Fri, 20 Nov 2026 22:24:48 -0700
+Subject: [PATCH 170/170] consensus: set the initial key anchor and the cold
+ key of the Ark-0 signet
+
+The M5-K series leaves the initial key anchor of Ark-0 unset: without it
+the block key rules never run there. The anchor now exists on that
+chain, so this commit fixes its values, the way patch 113 fixed H4T, the
+lattice tripwire outputs and the SLH-DSA block key.
+
+- ARK0_BLOCK_KEYS_ANCHOR0_TXID and ARK0_BLOCK_KEYS_ANCHOR0_VOUT name
+  cf1d2338013a4698c2fd89a4b4c869738e359e29dbc3b89d9c13c4548f5e0082:0,
+  created in the block at height 56821
+  (ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT): at least 32000 and below H5, 73000,
+  the height from which the rules run.
+- ARK0_BLOCK_KEYS_COLD_PUBKEY is df1b3b49...7a247, whose SHA256 is
+  0b182ee0...fb48f. The anchor script it gives,
+  52204f58036ac0d456d022db533294b188974be82d65a575ce9e97ef5769a6356830,
+  is the scriptPubKey of that output.
+
+With the values set, ARK0_BLOCK_KEYS_DECIDED is true: an Ark-0 node
+logs the block key statement at startup and getblockkeyinfo answers.
+The static asserts of chainparams.h check the form of the values. The
+unit case ark0 and feature_signet_blockkeys_ark0.py now take their
+decided branch, with the SHA256 of the cold key and the anchor script as
+recorded outside Core, and doc/signet-blockkeys.md lists the values.
+---
+ doc/signet-blockkeys.md                       | 14 +++++++++-----
+ src/kernel/chainparams.h                      |  6 +++---
+ src/test/signet_blockkeys_tests.cpp           |  4 ++--
+ test/functional/test_framework/signet_keys.py |  8 +++++++-
+ 4 files changed, 21 insertions(+), 11 deletions(-)
+
+diff --git a/doc/signet-blockkeys.md b/doc/signet-blockkeys.md
+index 37f598f..6224777 100644
+--- a/doc/signet-blockkeys.md
++++ b/doc/signet-blockkeys.md
+@@ -17,8 +17,8 @@ The rules only narrow what is valid. A node without them checks both signatures
+ fixed in its configuration, as before, and follows the chain until the first change lands.
+ 
+ This is an experiment of the Ark-0 test network (M5-K of its M5 design). It is not part of BIP 325
+-or any other BIP. On the Ark-0 signet the rules are fixed in the code but do not run yet: they
+-start once the initial key anchor is on the chain and set in the code (see [Ark-0](#ark-0)).
++or any other BIP. On the Ark-0 signet the rules are fixed in the code and run from height 73000,
++from the initial key anchor set in the code (see [Ark-0](#ark-0)).
+ 
+ ## What it proves and what it does not
+ 
+@@ -85,11 +85,15 @@ change them:
+ | Height | 73000 (`ARK0_BLOCK_KEYS_HEIGHT`, equal to `ARK0_H5`, the height of the P2MR standing rules of [p2mr-standing.md](p2mr-standing.md)) |
+ | `min_delay` | 1920 (`ARK0_BLOCK_KEYS_MIN_DELAY`): 48 hours at the fastest pace of 960 blocks a day |
+ | `max_delay` | 20160 (`ARK0_BLOCK_KEYS_MAX_DELAY`) |
+-| Initial key anchor, its creation height, cold key | not set yet (`ARK0_BLOCK_KEYS_ANCHOR0_TXID`, `ARK0_BLOCK_KEYS_ANCHOR0_VOUT`, `ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT`, `ARK0_BLOCK_KEYS_COLD_PUBKEY`) |
++| Initial key anchor | `cf1d2338013a4698c2fd89a4b4c869738e359e29dbc3b89d9c13c4548f5e0082:0` (`ARK0_BLOCK_KEYS_ANCHOR0_TXID`, `ARK0_BLOCK_KEYS_ANCHOR0_VOUT`) |
++| Creation height | 56821 (`ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT`) |
++| Cold key | `df1b3b493a7e360cb9898a9221ffb9a201a022e05203e4d782abc4077d37a247` (`ARK0_BLOCK_KEYS_COLD_PUBKEY`), SHA256 `0b182ee0161a35b37abda74a21b0fbf1baad0553e8a96dd200d87ee6a88fb48f` (`COLD_SHA256` in the `ark0` unit test) |
++| Anchor script | `52204f58036ac0d456d022db533294b188974be82d65a575ce9e97ef5769a6356830` (`ANCHOR_SCRIPT` in the `ark0` unit test) |
+ 
+ The rules run on Ark-0 only once `ARK0_BLOCK_KEYS_ANCHOR0_TXID` is set (`ARK0_BLOCK_KEYS_DECIDED`).
+-Until then an Ark-0 node does not require the reference, has no key changes, does not apply the
+-mempool checks or the migration, and `getblockkeyinfo` fails with
++A build with this code but without the anchor, as every such build before these values were set,
++does not require the reference, has no key changes, does not apply the mempool checks or the
++migration, and `getblockkeyinfo` fails with
+ `The signet block key rules are not enabled on this network`. The limit on repeated block requests
+ does apply there, from height 73000 (see [Repeated block requests](#repeated-block-requests)).
+ 
+diff --git a/src/kernel/chainparams.h b/src/kernel/chainparams.h
+index dd01584..796a4a6 100644
+--- a/src/kernel/chainparams.h
++++ b/src/kernel/chainparams.h
+@@ -310,10 +310,10 @@ inline constexpr int ARK0_BLOCK_KEYS_MAX_DELAY{20160};
+  * Ark-0 signet. Once set, none of them changes after a build carrying them has left the network's own
+  * nodes.
+  */
+-inline constexpr std::string_view ARK0_BLOCK_KEYS_ANCHOR0_TXID{""};
++inline constexpr std::string_view ARK0_BLOCK_KEYS_ANCHOR0_TXID{"cf1d2338013a4698c2fd89a4b4c869738e359e29dbc3b89d9c13c4548f5e0082"};
+ inline constexpr uint32_t ARK0_BLOCK_KEYS_ANCHOR0_VOUT{0};
+-inline constexpr std::optional<int> ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT{};
+-inline constexpr std::string_view ARK0_BLOCK_KEYS_COLD_PUBKEY{""};
++inline constexpr std::optional<int> ARK0_BLOCK_KEYS_ANCHOR0_HEIGHT{56821};
++inline constexpr std::string_view ARK0_BLOCK_KEYS_COLD_PUBKEY{"df1b3b493a7e360cb9898a9221ffb9a201a022e05203e4d782abc4077d37a247"};
+ /** Whether the block key rules of the Ark-0 signet are decided: its initial key anchor is set. */
+ inline constexpr bool ARK0_BLOCK_KEYS_DECIDED{!ARK0_BLOCK_KEYS_ANCHOR0_TXID.empty()};
+ /** The ties between the initial key anchor, its creation height and the cold key: while the anchor is
+diff --git a/src/test/signet_blockkeys_tests.cpp b/src/test/signet_blockkeys_tests.cpp
+index 40c5e68..88080fe 100644
+--- a/src/test/signet_blockkeys_tests.cpp
++++ b/src/test/signet_blockkeys_tests.cpp
+@@ -1819,8 +1819,8 @@ BOOST_AUTO_TEST_CASE(mockable)
+ BOOST_AUTO_TEST_CASE(ark0)
+ {
+     // Recorded outside Core; filled only once the initial key anchor is set.
+-    constexpr std::string_view COLD_SHA256{""};
+-    constexpr std::string_view ANCHOR_SCRIPT{""};
++    constexpr std::string_view COLD_SHA256{"0b182ee0161a35b37abda74a21b0fbf1baad0553e8a96dd200d87ee6a88fb48f"};
++    constexpr std::string_view ANCHOR_SCRIPT{"52204f58036ac0d456d022db533294b188974be82d65a575ce9e97ef5769a6356830"};
+     static_assert(COLD_SHA256.empty() == !ARK0_BLOCK_KEYS_DECIDED);
+     static_assert(ANCHOR_SCRIPT.empty() == !ARK0_BLOCK_KEYS_DECIDED);
+     static_assert(ARK0_BLOCK_KEYS_HEIGHT == ARK0_H5);
+diff --git a/test/functional/test_framework/signet_keys.py b/test/functional/test_framework/signet_keys.py
+index 0e685c8..d886047 100644
+--- a/test/functional/test_framework/signet_keys.py
++++ b/test/functional/test_framework/signet_keys.py
+@@ -109,7 +109,13 @@ SIGNET_KEY_CHANGE_SEQUENCE = 0xfffffffe
+ ARK0_SIGNET_CHALLENGE = bytes.fromhex("5121026fc5d8e79a9fbc8bc3dea07d82641d16717ce0b000c13c512d8e8c1788c6e5da51ae")
+ # Initial anchor recorded outside Core: a dict with outpoint (txid:vout), creation_height,
+ # cold_pubkey, cold_key_sha256 and anchor_script (the last three as hex strings).
+-ARK0_BLOCK_KEYS_ANCHOR0 = None
++ARK0_BLOCK_KEYS_ANCHOR0 = {
++    "outpoint": "cf1d2338013a4698c2fd89a4b4c869738e359e29dbc3b89d9c13c4548f5e0082:0",
++    "creation_height": 56821,
++    "cold_pubkey": "df1b3b493a7e360cb9898a9221ffb9a201a022e05203e4d782abc4077d37a247",
++    "cold_key_sha256": "0b182ee0161a35b37abda74a21b0fbf1baad0553e8a96dd200d87ee6a88fb48f",
++    "anchor_script": "52204f58036ac0d456d022db533294b188974be82d65a575ce9e97ef5769a6356830",
++}
+ 
+ assert SIGNET_KEY_SET_SIZE == 1351
+ assert SIGNET_KEYREF_PREFIX.hex() == "6a2950514131" and SIGNET_KEYREF_SCRIPT_SIZE == 43
+-- 
+2.49.0.windows.1
+

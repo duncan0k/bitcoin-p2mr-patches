@@ -42,3 +42,6 @@ b2eb462669fee0c043f4e3927ca005140c319ea219df09a1a4dd727bd5b42c84 *0165-validatio
 334ca47a94e477df7ea3e7090b289c62d090bdb1325930d09aeb182a17a17f5c *0167-validation-record-nothing-about-a-block-before-its-b.patch
 17004602565195782ca6dac7bd17188b251d1b23e155a8c56b0976ee991ed90d *0168-test-only-a-wrong-coinbase-height-in-the-signed-coun.patch
 72696586952451ab005fd846a9987470e02421cb018b4ed94b4a809974afc2c7 *0169-test-check-Ark-0-s-block-key-rules-before-and-after-.patch
+cd770d33a3c8beae1ba7eff2c8c4756308853bea0974f44697038bda67473858 *0170-consensus-set-the-initial-key-anchor-and-the-cold-ke.patch
+f7a9f343f183be8954f63daf5a414b0f32de6ca4b2cfd776a41d9290d69cd9aa *0171-doc-the-block-signature-guides-once-the-signet-block.patch
+79cbdc59fd4d33b77c9b6d184e152e2d852375d982c43bedfb7c2bc568f22ce2 *0172-doc-align-the-P2MR-rescue-lane-with-specification-re.patch
