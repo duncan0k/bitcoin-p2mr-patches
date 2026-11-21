@@ -1136,12 +1136,13 @@ rule.
 - **The anchor.** A P2MR output of two leaves of version `0xc0` at depth one:
   `<cold key> OP_CHECKSLHDSA128S` (SLH1), and `OP_RETURN` followed by a push
   of the 16 bytes `Ark-0 block keys`, which fails whenever it runs. Its
-  scriptPubKey is `<anchor script>`. The initial anchor is `<txid:vout>`,
-  created at height `<h0>`, and stands for the two keys of M2 and M4-B. The cold
-  key's SHA256 is `<hex>`. The operator keeps the cold key on a machine that
-  stays off every network, with three copies encrypted under a passphrase kept
-  on paper, at least two of them on offline media.
-  <!-- M5K-TBD: keep the last sentence only once the cold key ceremony and its three backups are done. -->
+  scriptPubKey is
+  `52204f58036ac0d456d022db533294b188974be82d65a575ce9e97ef5769a6356830`.
+  The initial anchor is
+  `cf1d2338013a4698c2fd89a4b4c869738e359e29dbc3b89d9c13c4548f5e0082:0`,
+  created at height 56821, and stands for the two keys of M2 and M4-B. The
+  cold key's SHA256 is
+  `0b182ee0161a35b37abda74a21b0fbf1baad0553e8a96dd200d87ee6a88fb48f`.
 - **Every block refers to the anchor from height 73000.** Its coinbase has one
   more output, right before M4-B's SLH output, with amount 0 and 52 bytes (208
   weight units) in all: `OP_RETURN` and one 41-byte push that holds the tag
@@ -1292,7 +1293,7 @@ rule.
 | Leaf version `0xe2` (M4-T) | executed from height 55000, with the lattice tripwire outputs `aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0`, `:1` and `:2`, see "Rule change at height 55000 (M4-T and M4-B)" |
 | SLH-DSA block signature (M4-B) | from height 55000, by the key whose SHA256 is `a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569` until a key change under M5-K replaces it, see "Rule change at height 55000 (M4-T and M4-B)" |
 | Leaf version `0xe4` (M5-W) | executed at depth one or more from height 73000, with the standing tripwire outputs `4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1` and `aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0`, see "Rule change at height 73000 (M5-W and M5-K)" |
-| Block key anchor (M5-K) | from height 73000, anchor `<txid:vout>`, cold key SHA256 `<hex>`, changes land 1,920 to 20,160 blocks after the block that holds them, announced with bit 6 and a `PQN1` output by the block below the landing height and confirmed with bit 5 by the block at it, see "Rule change at height 73000 (M5-W and M5-K)" |
+| Block key anchor (M5-K) | from height 73000, anchor `cf1d2338013a4698c2fd89a4b4c869738e359e29dbc3b89d9c13c4548f5e0082:0`, cold key SHA256 `0b182ee0161a35b37abda74a21b0fbf1baad0553e8a96dd200d87ee6a88fb48f`, changes land 1,920 to 20,160 blocks after the block that holds them, announced with bit 6 and a `PQN1` output by the block below the landing height and confirmed with bit 5 by the block at it, see "Rule change at height 73000 (M5-W and M5-K)" |
 
 The cadence and the two target spacings are separate things, and it is worth
 not reading one for another. The cadence is an operational choice: the
