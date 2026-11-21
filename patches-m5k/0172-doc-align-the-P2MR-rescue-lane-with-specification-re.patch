@@ -1,0 +1,118 @@
+From 3304bc7b63d4685a25cb6d0ad6f9627363b95c72 Mon Sep 17 00:00:00 2001
+From: duncan0k <duncan0k@ark0.si>
+Date: Wed, 18 Nov 2026 18:20:12 -0700
+Subject: [PATCH 172/172] doc: align the P2MR rescue lane with specification
+ revision 4
+
+---
+ doc/p2mr-rescue.md   | 35 ++++++++++++++++++++++++-----------
+ src/rescue/README.md |  9 +++++----
+ 2 files changed, 29 insertions(+), 15 deletions(-)
+
+diff --git a/doc/p2mr-rescue.md b/doc/p2mr-rescue.md
+index c2637d9..452acba 100644
+--- a/doc/p2mr-rescue.md
++++ b/doc/p2mr-rescue.md
+@@ -7,8 +7,9 @@ the spender knows the seed the key was derived from, without revealing the seed.
+ the M4 series of the Ark-0 test signet. It is not part of BIP 360 or BIP 361, it is not proposed for
+ Bitcoin, and it does not make any network quantum-resistant.
+ 
+-The proof system is that of ark0-rescue `SPEC.md` v0.2 (version byte `0x02`; revision 3 changes only
+-the wording of revision 2), statement `0x01`: knowledge of `x` with `HMAC-SHA256(K, x || suffix) = y`.
++The proof system is that of ark0-rescue `SPEC.md` v0.2 (version byte `0x02`; revisions 3 and 4
++change only the wording of revision 2), statement `0x01`: knowledge of `x` with
++`HMAC-SHA256(K, x || suffix) = y`.
+ Its security rests on an argument in the classical random oracle model with a 128-bit target; its
+ security against quantum attackers is conjectured, not proven. It has had no external review. Two
+ reviews by AI models of the final version, on 2026-10-24, found no forgery, no malleability and no way
+@@ -32,11 +33,18 @@ The mempool takes rescue spends only when the checks are disabled for the next b
+ 
+ **Accepted risks.** For a test network, this build accepts as a recorded decision:
+ 
+-- strength at NIST category 1 against known quantum attacks: about `2^64` Grover iterations, for `Δ`
+-  or for a hidden seed of a proof (`SPEC.md` sections 13.5 and 13.6);
+-- security in the quantum random oracle model as a conjecture only;
+-- that a wallet's seed has at least 128 bits of entropy (`SPEC.md` section 13.1): a weaker seed makes
+-  the lane weaker than the proof system;
++- strength at NIST category 1 against known quantum attacks: about `2^63.5` Grover iterations for `Δ`
++  (against soundness) and about `2^64` for a hidden seed of a proof (against zero knowledge)
++  (`SPEC.md` sections 13.5 and 13.6);
++- that a published proof caps the seed `x`, and every key derived from `x`, at NIST category 1
++  against a quantum attacker: Grover search for a hidden leaf seed of the proof, about `2^64`
++  iterations, gives `x`, which without a proof costs about `2^128` Grover iterations from the
++  secret key `d` for a seed with 256 bits of min-entropy; classical attackers are not affected
++  (`SPEC.md` section 13.1);
++- security in the classical random oracle model as an argument only, not a formal proof, and in the
++  quantum random oracle model as a conjecture only;
++- that a wallet's seed has at least 128 bits of min-entropy (`SPEC.md` section 13.1): a weaker seed
++  makes the lane weaker than the proof system;
+ - no external review of the proof system or of its implementations.
+ 
+ A larger margin needs a larger security parameter, which the proof size does not allow.
+@@ -74,8 +82,8 @@ An element is a token exactly when: its first byte is `0x03`; `sid` is a registe
+ (only `0x01`); `1 <= |K| <= 64`, every byte of `K` in `0x20..0x7e`; `y` is 32 bytes and nothing
+ follows; and the element is not 64 or 65 bytes long, so `|K|` is neither 28 nor 29. The last
+ condition keeps every element that can be a valid BIP 340 signature from being a token. A token is
+-`|K| + 36` bytes; for the Ark-0 web wallet v1, `K = "ark0-wallet v1 schnorr"`, 58 bytes. There is
+-no error for a malformed token: it is not a token.
++`|K| + 36` bytes; for the Ark-0 web wallet v1, `K = "ark0-wallet v1 schnorr"`, `|K| = 22`,
++token = 58 bytes. There is no error for a malformed token: it is not a token.
+ 
+ The annex is exactly one record: `0x50`, the record type `0x01` ("P2MR rescue proof v1") and the
+ proof, with no length prefix. Spends that make no rescue check keep the annex semantics of BIP 341.
+@@ -233,8 +241,9 @@ whose witness has at least two elements, the last of which starts with `0x50 0x0
+ 
+ ## Wallets and operators
+ 
+-The node cannot check what follows; ark0-rescue `SPEC.md` section 12.1 item 4 requires it of every
+-rescue.
++The node cannot check what follows; ark0-rescue `SPEC.md` requires it of wallets and operators:
++section 12.1 item 4, with section 13.1 for post-quantum keys and section 13.3 for the prover and the
++use of a seed.
+ 
+ - Rescue all frozen outputs of a key together, in one transaction, so that none of them waits on the
+   freeze alone once `d` is public. A standard transaction holds at most three rescue inputs
+@@ -246,6 +255,10 @@ rescue.
+   a leaf of version `0xe0`, regardless of when the output was created.
+ - Never reuse the key, `d` or the seed on another network or protocol, and pay nothing more to `P`
+   once it is burned.
++- Derive post-quantum keys from an independent seed. A published rescue proof caps its seed, and
++  every key derived from it, at NIST category 1 against a quantum attacker (see "Accepted risks"
++  above), so a seed that has been used in a rescue proof derives no post-quantum keys (`SPEC.md`
++  section 13.1).
+ - Make a rescue only once the block that triggered the freeze has enough confirmations (the mempool
+   refuses it before the checks are disabled, [Policy](#policy) item 2), and do not extend a branch
+   that undoes that block: after such a reorganization `d` is public while the checks work again. A
+diff --git a/src/rescue/README.md b/src/rescue/README.md
+index e4a39c5..8e63e4f 100644
+--- a/src/rescue/README.md
++++ b/src/rescue/README.md
+@@ -9,11 +9,11 @@ a static library that holds the verifier and its C ABI only (`CMakeLists.txt`, h
+ 
+ | | |
+ |---|---|
+-| repository | ark0-rescue, branch `main` of its repository; internal until it is published. Its history was republished on 2026-10-24 under the project's author name, with every tree unchanged |
++| repository | [ark0-rescue](https://github.com/duncan0k/ark0-rescue), branch `main`. Its history was republished on 2026-10-24 under the project's author name, with every tree unchanged |
+ | commit | `3c90cd4f298beb0d52b3c8c8d82f29d3dbb714ba`, "rust: the fixture name without basename; narrow two descriptions" (2026-10-24), the reviewed crate: the republished `f5a2bc0`, with the same tree |
+ | directory | `rust/`, git tree `833d94e8fa20d46e4d1780ba2a18f64e95f707e5` |
+ | here | `voleith/`, all 53 files of that tree, unmodified |
+-| protocol | `SPEC.md` v0.2, revision 2 at that commit; revision 3 (wording only) at `39e8d35332501a10c8e676320194d2f8dbd9946c`. The vectors and the three implementations (Python, Rust, Go) of that repository agree on it |
++| protocol | `SPEC.md` v0.2, revision 2 at that commit; revision 3 (wording only) at `39e8d35332501a10c8e676320194d2f8dbd9946c`, revision 4 (wording only) at `0f31fa9e690fa7562d1cbe8c175874cf1c60641d`. The vectors and the three implementations (Python, Rust, Go) of that repository agree on it |
+ 
+ The crate has the cargo feature `prover`, on by default, which the node's build turns off
+ (`--no-default-features`): no prover code is compiled into the library. The crate's own
+@@ -104,8 +104,9 @@ Manifest only, never compiled:
+ | `zmij-1.0.23` | MIT |
+ 
+ `voleith` itself states no licence in its `Cargo.toml` and the ark0-rescue repository has no licence
+-file at that commit: it is the project's own code (duncan0k), used here under the MIT licence of this
+-tree. Every vendored package that is compiled may be used under MIT.
++file at that commit (later commits carry the MIT licence): it is the project's own code (duncan0k),
++used here under the MIT licence of this tree. Every vendored package that is compiled may be used
++under MIT.
+ 
+ The one vendored file with CR bytes is `generic-array`'s `src/lib.rs` (CRLF line endings), which
+ `git am` would turn into LF. `.gitattributes` keeps that package binary, so `format-patch` carries it
+-- 
+2.49.0.windows.1
+
