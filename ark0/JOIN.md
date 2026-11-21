@@ -294,7 +294,7 @@ The chain is small, so the first sync takes minutes rather than hours.
   Signet difficulty retargets against 90 s per block from height 8064
   Signet blocks need an ML-DSA-44 block signature from height 20000, by the key whose SHA256 is eee8548f51f25492de3ae430b7ce7ec549edfaa663b8f577f026ce0498fdd6ad
   Signet SLH-DSA block signature required from height 55000, public key SHA256 a64c10772542226abe2b1495b2576f50773d3725c5065f48abb5d4559fdef569
-  Signet block keys follow a key anchor from height 73000: anchor <txid:vout>, cold key SHA256 <hex>, anchor script <hex>, change delay 1920 to 20160 blocks, announce bit 6, landing bit 5
+  Signet block keys follow a key anchor from height 73000: anchor cf1d2338013a4698c2fd89a4b4c869738e359e29dbc3b89d9c13c4548f5e0082:0, cold key SHA256 0b182ee0161a35b37abda74a21b0fbf1baad0553e8a96dd200d87ee6a88fb48f, anchor script 52204f58036ac0d456d022db533294b188974be82d65a575ce9e97ef5769a6356830, change delay 1920 to 20160 blocks, announce bit 6, landing bit 5
   Signet derived magic (message start): 40e8e404
   P2MR consensus rules active from height 1
   P2MR ML-DSA-44 rules active from height 8600
