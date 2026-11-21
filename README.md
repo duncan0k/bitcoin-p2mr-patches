@@ -67,7 +67,7 @@ patches-m4r-killswitch/ 1 patch on top of patches-m4r/: the rescue lane's kill s
 patches-m4t/        10 further patches on top of patches-m4r/, the experimental M4-T series (leaf version 0xe2), on Ark-0 from height 55000 (see below)
 patches-m4b/        8 further patches on top of patches-m4t/, the experimental M4-B series (an SLH-DSA block signature) and the Ark-0 values of both, on Ark-0 from height 55000 (see below)
 patches-m5w/        12 further patches on top of patches-m4b/, the experimental standing leaf version 0xe4 (see below)
-patches-m5k/        44 further patches on top of patches-m5w/, the experimental M5-K series, block keys that follow a key anchor (see below)
+patches-m5k/        47 further patches on top of patches-m5w/, the experimental M5-K series, block keys that follow a key anchor (see below)
 SHA256SUMS          checksums of the patches
 SHA256SUMS-m05      checksums of the M0.5 patches
 SHA256SUMS-spacing  checksum of the retarget spacing patch
@@ -1106,18 +1106,19 @@ neither. On Ark-0 `H5` is 73000 (`ark0/NETWORK.md`, "Rule change at height 73000
 
 ## Experimental M5-K series (`patches-m5k/`)
 
-Forty-four patches, 0126 to 0169, applied right after `patches-m5w/` (`apply.sh` refuses to apply them
+Forty-seven patches, 0126 to 0172, applied right after `patches-m5w/` (`apply.sh` refuses to apply them
 after any other set).
-<!-- M5K-TBD: the count, here and under "Layout", and the range change when the patch with Ark-0's initial anchor joins the series. -->
 From a height they take the two post-quantum block keys, those of M2 and M4-B, from the chain instead of
 from the code: an output, the key anchor, stands for the keys in force, and a transaction that spends it
 with a signature by a cold key names the keys that replace them; the new keys land after a delay, when
 two blocks announce and confirm the change. The rule is a soft fork until the first block signed by a
 new key, which is a hard fork: a node without this series that checks that signature (one built with
 `patches-m2/` for a new ML-DSA-44 key, or with `patches-m4b/` for a new SLH-DSA key) stops at that
-block's parent. On Ark-0 the height is 73000, and patch `<n>` sets the initial anchor and the cold key,
-which turns the rule on at that height; without that patch the rule is off on Ark-0.
-<!-- M5K-TBD: the number of that patch. -->
+block's parent. On Ark-0 the height is 73000, and patch 0170 sets the initial anchor and the cold key,
+which turns the rule on at that height; without that patch the rule is off on Ark-0. The last two
+patches change no behavior: 0171 corrects a few sentences of `doc/signet-blockkeys.md` and brings
+`doc/signet-pqblock.md`, `doc/signet-slhblock.md` and two comments in line with these rules, and
+0172 aligns `doc/p2mr-rescue.md` with revision 4 of the rescue lane's specification.
 `ark0/NETWORK.md`, "Rule change at height 73000 (M5-W and M5-K)", describes the rule on Ark-0, and
 `doc/signet-blockkeys.md` in the patched tree specifies it; another custom signet gets it with
 `-signetblockkeys`, which needs `-signetpqblock`, `-signetslhblock` and `-signetslhdsa128s` as well.
@@ -1130,8 +1131,8 @@ that first starts on a chain state built by an earlier build rebuilds it from th
 
 Exported with `git format-patch --start-number 126` and checked with
 `(cd patches-m5k && sha256sum -b *.patch) > SHA256SUMS-m5k`. In the subject of each patch, `[PATCH n/m]`
-ends at the last number of the export it came from: 168 for 0126 to 0168, and 169 for 0169, which was
-exported on its own.
+ends at the last number of the export it came from: 168 for 0126 to 0168, while 0169 to 0172 were each
+exported on their own and end at their own number.
 
 ## Witness program (`witness/`)
 
