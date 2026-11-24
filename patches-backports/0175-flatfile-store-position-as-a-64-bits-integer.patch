@@ -1,0 +1,185 @@
+From a79ceaccdc3741f542f3ec6094315acc8114a310 Mon Sep 17 00:00:00 2001
+From: Antoine Poinsot <darosior@protonmail.com>
+Date: Mon, 19 Oct 2026 07:33:31 -0400
+Subject: [PATCH 175/177] flatfile: store position as a 64 bits integer
+
+This is the last field that is only bounded by the usage callers make of it
+(unlike the file number, for instance). Promoting it to a 64 bits integer also
+does not change on-disk representation since we serialize positions as varints.
+Therefore, widen them to prevent any possible future misuse.
+
+Github-Pull: #36669
+Rebased-From: 17556cb1f52fcbc807f65245101f72e8ec1573d8
+(cherry picked from commit d47e0d7e24b996ad685164e9ee9079fd6aef4bf7)
+---
+ src/chain.h             | 4 ++--
+ src/flatfile.cpp        | 8 ++++----
+ src/flatfile.h          | 4 ++--
+ src/kernel/chain.h      | 3 ++-
+ src/node/blockstorage.h | 4 ++--
+ src/streams.cpp         | 2 +-
+ src/streams.h           | 2 +-
+ src/util/fs_helpers.cpp | 4 ++--
+ src/util/fs_helpers.h   | 4 ++--
+ 9 files changed, 18 insertions(+), 17 deletions(-)
+
+diff --git a/src/chain.h b/src/chain.h
+index c27829208..a64fe703e 100644
+--- a/src/chain.h
++++ b/src/chain.h
+@@ -109,10 +109,10 @@ public:
+     int nFile GUARDED_BY(::cs_main){0};
+ 
+     //! Byte offset within blk?????.dat where this block's data is stored
+-    unsigned int nDataPos GUARDED_BY(::cs_main){0};
++    uint64_t nDataPos GUARDED_BY(::cs_main){0};
+ 
+     //! Byte offset within rev?????.dat where this block's undo data is stored
+-    unsigned int nUndoPos GUARDED_BY(::cs_main){0};
++    uint64_t nUndoPos GUARDED_BY(::cs_main){0};
+ 
+     //! (memory only) Total amount of work (expected number of hashes) in the chain up to and including this block
+     arith_uint256 nChainWork{};
+diff --git a/src/flatfile.cpp b/src/flatfile.cpp
+index 056fb9c1f..ded9182e4 100644
+--- a/src/flatfile.cpp
++++ b/src/flatfile.cpp
+@@ -59,11 +59,11 @@ size_t FlatFileSeq::Allocate(const FlatFilePos& pos, size_t add_size, bool& out_
+ {
+     out_of_space = false;
+ 
+-    unsigned int n_old_chunks = (pos.nPos + m_chunk_size - 1) / m_chunk_size;
+-    unsigned int n_new_chunks = (pos.nPos + add_size + m_chunk_size - 1) / m_chunk_size;
++    uint64_t n_old_chunks = (pos.nPos + m_chunk_size - 1) / m_chunk_size;
++    uint64_t n_new_chunks = (pos.nPos + add_size + m_chunk_size - 1) / m_chunk_size;
+     if (n_new_chunks > n_old_chunks) {
+-        size_t old_size = pos.nPos;
+-        size_t new_size = n_new_chunks * m_chunk_size;
++        uint64_t old_size = pos.nPos;
++        uint64_t new_size = n_new_chunks * m_chunk_size;
+         size_t inc_size = new_size - old_size;
+ 
+         if (CheckDiskSpace(m_dir, inc_size)) {
+diff --git a/src/flatfile.h b/src/flatfile.h
+index 6cdf22ffa..e1cd09a64 100644
+--- a/src/flatfile.h
++++ b/src/flatfile.h
+@@ -14,13 +14,13 @@
+ struct FlatFilePos
+ {
+     int32_t nFile{-1};
+-    uint32_t nPos{0};
++    uint64_t nPos{0};
+ 
+     SERIALIZE_METHODS(FlatFilePos, obj) { READWRITE(VARINT_MODE(obj.nFile, VarIntMode::NONNEGATIVE_SIGNED), VARINT(obj.nPos)); }
+ 
+     FlatFilePos() = default;
+ 
+-    FlatFilePos(int32_t nFileIn, uint32_t nPosIn)
++    FlatFilePos(int32_t nFileIn, uint64_t nPosIn)
+         : nFile{nFileIn},
+           nPos{nPosIn}
+     {}
+diff --git a/src/kernel/chain.h b/src/kernel/chain.h
+index 5afa51f4d..3978614de 100644
+--- a/src/kernel/chain.h
++++ b/src/kernel/chain.h
+@@ -7,6 +7,7 @@
+ 
+ #include <attributes.h>
+ 
++#include <cstdint>
+ #include <iostream>
+ 
+ class CBlock;
+@@ -21,7 +22,7 @@ struct BlockInfo {
+     const uint256* prev_hash = nullptr;
+     int height = -1;
+     int file_number = -1;
+-    unsigned data_pos = 0;
++    uint64_t data_pos = 0;
+     const CBlock* data = nullptr;
+     const CBlockUndo* undo_data = nullptr;
+     // The maximum time in the chain up to and including this block.
+diff --git a/src/node/blockstorage.h b/src/node/blockstorage.h
+index b8279e850..1441b8b8e 100644
+--- a/src/node/blockstorage.h
++++ b/src/node/blockstorage.h
+@@ -58,8 +58,8 @@ class CBlockFileInfo
+ {
+ public:
+     uint32_t nBlocks{};      //!< number of blocks stored in file
+-    uint32_t nSize{};        //!< number of used bytes of block file
+-    uint32_t nUndoSize{};    //!< number of used bytes in the undo file
++    uint64_t nSize{};        //!< number of used bytes of block file
++    uint64_t nUndoSize{};    //!< number of used bytes in the undo file
+     uint32_t nHeightFirst{}; //!< lowest height of block in file
+     uint32_t nHeightLast{};  //!< highest height of block in file
+     uint64_t nTimeFirst{};   //!< earliest time of block in file
+diff --git a/src/streams.cpp b/src/streams.cpp
+index e38b95929..5d0fae68f 100644
+--- a/src/streams.cpp
++++ b/src/streams.cpp
+@@ -131,7 +131,7 @@ bool AutoFile::Commit()
+     return ::FileCommit(m_file);
+ }
+ 
+-bool AutoFile::Truncate(unsigned size)
++bool AutoFile::Truncate(uint64_t size)
+ {
+     m_was_written = true;
+     return ::TruncateFile(m_file, size);
+diff --git a/src/streams.h b/src/streams.h
+index f70adcf74..05b65cf35 100644
+--- a/src/streams.h
++++ b/src/streams.h
+@@ -444,7 +444,7 @@ public:
+     bool Commit();
+ 
+     /** Wrapper around TruncateFile(). */
+-    bool Truncate(unsigned size);
++    bool Truncate(uint64_t size);
+ 
+     //! Write a mutable buffer more efficiently than write(), obfuscating the buffer in-place.
+     void write_buffer(std::span<std::byte> src);
+diff --git a/src/util/fs_helpers.cpp b/src/util/fs_helpers.cpp
+index e7780d743..2d3459417 100644
+--- a/src/util/fs_helpers.cpp
++++ b/src/util/fs_helpers.cpp
+@@ -141,7 +141,7 @@ void DirectoryCommit(const fs::path& dirname)
+ #endif
+ }
+ 
+-bool TruncateFile(FILE* file, unsigned int length)
++bool TruncateFile(FILE* file, uint64_t length)
+ {
+ #if defined(WIN32)
+     return _chsize(_fileno(file), length) == 0;
+@@ -178,7 +178,7 @@ int RaiseFileDescriptorLimit(int nMinFD)
+  * this function tries to make a particular range of a file allocated (corresponding to disk space)
+  * it is advisory, and the range specified in the arguments will never contain live data
+  */
+-void AllocateFileRange(FILE* file, unsigned int offset, unsigned int length)
++void AllocateFileRange(FILE* file, uint64_t offset, unsigned int length)
+ {
+ #if defined(WIN32)
+     // Windows-specific version
+diff --git a/src/util/fs_helpers.h b/src/util/fs_helpers.h
+index d39ae115c..2d6cc388e 100644
+--- a/src/util/fs_helpers.h
++++ b/src/util/fs_helpers.h
+@@ -43,9 +43,9 @@ bool FileCommit(FILE* file);
+  */
+ void DirectoryCommit(const fs::path& dirname);
+ 
+-bool TruncateFile(FILE* file, unsigned int length);
++bool TruncateFile(FILE* file, uint64_t length);
+ int RaiseFileDescriptorLimit(int nMinFD);
+-void AllocateFileRange(FILE* file, unsigned int offset, unsigned int length);
++void AllocateFileRange(FILE* file, uint64_t offset, unsigned int length);
+ 
+ /**
+  * Rename src to dest.
+-- 
+2.43.0
+

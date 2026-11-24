@@ -1,0 +1,127 @@
+From be67c94d27c9bce02c97c31333487aea273ec54f Mon Sep 17 00:00:00 2001
+From: Antoine Poinsot <mail@antoinep.com>
+Date: Tue, 20 Oct 2026 11:27:42 -0400
+Subject: [PATCH 176/177] flatfile: use 64-bit file positioning syscalls in
+ Windows
+
+Github-Pull: #36669
+Rebased-From: 48092a9042d8fcfd6bb7ae5911a1d53b8746d546
+(cherry picked from commit 307fbeeaf44487742eb12697e3812965ed4bd8b6)
+---
+ src/flatfile.cpp        |  2 +-
+ src/streams.cpp         |  6 +++---
+ src/util/fs_helpers.cpp |  4 ++--
+ src/util/fs_helpers.h   | 31 +++++++++++++++++++++++++++++++
+ 4 files changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/src/flatfile.cpp b/src/flatfile.cpp
+index ded9182e4..d61649624 100644
+--- a/src/flatfile.cpp
++++ b/src/flatfile.cpp
+@@ -45,7 +45,7 @@ FILE* FlatFileSeq::Open(const FlatFilePos& pos, bool read_only) const
+         LogError("Unable to open file %s", fs::PathToString(path));
+         return nullptr;
+     }
+-    if (pos.nPos && fseek(file, pos.nPos, SEEK_SET)) {
++    if (pos.nPos && FileSeek64(file, pos.nPos, SEEK_SET)) {
+         LogError("Unable to seek to position %u of %s", pos.nPos, fs::PathToString(path));
+         if (fclose(file) != 0) {
+             LogError("Unable to close file %s", fs::PathToString(path));
+diff --git a/src/streams.cpp b/src/streams.cpp
+index 5d0fae68f..b444c126c 100644
+--- a/src/streams.cpp
++++ b/src/streams.cpp
+@@ -13,7 +13,7 @@
+ AutoFile::AutoFile(std::FILE* file, const Obfuscation& obfuscation) : m_file{file}, m_obfuscation{obfuscation}
+ {
+     if (!IsNull()) {
+-        auto pos{std::ftell(m_file)};
++        auto pos{FileTell64(m_file)};
+         if (pos >= 0) m_position = pos;
+     }
+ }
+@@ -35,7 +35,7 @@ void AutoFile::seek(int64_t offset, int origin)
+     if (IsNull()) {
+         throw std::ios_base::failure("AutoFile::seek: file handle is nullptr");
+     }
+-    if (std::fseek(m_file, offset, origin) != 0) {
++    if (FileSeek64(m_file, offset, origin) != 0) {
+         throw std::ios_base::failure(feof() ? "AutoFile::seek: end of file" : "AutoFile::seek: fseek failed");
+     }
+     if (origin == SEEK_SET) {
+@@ -43,7 +43,7 @@ void AutoFile::seek(int64_t offset, int origin)
+     } else if (origin == SEEK_CUR && m_position.has_value()) {
+         *m_position += offset;
+     } else {
+-        int64_t r{std::ftell(m_file)};
++        int64_t r{FileTell64(m_file)};
+         if (r < 0) {
+             throw std::ios_base::failure("AutoFile::seek: ftell failed");
+         }
+diff --git a/src/util/fs_helpers.cpp b/src/util/fs_helpers.cpp
+index 2d3459417..c1c202e4b 100644
+--- a/src/util/fs_helpers.cpp
++++ b/src/util/fs_helpers.cpp
+@@ -144,7 +144,7 @@ void DirectoryCommit(const fs::path& dirname)
+ bool TruncateFile(FILE* file, uint64_t length)
+ {
+ #if defined(WIN32)
+-    return _chsize(_fileno(file), length) == 0;
++    return _chsize_s(_fileno(file), length) == 0;
+ #else
+     return ftruncate(fileno(file), length) == 0;
+ #endif
+@@ -213,7 +213,7 @@ void AllocateFileRange(FILE* file, uint64_t offset, unsigned int length)
+     // Fallback version
+     // TODO: just write one byte per block
+     static const char buf[65536] = {};
+-    if (fseek(file, offset, SEEK_SET)) {
++    if (FileSeek64(file, offset, SEEK_SET)) {
+         return;
+     }
+     while (length > 0) {
+diff --git a/src/util/fs_helpers.h b/src/util/fs_helpers.h
+index 2d6cc388e..81fae0e1b 100644
+--- a/src/util/fs_helpers.h
++++ b/src/util/fs_helpers.h
+@@ -44,6 +44,37 @@ bool FileCommit(FILE* file);
+ void DirectoryCommit(const fs::path& dirname);
+ 
+ bool TruncateFile(FILE* file, uint64_t length);
++
++/**
++ * 64-bit-clean file positioning.
++ *
++ * The wrapper is necessary for Windows, because `long` is only 32 bits there,
++ * even in 64-bit builds (LLP64).
++ */
++inline int FileSeek64(FILE* file, int64_t offset, int origin)
++{
++#if defined(WIN32)
++    return _fseeki64(file, offset, origin);
++#else
++    return std::fseek(file, offset, origin);
++#endif
++}
++
++/**
++ * 64-bit-clean file positioning.
++ *
++ * The wrapper is necessary for Windows, because `long` is only 32 bits there,
++ * even in 64-bit builds (LLP64).
++ */
++inline int64_t FileTell64(FILE* file)
++{
++#if defined(WIN32)
++    return _ftelli64(file);
++#else
++    return std::ftell(file);
++#endif
++}
++
+ int RaiseFileDescriptorLimit(int nMinFD);
+ void AllocateFileRange(FILE* file, uint64_t offset, unsigned int length);
+ 
+-- 
+2.43.0
+

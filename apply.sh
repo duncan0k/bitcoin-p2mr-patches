@@ -8,10 +8,11 @@
 # series). Each is checked against its checksum file first (SHA256SUMS for patches/,
 # SHA256SUMS-<name> for patches-<name>/). M4-T and M4-B are both built on M4-R, M4-B on top of
 # M4-T: patches-m4b/ is applied only right after patches-m4t/, patches-m5w/ only right after
-# patches-m4b/, and patches-m5k/ only right after patches-m5w/. The whole tree with all of them:
+# patches-m4b/, patches-m5k/ only right after patches-m5w/, and patches-backports/ only right
+# after patches-m5k/. The full series, with upstream security backports last:
 #
 #   SERIES="patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 \
-#           patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k" bash apply.sh
+#           patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k patches-backports" bash apply.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +24,7 @@ BASE_COMMIT="9be056a"
 # "patches" or "patches-<name>" in lower-case letters, digits and hyphens, with no slash and no
 # dot, so that "./patches-m4b" or "patches-m4b/" cannot name M4-B past the order check;
 # patches-m4b comes right after patches-m4t, patches-m5w right after patches-m4b, and patches-m5k
-# right after patches-m5w.
+# right after patches-m5w, and patches-backports right after patches-m5k.
 SERIES="${SERIES:-patches}"
 previous=""
 for dir in $SERIES; do
@@ -41,6 +42,10 @@ for dir in $SERIES; do
   fi
   if [ "$dir" = "patches-m5k" ] && [ "$previous" != "patches-m5w" ]; then
     echo "patches-m5k/ applies on top of patches-m5w/ only: list patches-m5w right before it" >&2
+    exit 1
+  fi
+  if [ "$dir" = "patches-backports" ] && [ "$previous" != "patches-m5k" ]; then
+    echo "patches-backports/ applies on top of patches-m5k/ only: list patches-m5k right before it" >&2
     exit 1
   fi
   previous="$dir"
