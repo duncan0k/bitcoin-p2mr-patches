@@ -28,7 +28,9 @@ series in `patches-m5w/` and the M5-K series in `patches-m5k/`, which from
 height 73000 run P2MR leaves of version `0xe4`, whose elliptic curve and
 ML-DSA-44 signature checks each stop working once a designated output is spent,
 and take the two post-quantum block keys from the chain, where the operator can
-replace them; see "Rule change at height 73000 (M5-W and M5-K)".
+replace them; see "Rule change at height 73000 (M5-W and M5-K)". That build
+also carries `patches-backports/`, five commits from Bitcoin Core's 31.x branch
+that fix four published vulnerabilities; they change no consensus rule.
 
 It exists to answer one question with evidence rather than assertion: *do these
 rules actually hold on a running chain?* The material in this directory lets

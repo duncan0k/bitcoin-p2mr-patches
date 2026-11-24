@@ -55,18 +55,19 @@ Before you start:
 
 A stock Bitcoin Core cannot follow Ark-0. It does not enforce the P2MR rules, and it rejects the block at
 height 8064, because from that height Ark-0 retargets its difficulty against 90 seconds per block (see
-"Parameters" in `NETWORK.md`). The node this guide describes is Bitcoin Core v31.1 with twelve patch
+"Parameters" in `NETWORK.md`). The node this guide describes is Bitcoin Core v31.1 with thirteen patch
 sets: the consensus series in `patches/`, the wallet series in `patches-m05/` (section 4 uses it), the
 retarget patch in `patches-spacing/`, the M1 series in `patches-m1/`, the M2 series in `patches-m2/`, the
 M3 series in `patches-m3/`, the M4-S series in `patches-m4/`, the M4-R series in `patches-m4r/`, the
-M4-T series in `patches-m4t/`, the M4-B series in `patches-m4b/`, the M5-W series in `patches-m5w/` and
-the M5-K series in `patches-m5k/`, applied in that order. Since 2026-11-16 the operator's nodes have
-run the first ten; they move to all twelve before height 73000. You can take the build with all
-twelve prebuilt, as binaries or as a container image, or build it yourself; the rest of this guide
-works the same with either.
+M4-T series in `patches-m4t/`, the M4-B series in `patches-m4b/`, the M5-W series in `patches-m5w/`, the
+M5-K series in `patches-m5k/` and the security fixes from Bitcoin Core's 31.x branch in
+`patches-backports/`, applied in that order. Since 2026-11-16 the operator's nodes have run the first
+ten; they move to all thirteen before height 73000. You can take the build with all thirteen prebuilt,
+as binaries or as a container image, or build it yourself; the rest of this guide works the same with
+either.
 
 On Windows, macOS and Linux there is a way without commands: the witness program of the release
-`<witness release>` (released `<witness release date>`) runs a build of the node with all twelve
+`<witness release>` (released `<witness release date>`) runs a build of the node with all thirteen
 patch sets and shows what that node reports (`witness/README.md`). Release 0.4.0 runs a build with
 the ten patch sets up to `patches-m4b/`. Release 0.3.0 runs a build with the eight patch sets up to
 `patches-m4r/`, which checks neither M4-T nor M4-B. Neither release checks M5-W or M5-K, and both
@@ -79,7 +80,7 @@ not cover the witness program.
 ### Prebuilt binaries or image
 
 The release [`ark0-node-m5`](https://github.com/duncan0k/bitcoin-p2mr-patches/releases/tag/ark0-node-m5)
-has the binaries for x86_64 Linux, built from all twelve patch sets, `SHA256SUMS` and its signature
+has the binaries for x86_64 Linux, built from all thirteen patch sets, `SHA256SUMS` and its signature
 `SHA256SUMS.asc`. Download the three into an empty directory, with the release key from this
 repository, and check the signature:
 
@@ -123,7 +124,8 @@ Wherever this guide says `./build/bin/`, use `ark0-node-m5/bin/` instead. The ar
 reports `v31.1.0` and does not name the patch sets; section 3 shows how to check which rules a
 node has. The release before, `ark0-node-m4tb`, has the build with the first ten patch sets: it
 keeps following Ark-0 past height 73000 without checking M5-W or M5-K, and stops at the first block
-signed by a new key.
+signed by a new key. `ark0-node-m5` also has Bitcoin Core's fixes for four published vulnerabilities,
+in `patches-backports/`; `ark0-node-m4tb` does not.
 
 The image is `ghcr.io/duncan0k/ark0-node`, also for x86_64, with the libraries in it. Pull it by
 its digest, the hash on the line of `SHA256SUMS` that names `ark0-node-m5-image-manifest.json`, so
@@ -170,13 +172,15 @@ git clone --branch v31.1 --depth 1 https://github.com/bitcoin/bitcoin.git
 (cd bitcoin-p2mr-patches/patches-m4b && sha256sum -c ../SHA256SUMS-m4b)
 (cd bitcoin-p2mr-patches/patches-m5w && sha256sum -c ../SHA256SUMS-m5w)
 (cd bitcoin-p2mr-patches/patches-m5k && sha256sum -c ../SHA256SUMS-m5k)
+(cd bitcoin-p2mr-patches/patches-backports && sha256sum -c ../SHA256SUMS-backports)
 cd bitcoin
 git am ../bitcoin-p2mr-patches/patches/*.patch ../bitcoin-p2mr-patches/patches-m05/*.patch \
        ../bitcoin-p2mr-patches/patches-spacing/*.patch ../bitcoin-p2mr-patches/patches-m1/*.patch \
        ../bitcoin-p2mr-patches/patches-m2/*.patch ../bitcoin-p2mr-patches/patches-m3/*.patch \
        ../bitcoin-p2mr-patches/patches-m4/*.patch ../bitcoin-p2mr-patches/patches-m4r/*.patch \
        ../bitcoin-p2mr-patches/patches-m4t/*.patch ../bitcoin-p2mr-patches/patches-m4b/*.patch \
-       ../bitcoin-p2mr-patches/patches-m5w/*.patch ../bitcoin-p2mr-patches/patches-m5k/*.patch
+       ../bitcoin-p2mr-patches/patches-m5w/*.patch ../bitcoin-p2mr-patches/patches-m5k/*.patch \
+       ../bitcoin-p2mr-patches/patches-backports/*.patch
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DENABLE_WALLET=ON -DBUILD_GUI=OFF -DWITH_ZMQ=OFF -DENABLE_IPC=OFF
 cmake --build build -j"$(nproc)"
 ```
@@ -205,8 +209,8 @@ version `0xe2` or check the SLH-DSA block signature. `patches-m4b/` applies only
 `patches-m4t/`. One built without `patches-m5w/` and `patches-m5k/`, as this guide described until
 M5, follows it too and checks neither rule, but if it has `patches-m2/` only up to the first block
 signed by a new key: there every such build stops, whatever else this paragraph says of it.
-`patches-m5w/` applies only right after `patches-m4b/`, and `patches-m5k/` only right after
-`patches-m5w/`.
+`patches-m5w/` applies only right after `patches-m4b/`, `patches-m5k/` only right after `patches-m5w/`,
+and `patches-backports/` only right after `patches-m5k/`.
 
 ### Upgrading a node that already follows Ark-0
 
@@ -357,7 +361,7 @@ include. A node built from `patches/` and `patches-spacing/` alone, as this guid
 lacks it. Rebuild such a node in the `bitcoin/` clone from section 1: update your clone of this
 repository with `git -C ../bitcoin-p2mr-patches pull`, run `git am --abort` if an earlier `git am`
 stopped halfway, then `git reset --hard v31.1` (it discards any change of your own in that clone),
-check all twelve sets from there as section 1 does, with `../bitcoin-p2mr-patches/` in place of
+check all thirteen sets from there as section 1 does, with `../bitcoin-p2mr-patches/` in place of
 `bitcoin-p2mr-patches/`, and run its `git am` line and `cmake --build build -j"$(nproc)"`. Then stop
 the node with `./build/bin/bitcoin-cli stop`, wait until it has exited, and start it again with
 `./build/bin/bitcoind -daemonwait` (both with your `-datadir`, if you use one); it keeps its blocks,
@@ -525,8 +529,9 @@ do first.
   lacks a block that announced new keys, and it asks for the blocks after that block only once it has
   stored it. If this lasts, check the connections to the public nodes with `getpeerinfo`.
 - **`git am` stops in `patches-m4b/`:** apply `patches-m4t/` right before it, as section 1 does.
-- **`git am` stops in `patches-m5w/` or `patches-m5k/`:** apply `patches-m5w/` right after
-  `patches-m4b/`, and `patches-m5k/` right after it, as section 1 does.
+- **`git am` stops in `patches-m5w/`, `patches-m5k/` or `patches-backports/`:** apply `patches-m5w/`
+  right after `patches-m4b/`, `patches-m5k/` right after it and `patches-backports/` right after
+  `patches-m5k/`, as section 1 does.
 - **A prebuilt binary does not start**, saying that `GLIBC_2.39` or `GLIBCXX_3.4.32` is not found or
   that `libevent_core-2.1.so.7` cannot be opened: the system is older than the binaries need, or the
   libraries are missing (section 1). Install them, or use the image or a build from source.

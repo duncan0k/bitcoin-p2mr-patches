@@ -68,6 +68,7 @@ patches-m4t/        10 further patches on top of patches-m4r/, the experimental 
 patches-m4b/        8 further patches on top of patches-m4t/, the experimental M4-B series (an SLH-DSA block signature) and the Ark-0 values of both, on Ark-0 from height 55000 (see below)
 patches-m5w/        12 further patches on top of patches-m4b/, the experimental standing leaf version 0xe4 (see below)
 patches-m5k/        47 further patches on top of patches-m5w/, the experimental M5-K series, block keys that follow a key anchor (see below)
+patches-backports/  5 further patches on top of patches-m5k/, commits from Bitcoin Core's 31.x branch that fix four published vulnerabilities (see below)
 SHA256SUMS          checksums of the patches
 SHA256SUMS-m05      checksums of the M0.5 patches
 SHA256SUMS-spacing  checksum of the retarget spacing patch
@@ -80,6 +81,7 @@ SHA256SUMS-m4t      checksums of the M4-T patches
 SHA256SUMS-m4b      checksums of the M4-B patches
 SHA256SUMS-m5w      checksums of the patches of leaf version 0xe4
 SHA256SUMS-m5k      checksums of the M5-K patches
+SHA256SUMS-backports checksums of the upstream fixes
 apply.sh            clone v31.1, verify, apply the consensus series (or the sets SERIES names, in order), build, run the core tests
 ark0/               evidence pack and joining guide for the experimental custom signet (see below)
 contrib/k3s/        build, test and run the series inside a k3s cluster
@@ -96,9 +98,9 @@ witness/            Ark0Witness, a small program for watching Ark-0 and its M3 a
 
 ```bash
 bash apply.sh            # clone, patch, build and test in ./bitcoin
-# every set up to M5-W and M5-K, in this order (M4-B, M5-W and M5-K each only right after the set before):
+# every set up to the upstream fixes, in this order (M4-B, M5-W, M5-K and the fixes each only right after the set before):
 SERIES="patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 \
-patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k" bash apply.sh
+patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k patches-backports" bash apply.sh
 # or by hand:
 git clone --branch v31.1 --depth 1 https://github.com/bitcoin/bitcoin.git && cd bitcoin
 git am ../bitcoin-p2mr-patches/patches/*.patch
@@ -1026,7 +1028,7 @@ Their SHA-256:
 
 ## Prebuilt node
 
-The release `ark0-node-m5` of this repository carries the build with all twelve patch sets, to which the
+The release `ark0-node-m5` of this repository carries the build with all thirteen patch sets, to which the
 Ark-0 nodes move before height 73000: the five binaries for x86_64 Linux in an archive,
 `ark0-node-m5-x86_64-linux-gnu.tar.gz`, and the same build as a container image,
 `ghcr.io/duncan0k/ark0-node`, to be pulled by its digest. Its `SHA256SUMS` lists the archive, the
@@ -1062,7 +1064,7 @@ Intel, and `bitcoind` for 64-bit Linux with glibc 2.35 or later, on x86_64 and o
 `ark0-witness-0.2.0` each build is the M3 node, Bitcoin Core v31.1 with the six patch sets at the tag
 `ark0-node-m3`; in `ark0-witness-0.3.0`, the M4-R node, with the eight patch sets at the tag
 `ark0-node-m4r`; in `ark0-witness-0.4.0`, the node with the first ten patch sets at the tag
-`ark0-node-m4tb`; `ark0/JOIN.md`, section 1, names the release with all twelve. Each is cross-compiled
+`ark0-node-m4tb`; `ark0/JOIN.md`, section 1, names the release with all thirteen. Each is cross-compiled
 with Core's own depends system by a script that stops unless Core and this repository are at the commits
 it names. For the rescue verifier of `patches-m4r/`,
 `contrib/windows/build.sh` and `contrib/cross/build.sh` install Rust 1.97.0 from static.rust-lang.org,
@@ -1134,6 +1136,27 @@ Exported with `git format-patch --start-number 126` and checked with
 ends at the last number of the export it came from: 168 for 0126 to 0168, while 0169 to 0172 were each
 exported on their own and end at their own number.
 
+## Upstream security fixes (`patches-backports/`)
+
+Five patches, 0173 to 0177, applied right after `patches-m5k/` (`apply.sh` refuses to apply them after
+any other set). They are five commits of Bitcoin Core's 31.x branch, picked unchanged: each keeps its
+author and message and ends with a line that names the commit it was picked from. They fix four
+published vulnerabilities, which upstream fixed in 31.2 and 31.3, and change no consensus rule. The base
+is still v31.1.
+
+| Patch | Subject | CVE | Commit on the 31.x branch | Upstream release |
+|---|---|---|---|---|
+| 0173 | sock: align exception monitoring between poll() and select() backends | CVE-2026-117350 | `9918ecdc0677057abcdc8dc3481f3ac7a21cc70f` | 31.2 |
+| 0174 | net: enforce timeout interval for paused send peers | CVE-2026-117349 | `18f8c1695ef555240bbf9697b26aea8f8351157f` | 31.2 |
+| 0175 | flatfile: store position as a 64 bits integer | CVE-2026-117346 | `d47e0d7e24b996ad685164e9ee9079fd6aef4bf7` | 31.2 |
+| 0176 | flatfile: use 64-bit file positioning syscalls in Windows | CVE-2026-117346 | `307fbeeaf44487742eb12697e3812965ed4bd8b6` | 31.2 |
+| 0177 | net_processing: process unique tx INVs only | CVE-2026-117348 | `eeb3e249ebd0e72c8365995525ef1328572b5dd7` | 31.3 |
+
+0173 changes only the `select()` path of `Sock::WaitMany`. Builds for Linux use `poll()` and do not
+compile that path; builds for Windows and macOS, like those of the witness program, do. Exported with
+`git format-patch --start-number 173` and checked with
+`(cd patches-backports && sha256sum -b *.patch) > SHA256SUMS-backports`.
+
 ## Witness program (`witness/`)
 
 Ark0Witness is a small program for Windows 10 and 11, macOS 14 and later and 64-bit Linux that runs the
@@ -1143,7 +1166,7 @@ elliptic curve signatures in leaves of version `0xe0` are still accepted; from r
 55000 and the three lattice tripwires of M4-T, and, once the next block is under M4-T, whether ML-DSA-44
 signatures in leaves of version `0xe2` are still accepted. It can also have the node judge a raw
 transaction with `testmempoolaccept`; the transaction is never broadcast. `ark0/JOIN.md`, section 1,
-names the release that runs the build with all twelve patch sets, which checks M5-W and M5-K from height
+names the release that runs the build with all thirteen patch sets, which checks M5-W and M5-K from height
 73000. The release
 `ark0-witness-0.4.0` runs the build with the first ten patch sets, which checks M4-T and M4-B from height
 55000.
