@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-compile the Ark-0 node for Windows (x86_64-w64-mingw32), as root in a fresh ubuntu:24.04 container
-# or machine: Bitcoin Core v31.1 (9be056a) with the twelve patch sets up to the M5-K series (patches-m5k)
+# or machine: Bitcoin Core v31.1 (9be056a) with thirteen patch sets through patches-backports
 # applied as JOIN.md applies them, built with Core's own depends system and its CMake toolchain file
 # (doc/build-windows.md), and the rescue verifier of patches-m4r with the Rust toolchain that series pins.
 # PATCH_REPO and PATCH_TAG override the public patch repository and release tag.
@@ -26,9 +26,9 @@ CORE_COMMIT=9be056a8a72b624dae9623b2f7bded92c2a21c91
 PATCH_REPO="${PATCH_REPO:-https://github.com/duncan0k/bitcoin-p2mr-patches.git}"
 PATCH_TAG="${PATCH_TAG:-TBD-m5-release-tag}"
 PATCH_COMMIT=TBD-m5-release-commit
-PATCH_SETS=(patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k)
-# The tree the patch sets give on top of CORE_COMMIT: the reviewed series (0001-0094 and 0096-0168).
-SERIES_TREE=TBD-m5-series-tree
+PATCH_SETS=(patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k patches-backports)
+# The tree the patch sets give on top of CORE_COMMIT: the reviewed series (0001-0094 and 0096-0177).
+SERIES_TREE=ebf0aa6c6bf59226d75d34186b0146da5a164bf0
 HOST_TRIPLET=x86_64-w64-mingw32
 RUST_VERSION=1.97.0
 RUST_TARGET=x86_64-pc-windows-gnu

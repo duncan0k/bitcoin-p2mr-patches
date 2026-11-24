@@ -34,9 +34,9 @@ export PIN_CALLS="$scratch/calls"
 check_path="$scratch/bin:$PATH"
 public_repo=https://github.com/duncan0k/bitcoin-p2mr-patches.git
 test_commit=0123456789abcdef0123456789abcdef01234567
-test_tree=89abcdef0123456789abcdef0123456789abcdef
+expected_tree=ebf0aa6c6bf59226d75d34186b0146da5a164bf0
 test_tag=test-release
-patch_sets='patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k'
+patch_sets='patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k patches-backports'
 
 # Fill only the release pins in scratch copies; keep the override expressions intact.
 fill_pins() {
@@ -44,14 +44,13 @@ fill_pins() {
     while IFS= read -r line; do
         line="${line//TBD-m5-release-tag/$test_tag}"
         line="${line//TBD-m5-release-commit/$test_commit}"
-        line="${line//TBD-m5-series-tree/$test_tree}"
         printf '%s\n' "$line"
     done < "$1" > "$2"
 }
 check_output() {
     local expected
     expected="$(printf 'PATCH_REPO=%s\nPATCH_TAG=%s\nPATCH_COMMIT=%s\nPATCH_SETS=%s\nSERIES_TREE=%s\n' \
-        "$2" "$3" "$test_commit" "$patch_sets" "$test_tree")"
+        "$2" "$3" "$test_commit" "$patch_sets" "$expected_tree")"
     [ "$(cat "$1")" = "$expected" ] || fail "unexpected check output: $(cat "$1")"
 }
 for target in windows cross; do
@@ -61,12 +60,9 @@ for target in windows cross; do
     [ "$target" != windows ] || phases+=(full)
     for phase in "${phases[@]}"; do
         refuses env -u PATCH_REPO -u PATCH_TAG PATH="$check_path" PHASE="$phase" bash "$script"
-        for diagnostic in 'invalid PATCH_COMMIT: TBD-m5-release-commit' \
-                          'invalid SERIES_TREE: TBD-m5-series-tree' \
-                          'invalid PATCH_TAG: TBD-m5-release-tag' \
-                          'The pins are filled from the M5 release candidate.'; do
-            contains_line "$scratch/refusal.log" "$diagnostic" || fail "$target/$phase lacks $diagnostic"
-        done
+        expected_refusal=$'invalid PATCH_COMMIT: TBD-m5-release-commit\ninvalid PATCH_TAG: TBD-m5-release-tag\nThe pins are filled from the M5 release candidate.'
+        [ "$(cat "$scratch/refusal.log")" = "$expected_refusal" ] \
+            || fail "$target/$phase has unexpected refusal output: $(cat "$scratch/refusal.log")"
         no_calls
     done
     ok "$target: placeholders refused before external commands in every supported phase"
