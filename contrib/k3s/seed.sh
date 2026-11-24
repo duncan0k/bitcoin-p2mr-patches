@@ -35,7 +35,7 @@ seed_from_host() {
 mkdir -p "$upload/patches/master" "$upload/imgctx/builder" "$upload/imgctx/node"
 cp -a "$REPO_ROOT/patches/." "$upload/patches/master/"
 cp "$REPO_ROOT/SHA256SUMS" "$upload/patches/master/"
-for set_name in m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b m5w m5k; do
+for set_name in m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b m5w m5k backports; do
     if [ -d "$REPO_ROOT/patches-$set_name" ]; then
         log "preparing patch set $set_name"
         mkdir -p "$upload/patches/$set_name"

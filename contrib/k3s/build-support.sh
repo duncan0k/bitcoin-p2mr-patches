@@ -965,7 +965,7 @@ check_seed_inputs() (
 # same-content skip, including removal of a series absent from this checkout.
 seed_workspace_locked() {
     local root="$1" replace="$2" incoming="$3" set_name dest wanted
-    for set_name in master m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b m5w m5k; do
+    for set_name in master m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b m5w m5k backports; do
         dest="$root/patches/$set_name"
         wanted="$incoming/patches/$set_name"
         check_publish_paths "$dest" "$wanted" || return 1
@@ -982,7 +982,7 @@ seed_workspace_locked() {
     seed_node_dockerfile_locked "$root" "$replace" \
         < "$incoming/imgctx/node/Dockerfile.node" || return 1
     mkdir -p -- "$root/imgctx/node/bin" "$root/img" || return 1
-    for set_name in master m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b m5w m5k; do
+    for set_name in master m05 spacing m1 m2 m2a m2b m3 m4 m4r m4t m4b m5w m5k backports; do
         if [ -d "$root/patches/$set_name" ]; then
             ( cd "$root/patches/$set_name" && sha256sum -c --quiet SHA256SUMS* ) || return 1
             printf 'seeded patch set: %s, checksums verified\n' "$set_name"
