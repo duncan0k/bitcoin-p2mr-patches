@@ -8,10 +8,11 @@
 # series). Each is checked against its checksum file first (SHA256SUMS for patches/,
 # SHA256SUMS-<name> for patches-<name>/). M4-T and M4-B are both built on M4-R, M4-B on top of
 # M4-T: patches-m4b/ is applied only right after patches-m4t/, patches-m5w/ only right after
-# patches-m4b/, and patches-m5k/ only right after patches-m5w/. The whole tree with all of them:
+# patches-m4b/, and patches-m5k/ only right after patches-m5w/. The full series, with upstream
+# security backports last:
 #
 #   SERIES="patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 \
-#           patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k" bash apply.sh
+#           patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k patches-backports" bash apply.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

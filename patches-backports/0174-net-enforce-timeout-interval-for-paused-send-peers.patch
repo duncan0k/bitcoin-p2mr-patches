@@ -1,0 +1,79 @@
+From cc827821b0eaafff1b416646aaf19e751c035479 Mon Sep 17 00:00:00 2001
+From: Antoine Poinsot <darosior@protonmail.com>
+Date: Mon, 19 Oct 2026 09:24:29 -0400
+Subject: [PATCH 174/177] net: enforce timeout interval for paused send peers
+
+No need to waste a connection slot on a peer that is so slow to read as to not
+drain our send buffer down to the 1MB threshold within 20 minutes.
+
+Github-Pull: #36667
+Rebased-From: cc2534cdf7b14d0f1a18928ebaab7f7fdd7e839e
+(cherry picked from commit 18f8c1695ef555240bbf9697b26aea8f8351157f)
+---
+ src/net.cpp | 22 ++++++++++++++++++++--
+ src/net.h   |  2 ++
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/net.cpp b/src/net.cpp
+index 5c28efade..c77a04025 100644
+--- a/src/net.cpp
++++ b/src/net.cpp
+@@ -1668,7 +1668,11 @@ std::pair<size_t, bool> CConnman::SocketSendData(CNode& node) const
+         }
+     }
+ 
+-    node.fPauseSend = node.m_send_memusage + node.m_transport->GetSendMemoryUsage() > nSendBufferMaxSize;
++    const bool pause_send{node.m_send_memusage + node.m_transport->GetSendMemoryUsage() > nSendBufferMaxSize};
++    if (pause_send && !node.fPauseSend) {
++        node.m_pause_send_since = GetTime<std::chrono::seconds>();
++    }
++    node.fPauseSend = pause_send;
+ 
+     if (it == node.vSendMsg.end()) {
+         assert(node.m_send_memusage == 0);
+@@ -2057,6 +2061,17 @@ bool CConnman::InactivityCheck(const CNode& node, std::chrono::microseconds now)
+         return true;
+     }
+ 
++    if (node.fPauseSend) {
++        const auto last_pause{node.m_pause_send_since.load()};
++        if (now > last_pause + TIMEOUT_INTERVAL) {
++            LogDebug(BCLog::NET,
++                "send buffer full for %is, %s", Ticks<std::chrono::seconds>(now - last_pause),
++                node.DisconnectMsg(fLogIPs)
++            );
++            return true;
++        }
++    }
++
+     if (!node.fSuccessfullyConnected) {
+         if (node.m_transport->GetInfo().transport_type == TransportProtocolType::DETECTING) {
+             LogDebug(BCLog::NET, "V2 handshake timeout, %s\n", node.DisconnectMsg(fLogIPs));
+@@ -4131,7 +4146,10 @@ void CConnman::PushMessage(CNode* pnode, CSerializedNetMsg&& msg)
+ 
+         // Update memory usage of send buffer.
+         pnode->m_send_memusage += msg.GetMemoryUsage();
+-        if (pnode->m_send_memusage + pnode->m_transport->GetSendMemoryUsage() > nSendBufferMaxSize) pnode->fPauseSend = true;
++        if (pnode->m_send_memusage + pnode->m_transport->GetSendMemoryUsage() > nSendBufferMaxSize && !pnode->fPauseSend) {
++            pnode->m_pause_send_since = GetTime<std::chrono::seconds>();
++            pnode->fPauseSend = true;
++        }
+         // Move message to vSendMsg queue.
+         pnode->vSendMsg.push_back(std::move(msg));
+ 
+diff --git a/src/net.h b/src/net.h
+index 96a171736..cd168f2d4 100644
+--- a/src/net.h
++++ b/src/net.h
+@@ -747,6 +747,8 @@ public:
+     const uint64_t nKeyedNetGroup;
+     std::atomic_bool fPauseRecv{false};
+     std::atomic_bool fPauseSend{false};
++    /** When was fPauseSend last set from false to true */
++    std::atomic<std::chrono::seconds> m_pause_send_since{0s};
+ 
+     /** Network key used to prevent fingerprinting our node across networks.
+      *  Influenced by the network and the bind address (+ bind port for inbounds) */
+-- 
+2.43.0
+

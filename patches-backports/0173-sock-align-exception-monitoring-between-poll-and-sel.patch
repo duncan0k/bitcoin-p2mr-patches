@@ -1,0 +1,37 @@
+From 7cc91b300e8b74c87d47b435f448cfd62df6f4f2 Mon Sep 17 00:00:00 2001
+From: Antoine Poinsot <mail@antoinep.com>
+Date: Fri, 23 Oct 2026 11:23:49 -0400
+Subject: [PATCH 173/177] sock: align exception monitoring between poll() and
+ select() backends
+
+Github-Pull: #36665
+Rebased-From: 1e0c407377034e9cbb4d52f1f534c06cdf202a36
+(cherry picked from commit 9918ecdc0677057abcdc8dc3481f3ac7a21cc70f)
+---
+ src/util/sock.cpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/util/sock.cpp b/src/util/sock.cpp
+index a06ab7a79..9e17e880c 100644
+--- a/src/util/sock.cpp
++++ b/src/util/sock.cpp
+@@ -214,12 +214,14 @@ bool Sock::WaitMany(std::chrono::milliseconds timeout, EventsPerSock& events_per
+         const auto& s = sock->m_socket;
+         if (events.requested & RECV) {
+             FD_SET(s, &recv);
++            FD_SET(s, &err);
+         }
+         if (events.requested & SEND) {
+             FD_SET(s, &send);
+         }
+-        FD_SET(s, &err);
+-        socket_max = std::max(socket_max, s);
++        if (events.requested & (RECV | SEND)) {
++            socket_max = std::max(socket_max, s);
++        }
+     }
+ 
+     timeval tv = MillisToTimeval(timeout);
+-- 
+2.43.0
+
