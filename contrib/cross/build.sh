@@ -24,6 +24,7 @@ JOBS="${JOBS:-8}"
 W=/work
 OUT=$W/out
 SRC=$W/src
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CORE_TAG=v31.1
 CORE_COMMIT=9be056a8a72b624dae9623b2f7bded92c2a21c91
 PATCH_REPO="${PATCH_REPO:-https://github.com/duncan0k/bitcoin-p2mr-patches.git}"
@@ -256,13 +257,34 @@ cmake -B build --toolchain "depends/$HOST_TRIPLET/toolchain.cmake" \
     -DENABLE_WALLET=OFF -DBUILD_GUI=OFF -DWITH_ZMQ=OFF -DENABLE_IPC=OFF -DWITH_USDT=OFF \
     "${CMAKE_ARGS[@]}" > "$OUT/configure.log" 2>&1 || { tail -40 "$OUT/configure.log"; exit 1; }
 say "build"
-cmake --build build -j"$JOBS" --target bitcoind test_bitcoin > "$OUT/build.log" 2>&1 \
-    || { tail -60 "$OUT/build.log"; exit 1; }
-say "configure and build done in $(since "$t0")"
+if [[ "$TARGET" = macos-* ]]; then
+    # Keep the release node linked from the verified, clean source tree. Core
+    # includes Git's dirty status in the binary's version information.
+    cmake --build build -j"$JOBS" --target bitcoind > "$OUT/build.log" 2>&1 \
+        || { tail -60 "$OUT/build.log"; exit 1; }
+    install -m 0755 build/bin/bitcoind "$OUT/bitcoind"
 
-for b in bitcoind test_bitcoin; do
-    install -m 0755 "build/bin/$b" "$OUT/$b"
-done
+    # Pass the sequence constant by value in the test helper. Mach-O otherwise
+    # requires an out-of-line definition when emplace_back forwards it.
+    test_patch=$SCRIPT_DIR/fix-test-link.patch
+    test_patch_sha=1d3c489a20e3b93891dd00ea38dc8c495102402a5641eb82bd4f201fb55e433d
+    printf '%s  %s\n' "$test_patch_sha" "$test_patch" | sha256sum -c -
+    git apply --whitespace=error "$test_patch"
+    [ "$(git diff --name-only)" = src/test/signet_blockkeys_tests.cpp ] \
+        || { echo "macOS test patch changed unexpected paths" >&2; exit 1; }
+    printf 'macOS test-only patch SHA-256: %s\n' "$test_patch_sha" | tee -a "$OUT/sources.txt"
+
+    cmake --build build -j"$JOBS" --target test_bitcoin >> "$OUT/build.log" 2>&1 \
+        || { tail -60 "$OUT/build.log"; exit 1; }
+    install -m 0755 build/bin/test_bitcoin "$OUT/test_bitcoin"
+else
+    cmake --build build -j"$JOBS" --target bitcoind test_bitcoin > "$OUT/build.log" 2>&1 \
+        || { tail -60 "$OUT/build.log"; exit 1; }
+    for b in bitcoind test_bitcoin; do
+        install -m 0755 "build/bin/$b" "$OUT/$b"
+    done
+fi
+say "configure and build done in $(since "$t0")"
 cd "$OUT"
 if [[ "$TARGET" = macos-* ]]; then
     # Stripping would change the signed bytes, so these are the binaries exactly as lld linked them.

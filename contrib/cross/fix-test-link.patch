@@ -1,0 +1,12 @@
+diff --git a/src/test/signet_blockkeys_tests.cpp b/src/test/signet_blockkeys_tests.cpp
+--- a/src/test/signet_blockkeys_tests.cpp
++++ b/src/test/signet_blockkeys_tests.cpp
+@@ -331,7 +331,7 @@ CMutableTransaction KeyChange(const COutPoint& anchor, CAmount value, const CScript& record)
+     CMutableTransaction tx;
+     tx.version = 2;
+     tx.nLockTime = RULES_HEIGHT;
+-    tx.vin.emplace_back(anchor, CScript{}, CTxIn::MAX_SEQUENCE_NONFINAL);
++    tx.vin.emplace_back(anchor, CScript{}, uint32_t{CTxIn::MAX_SEQUENCE_NONFINAL});
+     tx.vin[0].scriptWitness.stack = KeyChangeWitness();
+     tx.vout.emplace_back(value, SignetKeyAnchorScript(ColdKey()));
+     tx.vout.emplace_back(0, record);
