@@ -277,6 +277,9 @@ if [[ "$TARGET" = macos-* ]]; then
     cmake --build build -j"$JOBS" --target test_bitcoin >> "$OUT/build.log" 2>&1 \
         || { tail -60 "$OUT/build.log"; exit 1; }
     install -m 0755 build/bin/test_bitcoin "$OUT/test_bitcoin"
+    # Anything built after this, such as the KERNEL_CHECK tree, sees the verified source again.
+    git apply --reverse --whitespace=error "$test_patch"
+    git diff --quiet || { echo "macOS test patch did not reverse cleanly" >&2; exit 1; }
 else
     cmake --build build -j"$JOBS" --target bitcoind test_bitcoin > "$OUT/build.log" 2>&1 \
         || { tail -60 "$OUT/build.log"; exit 1; }
