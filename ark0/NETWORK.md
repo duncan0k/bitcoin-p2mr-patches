@@ -861,17 +861,16 @@ library alone.
   and `0xe0`: S1 and SLH1 are relayed. S2, which needs both an ML-DSA-44 and
   a Schnorr signature, is not relayed in `0xe2`, and neither is a rescue
   (template R1 is of version `0xe0` only).
-- **The drill.** The operator will spend L3 at a time announced at least two
-  weeks ahead, and no earlier than seven days after a wallet offers pq2
-  outputs. From the next block, ML-DSA-44 checks in `0xe2` fail and SLH1 spends
-  of pq2 outputs keep working; ML-DSA-44 in leaf versions `0xc0` and `0xe0` and
-  the block signatures are not affected. A leaf of version `0xe2` whose only
-  path is an ML-DSA-44 check can no longer be spent after that, and no rescue
-  covers it: the rescue lane covers elliptic curve checks only. The drill is
-  scheduled for 2026-11-27 08:00 UTC (announced on 2026-11-04). It would have
-  moved to a later time if no wallet had offered pq2 outputs by 2026-11-20
-  08:00 UTC. Ark-0 Wallet 0.2.0 was already offering them on 2026-11-19
-  ("Both" below), so the scheduled time stands.
+- **The drill.** The operator spent L3 on 2026-11-27, as announced on
+  2026-11-04 for 08:00 UTC, in block 62385 (see "What the chain shows"
+  below). Ark-0 Wallet 0.2.0 had offered pq2 outputs since 2026-11-19
+  ("Both" below). From block 62386 on,
+  ML-DSA-44 checks in `0xe2` fail on this chain for as long as no
+  reorganization undoes block 62385, and SLH1 spends of pq2 outputs keep
+  working; ML-DSA-44 in leaf versions `0xc0` and `0xe0` and the block
+  signatures are not affected. A leaf of version `0xe2` whose only path is an
+  ML-DSA-44 check can no longer be spent, and no rescue covers it: the rescue
+  lane covers elliptic curve checks only.
 
 ### M4-B: an SLH-DSA block signature
 
@@ -1005,6 +1004,62 @@ gettripwireinfo` on each of them reported the three outputs `unspent` and
 `000000dac588c7e0935fcf89d10bb5d49f65410102cc5eef09f94922a4c32c25`, has the
 header time 04:52:36 UTC; it is the height from which Ark-0 Wallet 0.2.0
 offers pq2 outputs ("Both" above).
+
+The drill took place on 2026-11-27, as announced for 08:00 UTC: the
+operator sent the spend of L3 at 08:06:57, and block 62385 confirmed it.
+
+| Height | Block | What happened |
+|---|---|---|
+| 62385 | `00000264646c2d3bcc9ba726fceeb1541eea81e3e4dd6fb9eeff9f47d3e24fc8` | Transaction `d86a711fbc72f957e365b2854a82517ec796c53e3fbb8e8f1e80122a8307ec58` spends L3; header time 08:07:58 UTC. The block is `evidence/m4t_block_62385.hex`. |
+| 62388 | `000002195022c1c786316da741252f0c716d707be90278e6fdee40ae6dacc700` | A block the operator built to be refused, with the witness transaction below. It is not in the chain. It is `evidence/m4t_badblock_62388.hex`. |
+| 62391 | `0000034c466e4f118898f027e91a68808822dac1533ff3c09dd2e5db45892f97` | Transaction `f4803f3c9afb258282db68b9646287d7c377186a2f749cdfabaa8d78023955b3` spends the output the witness transaction spends, through SLH1 (below); header time 08:17:18 UTC. |
+
+Each of the five nodes the operator runs logged the spend at 08:08:00 UTC,
+when block 62385 joined its active chain:
+
+```
+P2MR lattice tripwire aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:2 (drill key) spent by d86a711fbc72f957e365b2854a82517ec796c53e3fbb8e8f1e80122a8307ec58 in block 00000264646c2d3bcc9ba726fceeb1541eea81e3e4dd6fb9eeff9f47d3e24fc8 (height 62385): OP_CHECKMLDSA44 in leaf version 0xe2 is disabled from height 62386
+```
+
+Since then the `lattice` object of `bitcoin-cli gettripwireinfo` on each of
+them reports L3 `missing`, L1 and L2 `unspent` and `mldsa_disabled_next_block`
+`true`.
+
+**The witness transaction.** On 2026-11-19 the operator funded a pq2 output
+of 100,000 sats, vout 2 of
+`85ce95173bb19606bd849e4744962be4a4cecfa17cd4388f8288c6ead3391c95`, and
+signed a spend of it through S1, transaction
+`2ac382fffecab3d37d3906e495a4b769700f78575e59f5e5c34aebf1346c417a`
+(`evidence/m4t_witness_tx.hex`). That day `testmempoolaccept` allowed it on
+four of the operator's five nodes, the ones its drill tool checks with. The
+operator never broadcast it. After block 62385 the operator checked it on the
+same four nodes:
+
+- **In the mempool.** `testmempoolaccept` on each of them refused it with
+  `mempool-script-verify-flag-failed (ML-DSA-44 signature checks are disabled
+  in this leaf)`.
+- **In a block.** The operator built block 62388 on block 62387,
+  `0000030b688fa416bc3c142ff2ea21d8a0e1d13682812dc39b50693146ee668e`, the way
+  the block producer builds every block, with proof of work, the signet
+  solution and both block signatures, and added the witness transaction to
+  it. The operator gave the block to each node only through
+  `getblocktemplate` in proposal mode, which checks a block's transactions
+  and scripts, but not its proof of work or signatures, and does not store
+  it. Each answered `block-script-verify-flag-failed (ML-DSA-44 signature
+  checks are disabled in this leaf)` and stayed on block 62387. Block 62388
+  in the chain is an ordinary block from the producer,
+  `000000e8fd0210f9bc54213d4eb3283a8186409087660b67207ab2b952d01a40`.
+- **Through SLH1.** Each of them allowed a spend of the same output through
+  its SLH1 leaf, and block 62391 holds it. Since then `testmempoolaccept`
+  refuses the witness transaction with `missing-inputs`, as its input is
+  spent (node A, asked at 08:43 UTC).
+
+The refused block is there for the record, not to be replayed: the chain has
+moved past height 62388, and a node given the block now does not run its
+scripts, as the block is not on its best chain.
+
+**Witnesses.** Reports from people who watched the drill with nodes of their
+own are not counted yet.
 
 ## Parameters
 

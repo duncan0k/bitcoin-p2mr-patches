@@ -148,9 +148,8 @@ key was derived from the seed by two independent implementations, which
 agreed. The seed is kept only in encrypted backups, in three places, all
 checked against the public key the day they were made.
 
-The operator will spend L3 at an announced time, to show the rule at work on
-the live chain. The drill will be announced at least two weeks ahead. If the
-drill key leaked, the rule would trip early, the same as in the drill.
+The operator spent L3 on 2026-11-27 in block 62385, in the drill announced on
+2026-11-04 ("Rule change at height 55000 (M4-T and M4-B)" in `NETWORK.md`).
 
 ## How to check it
 
