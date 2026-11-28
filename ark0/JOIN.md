@@ -448,7 +448,7 @@ say so in their release notes.
 Ark-0 Wallet for the desktop, up to version 0.2.0, counts a payment as settled only when the blocks
 that confirm it pass its check against the ML-DSA-44 block key of M2, which is fixed in the wallet.
 Once another key is in force, it goes on showing payments confirmed under that key as unsettled,
-even after five confirmations. Version `<desktop key change release>` knows the new key: upgrade to
+even after six confirmations. Version `<desktop key change release>` knows the new key: upgrade to
 it before the first block signed by a new key, planned for height 80000.
 <!-- M5K-TBD: name the desktop release that knows the new block key once it is published. -->
 
