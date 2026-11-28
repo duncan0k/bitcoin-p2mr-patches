@@ -1150,8 +1150,8 @@ outputs are not there for a drill.
   are on the chain already, created at heights 15748 and 39971, and nobody
   knows a private key of either; the sections above say what each is and what
   a spend of it would and would not show. The drill outputs of M3 and M4-T are
-  in neither group, so the drills, the one that took place and the one that is
-  scheduled, do not touch leaves of version `0xe4`.
+  in neither group, so the two drills, which spent them on 2026-10-30 and
+  2026-11-27, do not touch leaves of version `0xe4`.
 - **What a spend does.** A spend of one of the two in block `N` disables the
   checks of its kind from block `N + 1` on, on the branch that holds it, or
   from height 73000 if that is later. A disabled check that is given a
