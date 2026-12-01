@@ -33,11 +33,25 @@ done
 export PIN_CALLS="$scratch/calls"
 check_path="$scratch/bin:$PATH"
 public_repo=https://github.com/duncan0k/bitcoin-p2mr-patches.git
+release_tag=ark0-node-m5
+release_commit=cbe760107d029515968a78337c23ac8413825f6d
 test_commit=0123456789abcdef0123456789abcdef01234567
 expected_tree=ebf0aa6c6bf59226d75d34186b0146da5a164bf0
 test_tag=test-release
 patch_sets='patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k patches-backports'
 
+# The scripts carry the release pins. Scratch copies with the placeholders put back test the
+# refusal of unfilled pins and their filling.
+placeholder_pins() {
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            "PATCH_TAG=\"\${PATCH_TAG:-$release_tag}\"") line='PATCH_TAG="${PATCH_TAG:-TBD-m5-release-tag}"' ;;
+            "PATCH_COMMIT=$release_commit") line='PATCH_COMMIT=TBD-m5-release-commit' ;;
+        esac
+        printf '%s\n' "$line"
+    done < "$1" > "$2"
+}
 # Fill only the release pins in scratch copies; keep the override expressions intact.
 fill_pins() {
     local line
@@ -50,16 +64,26 @@ fill_pins() {
 check_output() {
     local expected
     expected="$(printf 'PATCH_REPO=%s\nPATCH_TAG=%s\nPATCH_COMMIT=%s\nPATCH_SETS=%s\nSERIES_TREE=%s\n' \
-        "$2" "$3" "$test_commit" "$patch_sets" "$expected_tree")"
+        "$2" "$3" "$4" "$patch_sets" "$expected_tree")"
     [ "$(cat "$1")" = "$expected" ] || fail "unexpected check output: $(cat "$1")"
 }
 for target in windows cross; do
     script="$HERE/$target/build.sh"
     bash -n "$script"
+    env -u PATCH_REPO -u PATCH_TAG PATH="$check_path" PHASE=check bash "$script" > "$scratch/release.log" 2>&1 \
+        || fail "$target: release check failed"
+    check_output "$scratch/release.log" "$public_repo" "$release_tag" "$release_commit"
+    no_calls
+    ok "$target: pinned to $release_tag at $release_commit"
+    placeholder="$scratch/$target-placeholder.sh"
+    placeholder_pins "$script" "$placeholder"
+    contains_line "$placeholder" 'PATCH_TAG="${PATCH_TAG:-TBD-m5-release-tag}"' \
+        && contains_line "$placeholder" 'PATCH_COMMIT=TBD-m5-release-commit' \
+        || fail "$target: the release pin lines to put the placeholders back are missing"
     phases=(check build)
     [ "$target" != windows ] || phases+=(full)
     for phase in "${phases[@]}"; do
-        refuses env -u PATCH_REPO -u PATCH_TAG PATH="$check_path" PHASE="$phase" bash "$script"
+        refuses env -u PATCH_REPO -u PATCH_TAG PATH="$check_path" PHASE="$phase" bash "$placeholder"
         expected_refusal=$'invalid PATCH_COMMIT: TBD-m5-release-commit\ninvalid PATCH_TAG: TBD-m5-release-tag\nThe pins are filled from the M5 release candidate.'
         [ "$(cat "$scratch/refusal.log")" = "$expected_refusal" ] \
             || fail "$target/$phase has unexpected refusal output: $(cat "$scratch/refusal.log")"
@@ -67,14 +91,14 @@ for target in windows cross; do
     done
     ok "$target: placeholders refused before external commands in every supported phase"
     copy="$scratch/$target.sh"
-    fill_pins "$script" "$copy"
+    fill_pins "$placeholder" "$copy"
     env -u PATCH_REPO -u PATCH_TAG PATH="$check_path" PHASE=check bash "$copy" > "$scratch/default.log" 2>&1 \
         || fail "$target: default check failed"
-    check_output "$scratch/default.log" "$public_repo" "$test_tag"
+    check_output "$scratch/default.log" "$public_repo" "$test_tag" "$test_commit"
     no_calls
     env PATH="$check_path" PHASE=check PATCH_REPO="$scratch/test.bundle" PATCH_TAG=test-branch \
         bash "$copy" > "$scratch/override.log" 2>&1 || fail "$target: override check failed"
-    check_output "$scratch/override.log" "$scratch/test.bundle" test-branch
+    check_output "$scratch/override.log" "$scratch/test.bundle" test-branch "$test_commit"
     no_calls
     ok "$target: check prints defaults and environment overrides without external commands"
 done
