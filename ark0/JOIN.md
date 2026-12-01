@@ -67,15 +67,13 @@ as binaries or as a container image, or build it yourself; the rest of this guid
 either.
 
 On Windows, macOS and Linux there is a way without commands: the witness program of the release
-`<witness release>` (released `<witness release date>`) runs a build of the node with all thirteen
-patch sets and shows what that node reports (`witness/README.md`). Release 0.4.0 runs a build with
-the ten patch sets up to `patches-m4b/`. Release 0.3.0 runs a build with the eight patch sets up to
-`patches-m4r/`, which checks neither M4-T nor M4-B. Neither release checks M5-W or M5-K, and both
-follow Ark-0 only up to the first block signed by a new key. Earlier releases run a build with the
-six patch sets up to `patches-m3/`, which
-stops following Ark-0 at the first block with a rescue spend, from height 51000 on. This guide does
-not cover the witness program.
-<!-- M5K-TBD: Confirm the witness release, date and download link after publication. -->
+[`ark0-witness-0.4.0`](https://github.com/duncan0k/bitcoin-p2mr-patches/releases/tag/ark0-witness-0.4.0)
+runs a build of the node with the ten patch sets up to `patches-m4b/` and shows what that node reports
+(`witness/README.md`). Release 0.3.0 runs a build with the eight patch sets up to `patches-m4r/`, which
+checks neither M4-T nor M4-B. Neither release checks M5-W or M5-K, and both follow Ark-0 only up to the
+first block signed by a new key. Earlier releases run a build with the six patch sets up to
+`patches-m3/`, which stops following Ark-0 at the first block with a rescue spend, from height 51000 on.
+This guide does not cover the witness program.
 
 ### Prebuilt binaries or image
 
@@ -118,7 +116,6 @@ glibc 2.39 or later (2.34 for `bitcoin-cli`) and the C++ runtime of GCC 13.2 or 
 and Debian 13 have both, Ubuntu 22.04 and Debian 12 do not. On Ubuntu 24.04 or Debian 13, install the
 libraries with
 `sudo apt-get install libevent-core-2.1-7t64 libevent-extra-2.1-7t64 libevent-pthreads-2.1-7t64 libsqlite3-0`.
-<!-- M5K-TBD: Measure the runtime requirements again once the release build is available. -->
 Wherever this guide says `./build/bin/`, use `ark0-node-m5/bin/` instead. The archive's
 `PROVENANCE.txt` lists the patch sets, toolchain, tests and binary hashes. `bitcoind -version`
 reports `v31.1.0` and does not name the patch sets; section 3 shows how to check which rules a
@@ -441,16 +438,12 @@ anyone who knows a leaf and its path in the tree can spend the output through it
 Nor does the node's wallet make or sign leaves of version `0xe4` (M5-W). Pay nothing to such
 leaves before height 73000, or to a single leaf, at depth zero, at any height: the leaf is not
 executed, and anyone who knows a leaf and its path in the tree can spend the output through it.
-The Ark-0 wallets that offer such outputs (`<web wallet release>`, `<desktop standing release>`)
-say so in their release notes.
-<!-- M5K-TBD: name the wallet releases that offer leaves of version 0xe4 once they are published; drop the sentence for one that is not. -->
 
 Ark-0 Wallet for the desktop, up to version 0.2.0, counts a payment as settled only when the blocks
 that confirm it pass its check against the ML-DSA-44 block key of M2, which is fixed in the wallet.
 Once another key is in force, it goes on showing payments confirmed under that key as unsettled,
-even after six confirmations. Version `<desktop key change release>` knows the new key: upgrade to
+even after six confirmations. Version 0.2.1 knows the new key: upgrade to
 it before the first block signed by a new key, planned for height 80000.
-<!-- M5K-TBD: name the desktop release that knows the new block key once it is published. -->
 
 Nor does the node's wallet make rescue spends (M4-R). The proofs are made off the node, with the
 prover of [ark0-rescue](https://github.com/duncan0k/ark0-rescue), and a rescue gives away the key it

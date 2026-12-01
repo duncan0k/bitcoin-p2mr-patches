@@ -1064,7 +1064,7 @@ Intel, and `bitcoind` for 64-bit Linux with glibc 2.35 or later, on x86_64 and o
 `ark0-witness-0.2.0` each build is the M3 node, Bitcoin Core v31.1 with the six patch sets at the tag
 `ark0-node-m3`; in `ark0-witness-0.3.0`, the M4-R node, with the eight patch sets at the tag
 `ark0-node-m4r`; in `ark0-witness-0.4.0`, the node with the first ten patch sets at the tag
-`ark0-node-m4tb`; `ark0/JOIN.md`, section 1, names the release with all thirteen. Each is cross-compiled
+`ark0-node-m4tb`, for now. Each is cross-compiled
 with Core's own depends system by a script that stops unless Core and this repository are at the commits
 it names. For the rescue verifier of `patches-m4r/`,
 `contrib/windows/build.sh` and `contrib/cross/build.sh` install Rust 1.97.0 from static.rust-lang.org,

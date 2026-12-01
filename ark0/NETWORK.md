@@ -1122,17 +1122,15 @@ one too until the first block signed by a new key, planned for height 80000,
 which is a hard fork: a node that still checks blocks against the fixed keys,
 as the M4-T and M4-B build and the M4-R build do, stops at that block's
 parent. The nodes built with `patches-m5w/` and `patches-m5k/` enforce the
-rules, and
-`doc/p2mr-standing.md` and `doc/signet-blockkeys.md` in the patched tree
-specify them. The height was announced on `<release date>`, with the release
-of the build. From height `<R>` at `<HH:MM>` UTC that day, at the rate of the
-two weeks before, about `<N>` blocks a day, the chain reaches height 73000
-around `<estimated date and time>` UTC. At the producer's configured pause of
-90 seconds between blocks it does not get there before `<earliest date and
-time>` UTC. The operator's nodes and block producer move to the new build before
-height 73000; this section will give the date. `JOIN.md`, section 1, says how
-to get the build, check it and move a node to it.
-<!-- M5K-TBD: on the release day fill in the date, the tip height and its time, the rate of the two weeks before, the estimate and the earliest time. -->
+rules, and `doc/p2mr-standing.md` and `doc/signet-blockkeys.md` in the patched
+tree specify them. The height was announced on 2026-12-01, with the release of
+the build. From height 65886 at 04:50 UTC that day, at the rate of the two
+weeks before, about 907 blocks a day, the chain reaches height 73000 around
+2026-12-09 01:00 UTC. At the producer's configured pause of 90 seconds between
+blocks it does not get there before 2026-12-08 14:00 UTC. The operator's nodes
+and block producer move to the new build before height 73000; this section
+will give the date. `JOIN.md`, section 1, says how to get the build, check it
+and move a node to it.
 
 ### M5-W: leaf version `0xe4` and the standing tripwires
 
@@ -1295,8 +1293,12 @@ rule.
   will say when the change has landed. `getblockkeyinfo` shows a pending
   change and how the last one ended (`JOIN.md`, section 3), and `JOIN.md`,
   section 4, says which desktop wallet versions need an upgrade before the
-  first change.
-  <!-- M5K-TBD (owner): whether to announce here the key change that names the keys in force again, which replaces nothing and does not land, planned around height 78000 before the first replacement. -->
+  first change. After height 73000, and before the first change goes into a
+  block, the operator plans a key change that names the keys in force as
+  their own replacement, to go through the procedure once on the live chain.
+  The transaction spends the anchor and moves it to a new output, which
+  `getblockkeyinfo` then reports under `anchor`; no key changes and nothing
+  becomes pending.
 - **What it does not change.** Who produces blocks: the operator, who holds
   the cold key and every block key. The classical signet challenge and its
   elliptic curve key cannot be replaced, by this rule or any other: the
