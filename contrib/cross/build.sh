@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Cross-compile the Ark-0 node, as root in a fresh debian:trixie (macOS) or ubuntu:22.04 (Linux)
-# container: Bitcoin Core v31.1 with the ten patch sets up to the M4-B series (patches-m4b), applied as
+# container: Bitcoin Core v31.1 with thirteen patch sets through patches-backports, applied as
 # JOIN.md applies them, built with Core's own depends system and its CMake toolchain file, and the rescue
-# verifier of patches-m4r with the Rust toolchain that series pins. The patch repository is at the
-# published tag ark0-node-m4tb.
+# verifier of patches-m4r with the Rust toolchain that series pins. PATCH_REPO and PATCH_TAG override
+# the public patch repository and release tag.
 # No GUI, wallet, ZMQ, IPC or USDT: the witness program only talks RPC.
 #
 # TARGET selects macos-arm64, macos-x86_64, linux-x86_64 or linux-aarch64. PHASE=build builds and hashes only.
+# PHASE=check prints the source pins without writing or building.
 # KERNEL_CHECK=1 (macOS targets) also links the shared bitcoinkernel in a second build tree, after the
 # results, and fails if it exports a symbol of the Rust library.
 # The build lives under /work, which should start empty, the source always at /work/src, since the binaries
@@ -23,14 +24,15 @@ JOBS="${JOBS:-8}"
 W=/work
 OUT=$W/out
 SRC=$W/src
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CORE_TAG=v31.1
 CORE_COMMIT=9be056a8a72b624dae9623b2f7bded92c2a21c91
-PATCH_REPO=https://github.com/duncan0k/bitcoin-p2mr-patches.git
-PATCH_TAG=ark0-node-m4tb
-PATCH_COMMIT=fd159ed2dec6f2b6df88f6706980c8ded48911aa
-PATCH_SETS=(patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 patches-m4r patches-m4t patches-m4b)
-# The tree the patch sets give on top of CORE_COMMIT: the reviewed series (0001-0094 and 0096-0113).
-SERIES_TREE=901a83bcdb3db448d2a63a2aa7fe92f5b53bbf67
+PATCH_REPO="${PATCH_REPO:-https://github.com/duncan0k/bitcoin-p2mr-patches.git}"
+PATCH_TAG="${PATCH_TAG:-ark0-node-m5}"
+PATCH_COMMIT=cbe760107d029515968a78337c23ac8413825f6d
+PATCH_SETS=(patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k patches-backports)
+# The tree the patch sets give on top of CORE_COMMIT: the reviewed series (0001-0094 and 0096-0177).
+SERIES_TREE=ebf0aa6c6bf59226d75d34186b0146da5a164bf0
 RUST_VERSION=1.97.0
 RUST_PREFIX=/opt/rust
 # xz_hash of each component in channel-rust-1.97.0.toml, whose signature is by the Rust release key
@@ -47,6 +49,32 @@ SDK_FILE=Xcode-26.1.1-17B100-extracted-SDK-with-libcxx-headers.tar
 SDK_SHA256=9600fa93644df674ee916b5e2c8a6ba8dacf631996a65dc922d003b98b5ea3b1
 SDK_BYTES=204748800
 SDK_PATH=$W/SDKs
+invalid_pins=0
+if [[ ! "$PATCH_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    printf 'invalid PATCH_COMMIT: %s\n' "$PATCH_COMMIT" >&2
+    invalid_pins=1
+fi
+if [[ ! "$SERIES_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+    printf 'invalid SERIES_TREE: %s\n' "$SERIES_TREE" >&2
+    invalid_pins=1
+fi
+if [ -z "$PATCH_REPO" ]; then
+    printf 'invalid PATCH_REPO: must not be empty\n' >&2
+    invalid_pins=1
+fi
+if [[ -z "$PATCH_TAG" || "$PATCH_TAG" = TBD-* ]]; then
+    printf 'invalid PATCH_TAG: %s\n' "$PATCH_TAG" >&2
+    invalid_pins=1
+fi
+if [ "$invalid_pins" != 0 ]; then
+    printf 'The pins are filled from the M5 release candidate.\n' >&2
+    exit 2
+fi
+if [ "$PHASE" = check ]; then
+    printf 'PATCH_REPO=%s\nPATCH_TAG=%s\nPATCH_COMMIT=%s\nPATCH_SETS=%s\nSERIES_TREE=%s\n' \
+        "$PATCH_REPO" "$PATCH_TAG" "$PATCH_COMMIT" "${PATCH_SETS[*]}" "$SERIES_TREE"
+    exit 0
+fi
 mkdir -p "$OUT"
 exec > >(tee "$OUT/run.log") 2>&1
 log_pid=$!
@@ -189,7 +217,7 @@ core_head=$(git -C "$SRC" rev-parse HEAD)
 git clone -q --branch "$PATCH_TAG" --depth 1 "$PATCH_REPO" "$W/patches"
 patch_head=$(git -C "$W/patches" rev-parse HEAD)
 [ "$patch_head" = "$PATCH_COMMIT" ] || { echo "expected $PATCH_TAG at $PATCH_COMMIT, got $patch_head" >&2; exit 1; }
-echo "core $core_head, patches $patch_head" | tee "$OUT/sources.txt"
+echo "core $core_head, patches $patch_head, repository $PATCH_REPO, tag $PATCH_TAG" | tee "$OUT/sources.txt"
 cd "$W/patches"
 patch_files=()
 for set in "${PATCH_SETS[@]}"; do
@@ -229,13 +257,37 @@ cmake -B build --toolchain "depends/$HOST_TRIPLET/toolchain.cmake" \
     -DENABLE_WALLET=OFF -DBUILD_GUI=OFF -DWITH_ZMQ=OFF -DENABLE_IPC=OFF -DWITH_USDT=OFF \
     "${CMAKE_ARGS[@]}" > "$OUT/configure.log" 2>&1 || { tail -40 "$OUT/configure.log"; exit 1; }
 say "build"
-cmake --build build -j"$JOBS" --target bitcoind test_bitcoin > "$OUT/build.log" 2>&1 \
-    || { tail -60 "$OUT/build.log"; exit 1; }
-say "configure and build done in $(since "$t0")"
+if [[ "$TARGET" = macos-* ]]; then
+    # Keep the release node linked from the verified, clean source tree. Core
+    # includes Git's dirty status in the binary's version information.
+    cmake --build build -j"$JOBS" --target bitcoind > "$OUT/build.log" 2>&1 \
+        || { tail -60 "$OUT/build.log"; exit 1; }
+    install -m 0755 build/bin/bitcoind "$OUT/bitcoind"
 
-for b in bitcoind test_bitcoin; do
-    install -m 0755 "build/bin/$b" "$OUT/$b"
-done
+    # Pass the sequence constant by value in the test helper. Mach-O otherwise
+    # requires an out-of-line definition when emplace_back forwards it.
+    test_patch=$SCRIPT_DIR/fix-test-link.patch
+    test_patch_sha=1d3c489a20e3b93891dd00ea38dc8c495102402a5641eb82bd4f201fb55e433d
+    printf '%s  %s\n' "$test_patch_sha" "$test_patch" | sha256sum -c -
+    git apply --whitespace=error "$test_patch"
+    [ "$(git diff --name-only)" = src/test/signet_blockkeys_tests.cpp ] \
+        || { echo "macOS test patch changed unexpected paths" >&2; exit 1; }
+    printf 'macOS test-only patch SHA-256: %s\n' "$test_patch_sha" | tee -a "$OUT/sources.txt"
+
+    cmake --build build -j"$JOBS" --target test_bitcoin >> "$OUT/build.log" 2>&1 \
+        || { tail -60 "$OUT/build.log"; exit 1; }
+    install -m 0755 build/bin/test_bitcoin "$OUT/test_bitcoin"
+    # Anything built after this, such as the KERNEL_CHECK tree, sees the verified source again.
+    git apply --reverse --whitespace=error "$test_patch"
+    git diff --quiet || { echo "macOS test patch did not reverse cleanly" >&2; exit 1; }
+else
+    cmake --build build -j"$JOBS" --target bitcoind test_bitcoin > "$OUT/build.log" 2>&1 \
+        || { tail -60 "$OUT/build.log"; exit 1; }
+    for b in bitcoind test_bitcoin; do
+        install -m 0755 "build/bin/$b" "$OUT/$b"
+    done
+fi
+say "configure and build done in $(since "$t0")"
 cd "$OUT"
 if [[ "$TARGET" = macos-* ]]; then
     # Stripping would change the signed bytes, so these are the binaries exactly as lld linked them.

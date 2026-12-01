@@ -75,6 +75,9 @@
   }
 
   function renderNode(s) {
+    const firstCheck = s && s.node === 'running' && s.firstCheck;
+    $('first-check').hidden = !firstCheck;
+    setText('first-check', firstCheck ? t('first_check') : '');
     setText('node-error', s && s.node === 'stopped' ? s.nodeError || '' : '');
     if (!s) {
       setText('sync', '');

@@ -1,0 +1,26 @@
+{
+  "height": 150,
+  "cold_key_sha256": "f8ea9132532c129ff239a458cb49cf9cf48fff972f38f9d66d39afb544f36f4c",
+  "anchor_script": "5220378be91351cadfe917d903adad251a7ad4b6a1b10c05c4a5d296f2c9544345bf",
+  "initial_anchor": "807cbb559b8424d27088a200a2cf92480d7c27a6ec155cb922b3ae1b0192c908:0",
+  "min_delay": 1920,
+  "max_delay": 20160,
+  "intent_bit": 6,
+  "land_bit": 5,
+  "tip_hash": "0000017b20f0c32fd1402781c5ca798623d7e65c9418e3f67ab6c2dcd7e41458",
+  "tip_height": 1,
+  "anchor": {
+    "outpoint": "807cbb559b8424d27088a200a2cf92480d7c27a6ec155cb922b3ae1b0192c908:0",
+    "state": "missing",
+    "created_height": null,
+    "error": "Key anchor or its record is missing or invalid in the tip UTXO view"
+  },
+  "next_block": null,
+  "pending": null,
+  "last_change": null,
+  "migration": {
+    "validated": false,
+    "since": null
+  },
+  "blocked_on_intent": null
+}

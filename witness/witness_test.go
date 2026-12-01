@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -580,6 +581,111 @@ func (f *fakeNode) node() *node {
 	return n
 }
 
+func blockKeyFixture(t *testing.T, name string) json.RawMessage {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "getblockkeyinfo-"+name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return json.RawMessage(data)
+}
+
+func TestFirstCheck(t *testing.T) {
+	// The rebuilding fixture is derived from the certified answer, as asserted by the node's
+	// feature_signet_blockkeys_migration.py. Replace it with a raw rebuilding release candidate answer.
+	rebuilding := blockKeyFixture(t, "rebuilding")
+	certified := blockKeyFixture(t, "certified")
+	for _, tc := range []struct {
+		name   string
+		result any
+		rpcErr *rpcError
+		want   bool
+	}{
+		{name: "rebuilding", result: rebuilding, want: true},
+		{name: "certified", result: certified},
+		{name: "method not found"}, // The fake node supplies -32601 for an unknown method.
+		{name: "rules off", rpcErr: &rpcError{Code: -1, Message: "The signet block key rules are not enabled on this network"}},
+		{name: "warmup", rpcErr: &rpcError{Code: rpcInWarmup, Message: "Loading block index"}},
+		{name: "no result"},
+		{name: "missing migration", result: json.RawMessage(`{}`)},
+		{name: "null migration", result: json.RawMessage(`{"migration":null}`)},
+		{name: "array migration", result: json.RawMessage(`{"migration":[]}`)},
+		{name: "string migration", result: json.RawMessage(`{"migration":"false"}`)},
+		{name: "boolean migration", result: json.RawMessage(`{"migration":false}`)},
+		{name: "number migration", result: json.RawMessage(`{"migration":0}`)},
+		{name: "missing validated", result: json.RawMessage(`{"migration":{}}`)},
+		{name: "null validated", result: json.RawMessage(`{"migration":{"validated":null}}`)},
+		{name: "string validated", result: json.RawMessage(`{"migration":{"validated":"false"}}`)},
+		{name: "number validated", result: json.RawMessage(`{"migration":{"validated":0}}`)},
+		{name: "array validated", result: json.RawMessage(`{"migration":{"validated":[]}}`)},
+		{name: "object validated", result: json.RawMessage(`{"migration":{"validated":{}}}`)},
+		{name: "array result", result: json.RawMessage(`[]`)},
+		{name: "string result", result: "false"},
+		{name: "boolean result", result: false},
+		{name: "number result", result: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeNode(t)
+			f.ark0(22600, "unspent", false)
+			c := &collector{node: f.node(), dataDir: f.dataDir}
+			baseline := c.collect()
+			f.answers["getblockkeyinfo"] = func([]json.RawMessage) (any, *rpcError) { return rebuilding, nil }
+			if s := c.collect(); !s.FirstCheck {
+				t.Fatal("rebuilding did not set FirstCheck")
+			}
+			if tc.name == "method not found" {
+				delete(f.answers, "getblockkeyinfo")
+			} else {
+				f.answers["getblockkeyinfo"] = func(params []json.RawMessage) (any, *rpcError) {
+					if len(params) != 0 {
+						t.Errorf("getblockkeyinfo params: %s", params)
+					}
+					return tc.result, tc.rpcErr
+				}
+			}
+			f.calls = nil
+			s := c.collect()
+			if s.FirstCheck != tc.want {
+				t.Errorf("FirstCheck = %v, want %v", s.FirstCheck, tc.want)
+			}
+			if len(f.calls) < 2 || f.calls[0] != "getblockchaininfo" || f.calls[1] != "getblockkeyinfo" {
+				t.Errorf("call order: %v", f.calls)
+			}
+			s.Now, s.FirstCheck = baseline.Now, baseline.FirstCheck
+			if !reflect.DeepEqual(s, baseline) {
+				t.Errorf("other fields changed:\ngot  %+v\nwant %+v", s, baseline)
+			}
+		})
+	}
+}
+
+func TestFirstCheckNotReady(t *testing.T) {
+	for _, state := range []string{"warmup", "no rpc", "stopped"} {
+		t.Run(state, func(t *testing.T) {
+			f := newFakeNode(t)
+			f.ark0(22600, "unspent", false)
+			n := f.node()
+			switch state {
+			case "warmup":
+				f.answers["getblockchaininfo"] = func([]json.RawMessage) (any, *rpcError) {
+					return nil, &rpcError{Code: rpcInWarmup, Message: "Loading block index"}
+				}
+			case "no rpc":
+				n.rpc = nil
+			case "stopped":
+				n.phase = "stopped"
+			}
+			s := (&collector{node: n, dataDir: f.dataDir}).collect()
+			if s.FirstCheck || slices.Contains(f.calls, "getblockkeyinfo") {
+				t.Errorf("not ready: %+v, calls %v", s, f.calls)
+			}
+			if state == "warmup" && (s.Warmup != "Loading block index" || !slices.Equal(f.calls, []string{"getblockchaininfo"})) {
+				t.Errorf("warmup: %+v, calls %v", s, f.calls)
+			}
+		})
+	}
+}
+
 func TestStatusAndReport(t *testing.T) {
 	f := newFakeNode(t)
 	f.ark0(30100, "missing", true)
@@ -854,6 +960,8 @@ func do(t *testing.T, c *http.Client, method, target, host string, header map[st
 func TestServerBoundaries(t *testing.T) {
 	f := newFakeNode(t)
 	f.ark0(22600, "unspent", false)
+	rebuilding := blockKeyFixture(t, "rebuilding")
+	f.answers["getblockkeyinfo"] = func([]json.RawMessage) (any, *rpcError) { return rebuilding, nil }
 	f.answers["testmempoolaccept"] = func([]json.RawMessage) (any, *rpcError) {
 		return []map[string]any{{"txid": "tx1", "allowed": true}}, nil
 	}
@@ -899,7 +1007,7 @@ func TestServerBoundaries(t *testing.T) {
 	}
 
 	// Status and report are GET only; check is POST with JSON from the page's own origin.
-	if resp, body := do(t, c, "GET", base+"api/status", "", nil, ""); resp.StatusCode != 200 || !strings.Contains(body, `"blocks":22600`) {
+	if resp, body := do(t, c, "GET", base+"api/status", "", nil, ""); resp.StatusCode != 200 || !strings.Contains(body, `"blocks":22600`) || !strings.Contains(body, `"firstCheck":true`) {
 		t.Errorf("status: %d %s", resp.StatusCode, body)
 	}
 	if resp, _ := do(t, c, "POST", base+"api/status", "", nil, ""); resp.StatusCode != 405 {

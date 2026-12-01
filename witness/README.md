@@ -4,7 +4,7 @@ A small program for Windows, macOS and Linux for watching Ark-0 and its M3 and M
 of your own, without typing commands. Start it (on Windows and macOS with a double-click, on Linux from a
 terminal) and it:
 
-- starts the Ark-0 node that ships next to it (`bitcoind`, the code of release `ark0-node-m4tb` built for that
+- starts the Ark-0 node that ships next to it (`bitcoind`, the code of release `ark0-node-m5` built for that
   system) in the background, with the settings of [`ark0/JOIN.md`](../ark0/JOIN.md);
 - opens a page in your browser, served on 127.0.0.1 only, that shows what that node reports: how far it has
   synced, whether it is on Ark-0 (the hash of block 1264), block 30000 where M3 applies, the two tripwires,
@@ -12,6 +12,10 @@ terminal) and it:
   where M4-T applies, its three lattice tripwires and, once the next block is under M4-T, whether ML-DSA-44
   signatures in leaves of version `0xe2` are still accepted. A node that does not report the lattice
   tripwires gets no M4-T part;
+- shows on the page when the node is going through the whole chain once from the start (the first time this
+  version's node runs on a data folder, or syncs into an empty one). This check took between 20 seconds and 2
+  minutes in our tests, longer if blocks still have to be downloaded, and if the program stops before the check
+  is done, the node starts it over next time;
 - lets you paste a raw transaction for the node to judge with `testmempoolaccept`. It is never broadcast;
 - gives a short witness report to share. It holds no IP address and no folder name.
 
@@ -21,11 +25,11 @@ to it is `bitcoind.exe` on Windows and `bitcoind` on the other two.
 Closing the program's window stops the node; on macOS and Linux, Ctrl+C in it does too.
 
 - On Windows, a node that is still loading at that moment, or still shutting down a few seconds later, is
-  ended; at the next start it carries on from what it last saved. The node is tied to the program: however the
-  program ends, Windows ends the node with it (a job object), so no node is left running hidden. One gap is
-  left: if the program is killed in the instant between starting the node and tying it to the program, a
-  suspended node process that has run no code stays behind; end it in Task Manager before deleting the
-  program's folder.
+  ended; at the next start it carries on from what it last saved, unless it was ended during the first check
+  described above, in which case the check starts over. The node is tied to the program: however the program
+  ends, Windows ends the node with it (a job object), so no node is left running hidden. One gap is left: if
+  the program is killed in the instant between starting the node and tying it to the program, a suspended node
+  process that has run no code stays behind; end it in Task Manager before deleting the program's folder.
 - On macOS and Linux, the node runs in a process group of its own, so that Ctrl+C and a closed terminal reach
   only the program, which then asks the node to stop, waits up to a minute and then sends it SIGTERM; the node
   finishes its shutdown on its own. On Linux the node also gets SIGTERM if the program dies. The program
@@ -45,8 +49,8 @@ Ark-0 is a test network for trying things out. It may be reset at any time.
 ## What it does and does not do
 
 - No wallet, no keys, no sending. The only node calls are `getblockchaininfo`, `getconnectioncount`,
-  `getblockhash`, `getnetworkinfo`, `gettripwireinfo`, `testmempoolaccept` (with a maximum fee rate of 0,
-  so that only the rules decide) and `stop`.
+  `getblockhash`, `getnetworkinfo`, `gettripwireinfo`, `getblockkeyinfo`, `testmempoolaccept` (with a maximum
+  fee rate of 0, so that only the rules decide) and `stop`.
 - Nothing listens for other computers. The node runs with `-listen=0`, and its RPC listens on 127.0.0.1 with
   the cookie the node writes into its data folder; with `-noconf -nosettings`, no `bitcoin.conf` or
   `settings.json` in that folder can add to that. The program trusts the RPC port only once the node it
@@ -111,7 +115,7 @@ sh build.sh linux-arm64 <SHA-256 of bitcoind>           # out/linux-arm64/ark0-w
 ```
 
 The build is reproducible: the same Go release and the same source give the same bytes, whatever the checkout
-and the system it runs on. Version 0.4.0 is built with go1.26.9. `dist/package.py` then packs the zip for
+and the system it runs on. Version 0.5.0 is built with go1.26.9. `dist/package.py` then packs the zip for
 Windows and for macOS and the tarballs for Linux, the same bytes on every run: the two programs, the README for
 that system (`dist/README*.txt`) with their SHA-256, and the licenses. The nodes are built by
 `contrib/windows/build.sh` and `contrib/cross/build.sh` at the root of this repository; the two macOS builds
@@ -120,15 +124,18 @@ are joined into one universal file by `contrib/cross/lipo.sh`.
 ## Test
 
 `go test ./...` covers the node's arguments, the RPC client, the status and report (with and without the
-lattice tripwires of M4-T), the page server's boundaries (Host, path, methods, content type, origin), the
-strings of the six languages and, with the test program standing in for bitcoind, how the node is started,
-trusted and stopped; on macOS and Linux also the data folder rules, the private copy, the signals and the
-left-over node.
-`test/e2e-linux.sh` runs the Linux build against the Linux node of release `ark0-node-m4tb`, syncing from
+lattice tripwires of M4-T, and during the first check), the page server's boundaries (Host, path, methods,
+content type, origin), the strings of the six languages and, with the test program standing in for bitcoind,
+how the node is started, trusted and stopped; on macOS and Linux also the data folder rules, the private copy,
+the signals and the left-over node.
+`test/e2e-linux.sh` runs the Linux build against the Linux node of release `ark0-node-m5`, syncing from
 `node.ark0.si` and `node2.ark0.si`.
-The tests pass on Windows 11 and Windows 10 22H2, macOS 26 on Apple silicon (the Intel build under Rosetta
-too) and Linux x86_64. The program synced Ark-0 with its node on each of them; the Linux aarch64 node synced
-Ark-0 and passed Core's unit tests under qemu-user.
+Version 0.5.0 was run with its node on Linux x86_64, under Wine and on Windows 10 22H2, using a copy of the
+chain taken before release: the node rebuilt its chain state on the first start and did not rebuild it on the
+next. Its macOS and Linux aarch64 builds have not been run yet. Version 0.4.0's tests passed on Windows 11 and
+Windows 10 22H2, macOS 26 on Apple silicon (the Intel build under Rosetta too) and Linux x86_64, and 0.4.0
+synced Ark-0 with its node on each of them; its Linux aarch64 node synced Ark-0 and passed Core's unit tests
+under qemu-user.
 
 ## License
 
