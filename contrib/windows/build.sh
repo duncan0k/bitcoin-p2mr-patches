@@ -24,8 +24,8 @@ SRC=$W/src
 CORE_TAG=v31.1
 CORE_COMMIT=9be056a8a72b624dae9623b2f7bded92c2a21c91
 PATCH_REPO="${PATCH_REPO:-https://github.com/duncan0k/bitcoin-p2mr-patches.git}"
-PATCH_TAG="${PATCH_TAG:-TBD-m5-release-tag}"
-PATCH_COMMIT=TBD-m5-release-commit
+PATCH_TAG="${PATCH_TAG:-ark0-node-m5}"
+PATCH_COMMIT=cbe760107d029515968a78337c23ac8413825f6d
 PATCH_SETS=(patches patches-m05 patches-spacing patches-m1 patches-m2 patches-m3 patches-m4 patches-m4r patches-m4t patches-m4b patches-m5w patches-m5k patches-backports)
 # The tree the patch sets give on top of CORE_COMMIT: the reviewed series (0001-0094 and 0096-0177).
 SERIES_TREE=ebf0aa6c6bf59226d75d34186b0146da5a164bf0
