@@ -67,13 +67,14 @@ as binaries or as a container image, or build it yourself; the rest of this guid
 either.
 
 On Windows, macOS and Linux there is a way without commands: the witness program of the release
-[`ark0-witness-0.4.0`](https://github.com/duncan0k/bitcoin-p2mr-patches/releases/tag/ark0-witness-0.4.0)
-runs a build of the node with the ten patch sets up to `patches-m4b/` and shows what that node reports
-(`witness/README.md`). Release 0.3.0 runs a build with the eight patch sets up to `patches-m4r/`, which
-checks neither M4-T nor M4-B. Neither release checks M5-W or M5-K, and both follow Ark-0 only up to the
-first block signed by a new key. Earlier releases run a build with the six patch sets up to
-`patches-m3/`, which stops following Ark-0 at the first block with a rescue spend, from height 51000 on.
-This guide does not cover the witness program.
+[`ark0-witness-0.5.0`](https://github.com/duncan0k/bitcoin-p2mr-patches/releases/tag/ark0-witness-0.5.0)
+(released 2026-12-01) runs a build of the node with all thirteen patch sets and shows what that node
+reports (`witness/README.md`). Release 0.4.0 runs a build with the ten patch sets up to `patches-m4b/`.
+Release 0.3.0 runs a build with the eight patch sets up to `patches-m4r/`, which checks neither M4-T nor
+M4-B. Neither release checks M5-W or M5-K, and both follow Ark-0 only up to the first block signed by a
+new key. Earlier releases run a build with the six patch sets up to `patches-m3/`, which stops following
+Ark-0 at the first block with a rescue spend, from height 51000 on. This guide does not cover the witness
+program.
 
 ### Prebuilt binaries or image
 

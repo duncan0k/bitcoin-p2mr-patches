@@ -85,8 +85,8 @@ SHA256SUMS-backports checksums of the upstream fixes
 apply.sh            clone v31.1, verify, apply the consensus series (or the sets SERIES names, in order), build, run the core tests
 ark0/               evidence pack and joining guide for the experimental custom signet (see below)
 contrib/k3s/        build, test and run the series inside a k3s cluster
-contrib/cross/      cross-compile the M4-T and M4-B node for macOS and Linux, as shipped in witness 0.4.0
-contrib/windows/    cross-compile the M4-T and M4-B node for 64-bit Windows, as shipped in witness 0.4.0
+contrib/cross/      cross-compile the M5-W and M5-K node for macOS and Linux, as shipped in witness 0.5.0
+contrib/windows/    cross-compile the M5-W and M5-K node for 64-bit Windows, as shipped in witness 0.5.0
 contrib/m4-measure/ the measurement-only builds and scripts of the M4-S validation weight; never part of a node (see below)
 contrib/m4-crosscheck/ a known-answer check of the vendored SLH-DSA verifier across architectures and against BoringSSL (see below)
 contrib/m4r-measure/ the measurement-only kit of the M4-R validation weight; never part of a node
@@ -1064,9 +1064,9 @@ Intel, and `bitcoind` for 64-bit Linux with glibc 2.35 or later, on x86_64 and o
 `ark0-witness-0.2.0` each build is the M3 node, Bitcoin Core v31.1 with the six patch sets at the tag
 `ark0-node-m3`; in `ark0-witness-0.3.0`, the M4-R node, with the eight patch sets at the tag
 `ark0-node-m4r`; in `ark0-witness-0.4.0`, the node with the first ten patch sets at the tag
-`ark0-node-m4tb`, for now. Each is cross-compiled
-with Core's own depends system by a script that stops unless Core and this repository are at the commits
-it names. For the rescue verifier of `patches-m4r/`,
+`ark0-node-m4tb`; in `ark0-witness-0.5.0`, the node with all thirteen at the tag `ark0-node-m5`. Each is
+cross-compiled with Core's own depends system by a script that stops unless Core and this repository are
+at the commits it names. For the rescue verifier of `patches-m4r/`,
 `contrib/windows/build.sh` and `contrib/cross/build.sh` install Rust 1.97.0 from static.rust-lang.org,
 each component checked against its hash in the channel manifest that the Rust release key signs.
 
@@ -1089,10 +1089,10 @@ failing if a binary needs a glibc newer than 2.35 or any library beyond libc, li
 builds are not stripped: the linker signs the arm64 build ad hoc, and Apple silicon runs only signed code.
 `contrib/cross/lipo.sh` checks both macOS builds, joins them into one universal file and checks that it
 holds them unchanged; that the signatures are valid is checked on a Mac with `codesign --verify --strict
---all-architectures`. Two clean builds of each of the four targets with the script as published here gave
-the same bytes, and joining the macOS builds twice gave the same universal file. As for Windows, a later
-build matches only with the same package versions and under `/work/src`: `contrib/cross/packages-*.txt`
-list the packages of the published builds.
+--all-architectures`, which for the builds of 0.5.0 is still to come. Two clean builds of each of the four
+targets with the script as published here gave the same bytes, and joining the macOS builds twice gave the
+same universal file. As for Windows, a later build matches only with the same package versions and under
+`/work/src`: `contrib/cross/packages-*.txt` list the packages of the published builds.
 
 ## Experimental leaf version 0xe4 (`patches-m5w/`)
 
@@ -1164,17 +1164,16 @@ build of the node above for its system and shows, on a page served on 127.0.0.1 
 reports: how far it has synced, whether it is on Ark-0, block 30000 and the two tripwires of M3, and whether
 elliptic curve signatures in leaves of version `0xe0` are still accepted; from release 0.4.0 on also block
 55000 and the three lattice tripwires of M4-T, and, once the next block is under M4-T, whether ML-DSA-44
-signatures in leaves of version `0xe2` are still accepted. It can also have the node judge a raw
-transaction with `testmempoolaccept`; the transaction is never broadcast. `ark0/JOIN.md`, section 1,
-names the release that runs the build with all thirteen patch sets, which checks M5-W and M5-K from height
-73000. The release
-`ark0-witness-0.4.0` runs the build with the first ten patch sets, which checks M4-T and M4-B from height
-55000.
-The M4-R build of `ark0-witness-0.3.0` follows Ark-0 past heights 51000 and 55000 but checks neither M4-T
-nor M4-B from 55000. Both stop at the first block signed by a new key under M5-K. The M3 build of
-`ark0-witness-0.2.0` and earlier stops at the first block with a rescue spend.
-Releases 0.2.0, 0.3.0 and 0.4.0 each have a zip for Windows, a zip for macOS and a tarball
-each for Linux on x86_64 and on aarch64, their `SHA256SUMS` and the signature of that file by the release
-key. None of the programs is code-signed, and the macOS ones are not notarized.
+signatures in leaves of version `0xe2` are still accepted. It can also have the node judge a raw transaction
+with `testmempoolaccept`; the transaction is never broadcast. The release `ark0-witness-0.5.0` runs the
+build with all thirteen patch sets, which checks M5-W and M5-K from height 73000, and its page says when
+that node goes through the whole chain once from the start, as it does the first time it runs on a data
+folder that an older version used and while it first syncs an empty one. The release `ark0-witness-0.4.0`
+runs the build with the first ten patch sets, which checks M4-T and M4-B from height 55000. The M4-R build
+of `ark0-witness-0.3.0` follows Ark-0 past heights 51000 and 55000 but checks neither M4-T nor M4-B from
+55000. Both stop at the first block signed by a new key under M5-K. The M3 build of `ark0-witness-0.2.0` and
+earlier stops at the first block with a rescue spend. Releases 0.2.0 to 0.5.0 each have a zip for Windows, a
+zip for macOS and a tarball each for Linux on x86_64 and on aarch64, their `SHA256SUMS` and the signature of
+that file by the release key. None of the programs is code-signed, and the macOS ones are not notarized.
 `witness/README.md` says what it does and does not do, how it is built (Go and its standard library only,
 reproducibly) and how it is tested.
