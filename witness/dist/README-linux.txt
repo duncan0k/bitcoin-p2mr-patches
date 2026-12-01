@@ -3,10 +3,13 @@ Ark0Witness {version} for Linux ({arch})
 Watch Ark-0 and its M3 and M4-T tripwires with a node of your own. Ark-0 is a test network
 for trying things out; it may be reset at any time.
 
-This version's node checks the rules that apply from height 55000, milestones M4-T and M4-B:
-P2MR leaves of version 0xe2 and the SLH-DSA signature on every block. The node of version
-0.3.0 follows Ark-0 past that height without checking them; the node of 0.2.0 and earlier
-stops at the first block with a rescue spend, from height 51000 on.
+This version's node also checks the rules that apply from height 73000, milestones M5-W and
+M5-K, which ark0/NETWORK.md in the repository below describes. Under M5-K the keys that sign
+blocks can change. If the first change lands as planned, at height 80000, the nodes of
+versions 0.4.0 and 0.3.0 stop at the block before it, and their page keeps saying that the
+node is syncing. Start this version instead and the node carries on by itself, with nothing
+else to do. The node of 0.2.0 and earlier stopped at block 52805, the first block with a
+rescue spend.
 
 For 64-bit Linux with glibc 2.35 or later, such as Ubuntu 22.04, Debian 12 and Raspberry Pi
 OS (bookworm) or later releases. The x86_64 download is for Intel and AMD processors, the
@@ -20,6 +23,13 @@ aarch64 download for 64-bit ARM, such as a Raspberry Pi with the 64-bit system.
    prints in a browser on the same computer. If it stops instead and prints a chmod command
    for your folders, run that command, then start the program again. Keep the terminal
    open: closing it, or pressing Ctrl+C, stops the node.
+
+The first start of this version takes longer: the node goes through the whole chain once
+more, from the start, with the blocks it already has. The page says so while it runs, and it
+takes about 1 to 3 minutes. Keep the program running until it is done; stopped sooner, the
+check starts over at the next start. Starting with an empty data folder, the first sync does
+the same check as it goes. Close an older version of the witness before you start this one:
+they share the data folder.
 
 The page shows how far your node has synced, whether it is on Ark-0, block 30000 where M3
 applies and the two tripwires, and block 55000 where M4-T applies and its three lattice
@@ -39,8 +49,8 @@ this folder and the folder ~/.local/share/Ark0Witness, where the node keeps its 
 Files
   ark0-witness              the witness program: witness/ in
                             https://github.com/duncan0k/bitcoin-p2mr-patches
-  bitcoind                  the Ark-0 node, milestones M4-T and M4-B: Bitcoin Core v31.1 with
-                            the patch sets of that repository (tag ark0-node-m4tb), for
+  bitcoind                  the Ark-0 node, milestones M5-W and M5-K: Bitcoin Core v31.1 with
+                            the patch sets of that repository (tag ark0-node-m5), for
                             64-bit Linux ({arch})
   COPYING.txt               Bitcoin Core's license (MIT)
   LICENSE-mldsa-native.txt  license of the ML-DSA-44 verifier in bitcoind
