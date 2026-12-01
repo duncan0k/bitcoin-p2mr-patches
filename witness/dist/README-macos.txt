@@ -4,12 +4,12 @@ Watch Ark-0 and its M3 and M4-T tripwires with a node of your own. Ark-0 is a te
 for trying things out; it may be reset at any time.
 
 This version's node also checks the rules that apply from height 73000, milestones M5-W and
-M5-K, which ark0/NETWORK.md in the repository below describes. Under M5-K the keys that sign
-blocks can change. If the first change lands as planned, at height 80000, the nodes of
-versions 0.4.0 and 0.3.0 stop at the block before it, and their page keeps saying that the
-node is syncing. Start this version instead and the node carries on by itself, with nothing
-else to do. The node of 0.2.0 and earlier stopped at block 52805, the first block with a
-rescue spend.
+M5-K, described in ark0/NETWORK.md in the repository below. Under M5-K the keys that sign
+blocks can change. If the first change lands at height 80000 as planned, the nodes in
+versions 0.4.0 and 0.3.0 will stop at the block before it, and their page will keep saying
+that the node is syncing. Start this version instead and its node will carry on by itself,
+with nothing else for you to do. The node in 0.2.0 and earlier stopped at block 52804, just
+before the first block with a rescue spend.
 
 For macOS 14 (Sonoma) or later, on Apple silicon and Intel Macs alike.
 
@@ -24,12 +24,12 @@ For macOS 14 (Sonoma) or later, on Apple silicon and Intel Macs alike.
 3. A Terminal window opens and your browser shows the status page. Keep the window open:
    closing it stops the node. Terminal asks first; click Terminate.
 
-The first start of this version takes longer: the node goes through the whole chain once
-more, from the start, with the blocks it already has. The page says so while it runs, and it
-takes about 1 to 3 minutes. Keep the Terminal window open until it is done; closed sooner,
-the check starts over at the next start. Starting with an empty data folder, the first sync
-does the same check as it goes. Close an older version of the witness before you start this
-one: they share the data folder.
+The first time you start this version, it takes longer: the node goes through the whole
+chain once more from the start, using the blocks it already has. The page shows this while
+the check runs; in our tests it took between 20 seconds and 2 minutes. Keep the Terminal
+window open until the check is done; if you close it sooner, the check will start over next
+time. With an empty data folder, the first sync does the same check as it goes. Close any
+older version of the witness before you start this one: they share the data folder.
 
 The page shows how far your node has synced, whether it is on Ark-0, block 30000 where M3
 applies and the two tripwires, and block 55000 where M4-T applies and its three lattice

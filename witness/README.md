@@ -12,10 +12,10 @@ terminal) and it:
   where M4-T applies, its three lattice tripwires and, once the next block is under M4-T, whether ML-DSA-44
   signatures in leaves of version `0xe2` are still accepted. A node that does not report the lattice
   tripwires gets no M4-T part;
-- says so on the page while the node goes through the whole chain once, from the start: the first time this
-  version's node runs on a data folder, or syncs into an empty one. That takes about 1 to 3 minutes, longer if
-  blocks still have to be downloaded, and if the program stops before the check is done, the node starts it
-  over at the next start;
+- shows on the page when the node is going through the whole chain once from the start (the first time this
+  version's node runs on a data folder, or syncs into an empty one). This check took between 20 seconds and 2
+  minutes in our tests, longer if blocks still have to be downloaded, and if the program stops before the check
+  is done, the node starts it over next time;
 - lets you paste a raw transaction for the node to judge with `testmempoolaccept`. It is never broadcast;
 - gives a short witness report to share. It holds no IP address and no folder name.
 
@@ -25,11 +25,11 @@ to it is `bitcoind.exe` on Windows and `bitcoind` on the other two.
 Closing the program's window stops the node; on macOS and Linux, Ctrl+C in it does too.
 
 - On Windows, a node that is still loading at that moment, or still shutting down a few seconds later, is
-  ended; at the next start it carries on from what it last saved, except during the first check described
-  above, which then starts over. The node is tied to the program: however the program ends, Windows ends the
-  node with it (a job object), so no node is left running hidden. One gap is left: if the program is killed in
-  the instant between starting the node and tying it to the program, a suspended node process that has run no
-  code stays behind; end it in Task Manager before deleting the program's folder.
+  ended; at the next start it carries on from what it last saved, unless it was ended during the first check
+  described above, in which case the check starts over. The node is tied to the program: however the program
+  ends, Windows ends the node with it (a job object), so no node is left running hidden. One gap is left: if
+  the program is killed in the instant between starting the node and tying it to the program, a suspended node
+  process that has run no code stays behind; end it in Task Manager before deleting the program's folder.
 - On macOS and Linux, the node runs in a process group of its own, so that Ctrl+C and a closed terminal reach
   only the program, which then asks the node to stop, waits up to a minute and then sends it SIGTERM; the node
   finishes its shutdown on its own. On Linux the node also gets SIGTERM if the program dies. The program
@@ -130,12 +130,12 @@ how the node is started, trusted and stopped; on macOS and Linux also the data f
 the signals and the left-over node.
 `test/e2e-linux.sh` runs the Linux build against the Linux node of release `ark0-node-m5`, syncing from
 `node.ark0.si` and `node2.ark0.si`.
-Version 0.5.0 ran with its node, on a copy of the chain taken before its release, on Linux x86_64, under Wine
-and on Windows 10 22H2: the node rebuilt its chain state on the first start, and did not on the next. Its macOS
-and Linux aarch64 builds have not run yet. The tests of version 0.4.0 passed on Windows 11 and Windows 10 22H2,
-macOS 26 on Apple silicon (the Intel build under Rosetta too) and Linux x86_64, and that version synced Ark-0
-with its node on each of them; its Linux aarch64 node synced Ark-0 and passed Core's unit tests under
-qemu-user.
+Version 0.5.0 was run with its node on Linux x86_64, under Wine and on Windows 10 22H2, using a copy of the
+chain taken before release: the node rebuilt its chain state on the first start and did not rebuild it on the
+next. Its macOS and Linux aarch64 builds have not been run yet. Version 0.4.0's tests passed on Windows 11 and
+Windows 10 22H2, macOS 26 on Apple silicon (the Intel build under Rosetta too) and Linux x86_64, and 0.4.0
+synced Ark-0 with its node on each of them; its Linux aarch64 node synced Ark-0 and passed Core's unit tests
+under qemu-user.
 
 ## License
 
