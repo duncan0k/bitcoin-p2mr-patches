@@ -1486,9 +1486,10 @@ chain instead, see `JOIN.md`.
 | `NETWORK.md` | this file |
 | `REPRODUCE.md` | step-by-step reproduction, with the output each step produced |
 | `JOIN.md` | how to get a node, prebuilt or built, connect it to the public nodes and follow the live chain |
-| `WEB-WALLET.md` | how the operator's web wallet makes its keys and addresses from a seed, and the limits of that derivation |
-| `web-wallet-vectors.json` | test vectors for the other keys and addresses in `WEB-WALLET.md`, and for the login |
-| `web-wallet-slh-vectors.json` | test vectors for the SLH-DSA-SHA2-128s key and the SLH1 address in `WEB-WALLET.md` |
+| `WEB-WALLET.md` | how the operator's web wallet makes its keys and addresses from a seed, in derivation versions 1 and 2, and the limits of each |
+| `web-wallet-vectors.json` | test vectors for the other keys and addresses of version 1 in `WEB-WALLET.md`, and for the login |
+| `web-wallet-slh-vectors.json` | test vectors for the SLH-DSA-SHA2-128s key and the SLH1 address of version 1 in `WEB-WALLET.md` |
+| `web-wallet-v2-vectors.json` | test vectors for version 2 in `WEB-WALLET.md`: the roots, the keys of each output and the addresses of the three templates |
 | `release-signing-key.asc` | the public key that signs the `SHA256SUMS` of the prebuilt node's releases |
 | `snapshot/ark0-blocks-1264.dat` | the chain, heights 0 to 1264 |
 | `evidence/EVIDENCE.md` | what each evidence file is and what the node said about it |
