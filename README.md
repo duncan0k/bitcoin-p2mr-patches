@@ -1029,15 +1029,15 @@ Their SHA-256:
 ## Prebuilt node
 
 The release `ark0-node-m5` of this repository carries the build with all thirteen patch sets, to which the
-Ark-0 nodes move before height 73000: the five binaries for x86_64 Linux in an archive,
+operator's five nodes moved on 2026-12-02: the five binaries for x86_64 Linux in an archive,
 `ark0-node-m5-x86_64-linux-gnu.tar.gz`, and the same build as a container image,
 `ghcr.io/duncan0k/ark0-node`, to be pulled by its digest. Its `SHA256SUMS` lists the archive, the
 binaries in it and the image manifest, whose SHA-256 is the image digest, and `SHA256SUMS.asc` signs
 that file with the release key in `ark0/release-signing-key.asc`. `ark0/JOIN.md`, section 1, says how to
 check both, what the binaries need from the system and how to move a node to this build.
 
-The release before, `ark0-node-m4tb`, carries the build with the first ten patch sets, which the Ark-0
-nodes run until then. It keeps following Ark-0 past height 73000, but checks neither M5-W nor M5-K, and
+The release before, `ark0-node-m4tb`, carries the build with the first ten patch sets, which those
+nodes ran until 2026-12-02. It keeps following Ark-0 past height 73000, but checks neither M5-W nor M5-K, and
 it stops at the first block signed by a new key (`ark0/NETWORK.md`, "Rule change at height 73000 (M5-W
 and M5-K)"). So does `ark0-node-m4r`, which carries the first eight and checks neither M4-T nor M4-B
 either. `ark0-node-m4r` was

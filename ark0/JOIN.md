@@ -61,8 +61,8 @@ retarget patch in `patches-spacing/`, the M1 series in `patches-m1/`, the M2 ser
 M3 series in `patches-m3/`, the M4-S series in `patches-m4/`, the M4-R series in `patches-m4r/`, the
 M4-T series in `patches-m4t/`, the M4-B series in `patches-m4b/`, the M5-W series in `patches-m5w/`, the
 M5-K series in `patches-m5k/` and the security fixes from Bitcoin Core's 31.x branch in
-`patches-backports/`, applied in that order. Since 2026-11-16 the operator's nodes have run the first
-ten; they move to all thirteen before height 73000. You can take the build with all thirteen prebuilt,
+`patches-backports/`, applied in that order. From 2026-11-16 the operator's five nodes ran the first
+ten, and on 2026-12-02 they moved to all thirteen. You can take the build with all thirteen prebuilt,
 as binaries or as a container image, or build it yourself; the rest of this guide works the same with
 either.
 

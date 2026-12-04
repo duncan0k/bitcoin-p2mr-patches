@@ -23,7 +23,7 @@ series in `patches-m4t/` and the M4-B series in `patches-m4b/`, which from
 height 55000 run P2MR leaves of version `0xe2`, whose ML-DSA-44 signature
 checks stop working once one of three designated outputs is spent, and require
 an SLH-DSA signature on every block; see "Rule change at height 55000 (M4-T and
-M4-B)". Before height 73000 they move to a build that also carries the M5-W
+M4-B)". Before height 73000 they moved to a build that also carries the M5-W
 series in `patches-m5w/` and the M5-K series in `patches-m5k/`, which from
 height 73000 run P2MR leaves of version `0xe4`, whose elliptic curve and
 ML-DSA-44 signature checks each stop working once a designated output is spent,
@@ -1127,9 +1127,10 @@ tree specify them. The height was announced on 2026-12-01, with the release of
 the build. From height 65886 at 04:50 UTC that day, at the rate of the two
 weeks before, about 907 blocks a day, the chain reaches height 73000 around
 2026-12-09 01:00 UTC. At the producer's configured pause of 90 seconds between
-blocks it does not get there before 2026-12-08 14:00 UTC. The operator's nodes
-and block producer move to the new build before height 73000; this section
-will give the date. `JOIN.md`, section 1, says how to get the build, check it
+blocks it does not get there before 2026-12-08 14:00 UTC. The operator's five nodes
+and block producer moved to the new build on 2026-12-02
+(`contrib/k3s/ARK0-MIGRATION.md`, "Executed on 2026-12-02 (M5-W and M5-K
+roll)"). `JOIN.md`, section 1, says how to get the build, check it
 and move a node to it.
 
 ### M5-W: leaf version `0xe4` and the standing tripwires

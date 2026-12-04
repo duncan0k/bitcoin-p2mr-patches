@@ -3748,3 +3748,179 @@ chain shows" under M4-T and M4-B). On each node, `getdeploymentinfo` at block 54
 `p2mr_lattice_tripwire` as active, and at block 54998 it did not, as `active` is for the next block.
 Asked at heights 55000 and 55006, no node reported a chain tip above height 36900 other than the
 active one.
+
+## Executed on 2026-12-02 (M5-W and M5-K roll)
+
+All five nodes moved onto the build of the release `ark0-node-m5`, which also carries `patches-m5w/` and
+`patches-m5k/`: from height 73000, P2MR leaves of version `0xe4` at depth one or more, whose elliptic curve and
+ML-DSA-44 signature checks each stop working once a designated output is spent, and block keys that follow a key anchor (`ark0/NETWORK.md` "Rule change at height 73000 (M5-W and M5-K)").
+It also has Bitcoin Core's security fixes in `patches-backports/`. As in the M4-T and M4-B roll, the
+producer moved too; the new one keeps its state on a persistent volume, `ark0-producer-state`
+(`20-pvcs.yaml`). The observe and soak jobs moved to its image. Node A's templates now reserve 52000
+weight units in place of 48000 (`10-configmap.yaml`). At its first start the new build rebuilt each
+node's chain state from the genesis block (`ark0/JOIN.md`, "Upgrading a node that already follows
+Ark-0").
+
+Before the roll the operator copied the data of both cluster nodes, between 02:36:05 and 02:38:22 UTC.
+One script then carried out the steps in the cluster between 02:56:20 and 03:14:23. The three external
+nodes followed one at a time between 04:40:42 and 07:38:58, each copied first, and between 07:49:53 and
+07:50:09 all five nodes had 66722, the first block the new producer mined, in their active chain.
+
+### Images
+
+| Workload | Tag | Digest |
+|---|---|---|
+| `nodea-0`, `nodeb-0` | `p2mr-node:v31.1-p2mr-m05-spacing-m1-m2-m3-m4-m4r-m4t-m4b-m5w-m5k-19e743b097d7`, new | `sha256:cb9dedabe4d29ad75fc6ba39a97c8e028ead83a2ca4543b9ff2c0fae26079c6b` |
+| producer, observe, soak | `p2mr-miner:v31.1-p2mr-19e743b097d7`, new | `sha256:3e75dfaaa1e913545d6a9a1cd5f748a1e9ec2a91fc22a60312ef2e4e87ec364a` |
+
+The roll script's final record names both images by digest. The node image's digest is that of the
+release's image `ghcr.io/duncan0k/ark0-node`. The release's `SHA256SUMS` lists the image manifest, whose
+SHA-256 is the image digest (`README.md`, "Prebuilt node").
+
+### The sequence
+
+All times UTC, on 2026-12-02.
+
+1. **02:36:05. Copies of the data.** A script copied the data directories of both nodes, each after a
+   clean stop and without its wallet. Node B went first, with the producer running: it was stopped at
+   02:36:13 and was back on node A's tip, 66707, at 02:36:29. Then the producer was scaled to zero, and
+   the tip froze at 66708, `00000129ef81d130b14081d76848ab9e00e6ac1a65a950b7612ef88e20a7b3e0`, on both
+   nodes. Node A stopped cleanly at 02:37:09 and was ready on the frozen tip at 02:37:54, and at 02:38:17
+   both nodes had 66709, `000002f2492516b1faee2d53be584f0ba4e3d195c3a7bc9bc9f59021fdee5725`. For each
+   copy, the file list after a trial unpack was the one taken when it was packed, byte for byte. The
+   script finished at 02:38:22, with the observe and soak schedules as before.
+2. **02:46 and 02:55. Checks before the roll.** Both StatefulSets had the RollingUpdate strategy with
+   partition 0, the producer's Deployment was not paused, no Job was running, and the observe and soak
+   CronJobs were not suspended. The second check followed an observe run.
+3. **02:56:20.** The script of the roll started. By 02:56:44 it had checked the old producer, its own
+   inputs, the images and the rendered plans.
+4. **02:57:43.** The producer had stopped. The frozen tip, on both nodes: 66721,
+   `000001882011124d6bb136c47577b1492de739f2d405c01d485e2316c16f5d9b`. The script saved the transactions
+   in both mempools.
+5. **02:57:47. The configuration.** Node A's `blockreservedweight`, 52000 in place of 48000, and a setting
+   that retains the logs went into the configuration that the nodes read at their next start.
+6. **03:13:03. The rebuild.** Both nodes had started on the new image, rebuilt their chain state ("The
+   rebuild of the chain state" below), recorded the rebuild as complete and come back on the frozen tip.
+   During the rebuild each had logged again the activation of the M3 rules at height 30000 and of the M4-T
+   rules at height 55000, with the tripwire outputs unspent at those heights. Of the five distinct
+   transactions saved in step 4, the script sent three to node A again; node A refused none.
+7. **03:13:36. The producer.** The new producer, with its state on the persistent volume
+   `ark0-producer-state` (`20-pvcs.yaml`), mined 66722,
+   `000000523450a15afe2d021a1ca8ef0f99369053c3eed206387de06cf2edd41b`, and both nodes held it.
+8. **03:14:17. Observation.** The first run of the observe job on the new image passed its checks and
+   raised no block key alert. Its reading of `getblockkeyinfo` at 03:13:46, the same on both nodes:
+   `height` 73000; the initial anchor as `anchor`, `unspent`, created at 56821; `pending` and `last_change`
+   null; `migration` with `validated` true and `since` 66721; for the next block, the keys of M2 and M4-B.
+   The soak job moved to the new image, and five deployment files on the host that the script had checked
+   moved to their new versions.
+9. **03:14:23.** The script restored the two schedules and finished.
+10. **Checks after the roll.** The scheduled observe run at 03:15 found both nodes on 66722 with the same
+    tip and the three pods ready with no restarts, raised no block key alert and sent its heartbeat; the
+    heartbeat check was `up`, its last ping at 03:15:03. The `ark0trial` user was then checked from a
+    one-off pod that ran the producer image, mounted only the `bitcoin.conf` of the Secret `ark0-trial-rpc`
+    and was removed after the run. A first run at 03:16:04 could not connect to node A. With a wait of five seconds added at its start, a
+    run at 03:16:36 got answers to `getblockkeyinfo`, `getblocktemplate` and `validateaddress`, and HTTP 403 for
+    `getblockcount`, `walletprocesspsbt` and `submitblock`. `getblockkeyinfo` gave `height` 73000 and the
+    cold key SHA256 and initial anchor of `ark0/NETWORK.md`.
+
+### The rebuild of the chain state
+
+At its first start on a data directory that an earlier build used, the M5 build rebuilds the chain state
+from the blocks on disk, from the genesis block, and then records the rebuild as complete; from then on
+`getblockkeyinfo` reports `migration.validated` true and, as `migration.since`, the height at which that
+was recorded (`ark0/JOIN.md`, "Upgrading a node that already follows Ark-0"). Node A began its rebuild at
+02:57:58 and recorded it as complete at 03:12:03, 845 seconds later. Of those, 156 seconds, from 02:57:58
+to 03:00:34, went on loading its wallet; it then connected the 66,721 blocks again, one by one, in about
+11.5 minutes. Node B began connecting blocks at 02:57:55, without that wait. By 03:13:03 both had
+recorded the rebuild and were back on the frozen tip.
+
+The release notes give 19 seconds on four CPU cores and 49 seconds on half a core for a rebuild at height
+60516. Those figures come from a node without a wallet. Node A's `ark0` wallet receives the reward of every block
+(txcount 67,375), so connecting each block again also writes to the wallet. That is the likely cause of
+the difference; it was not measured on its own. On the external nodes the rebuild, up to its record as
+complete, took about 2.5 minutes on the first public node, about 6.5 minutes on the relay, which holds
+a wallet, and about 2 minutes on the second public node. Their
+rolls allowed a rebuild 1200 seconds and would have stopped one that made no progress for 600 seconds;
+node A's 845 seconds were within that bound too.
+
+### Blocks after the roll
+
+| height | hash | header time | |
+|---|---|---|---|
+| 66721 | `000001882011124d6bb136c47577b1492de739f2d405c01d485e2316c16f5d9b` | 02:57:15 | the frozen tip |
+| 66722 | `000000523450a15afe2d021a1ca8ef0f99369053c3eed206387de06cf2edd41b` | 03:13:22 | the first block of the new producer |
+
+The header times of 66721 and 66722 are 16 minutes 7 seconds apart. Blocks 66723 and 66724 followed with
+header times 03:15:05 and 03:16:37, 103 and 92 seconds after the block before each. Earlier, when the producer was scaled
+to zero for the copies before the roll, 66708 and 66709 had header times 02:36:35 and 02:38:11,
+96 seconds apart, where 92 to 93 seconds are usual.
+
+### The three external nodes
+
+The first public node, the relay and the second public node moved one at a time onto the M5 build, with
+the producer running. On each, a first step prepared the configuration for the next start and kept the
+original beside it, without a restart: on the first public node from 04:33:22 to 04:33:26, on the relay
+from 06:04:58 to 06:05:08 and on the second public node from 07:34:04 to 07:34:06. A script then stopped
+the node cleanly, copied its data directory, with file lists that matched byte for byte, and started the
+node again on the same tip. The roll followed: the node restarted on the new build and rebuilt its chain
+state, recording the rebuild as complete ("The rebuild of the chain state" above), and its mempool was
+saved before and after.
+
+| node | copy: stopped, back on its tip | tip at the copy | roll | rebuild confirmed | after the roll |
+|---|---|---|---|---|---|
+| the first public node | 04:39:58, 04:40:09 | 66776 | 04:40:42 to 04:43:49 | 04:43:29 | 66779, 4 connections |
+| the relay | 06:10:10, 06:10:27 | 66833 | 06:10:54 to 06:18:02 | 06:17:42 | 66838, 2 connections |
+| the second public node | 07:36:13, 07:36:18 | 66887 | 07:36:48 to 07:38:58 | 07:38:51 | 66889, 4 connections |
+
+After its roll each node was on node A's chain. The first public node held 66779,
+`00000132dc098c1d5254a5f0818f2717148c5f7fff53d9bb0c715a44ab77036d`, as node A did; node A had the relay's
+66838, `0000036b3f2d9a6a418de7813d66241fd04a0eeb4553250b0058376c07fc21c8`, and the second public node's
+66889, `000001985cfecaf24e476b6c944aa0dbe6dc1abc7837940739c8bc02ecac4129`. On each, `getblockkeyinfo` was
+the same as on node A but for `migration.since`, the height at which the node recorded its rebuild as
+complete: 66777, 66834 and 66888, against 66721 on node A; on the relay, which had already reached 66839
+when the two were compared, also the tip and `next_block`. During its rebuild each node logged again the
+activation of the rules at heights 30000 and 55000, with the tripwire outputs unspent at those heights. At
+04:44:45, after the first public node's roll, the relay, still on the M4-T and M4-B build, was at 66779
+with 2 connections.
+
+### The mempools
+
+The two cluster nodes' mempools, saved when production stopped, held five distinct transactions between
+them; after the rebuild the script sent three of them to node A again, and node A refused none (step 6
+above).
+
+Each external node's mempool was saved before and after its roll, six copies in all, each complete. The
+copies taken after the roll held 58 transactions on the first public node, 59 on the relay and 58 on the
+second public node. The six copies reached node A's host unchanged, 368 files, each checked by its
+SHA256. Between 07:44:41 and 07:49 a script offered node A the 66 distinct transactions in them. Node A
+took 58 and refused 8 as already confirmed (`-27`, outputs already in the UTXO set); it refused none for
+any other reason, and none timed out.
+
+### All five nodes
+
+The script of the cluster's roll ended by naming the block for a check on all five nodes:
+`verify 66722 000000523450a15afe2d021a1ca8ef0f99369053c3eed206387de06cf2edd41b`. Each node was asked for
+block 66722 in turn, the checks completing at 07:49:53 on node A, 07:49:56 on node B, 07:50:00 on the
+first public node, 07:50:06 on the relay and 07:50:09 on the second public node. Each had that hash at that height in its active chain,
+with 175 confirmations, so its tip was at 66896.
+
+### What this roll does not show yet
+
+M5-W and M5-K apply from height 73000. From there a node with them runs P2MR leaves of version `0xe4` at
+depth one or more, refuses a block without the reference to the key anchor in its coinbase, and checks
+both block signatures under the keys that the block's ancestors name. Below that height neither rule
+refuses a block. The producer will add the reference to its blocks from a height of at most 71080, so
+that the references can be checked on the chain before they are required (`ark0/NETWORK.md`, "M5-K:
+block keys follow a key anchor"). At tip 66722, `last_change` and `pending` in `getblockkeyinfo` were
+null: no key change had been made, and none was pending. After height 73000 and before the first change,
+the operator plans a key change that names the keys in force as their own replacement. The first change,
+of the ML-DSA-44 key, is planned to land at height 80000.
+
+### Rolling back this roll
+
+Before the roll the operator copied the data directory of each node after a clean stop: node B at 66707
+and node A at 66708, neither copy with a wallet, the first public node at 66776, the relay at 66833 and
+the second public node at 66887. It keeps the copies of nodes A and B until the chain is past height
+71080, and those of the external nodes until it is past height 73000. The external nodes keep their
+configuration from before the roll beside the new one. A node of the M4-T and M4-B build follows the chain
+without checking M5-W or M5-K, and stops at the first block signed by a new key.
